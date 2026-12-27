@@ -10,6 +10,11 @@ logger = logging.getLogger(__name__)
 # schedule that degrades to a coarse interval is visible without log spam.
 _CRON_WARNING_EMITTED = False
 
+# Strong references to fire-and-forget callback tasks scheduled by safe_call().
+# The event loop only holds tasks weakly, so an unreferenced task can be
+# garbage-collected mid-await. Each task removes itself when done.
+_PENDING_CALLBACK_TASKS: set = set()
+
 
 def _warn_cron_unavailable() -> None:
     """Warn once that cron degrades to a coarse interval without ``croniter``.
@@ -240,9 +245,12 @@ def backoff_delay(
     cap: float = 300.0,
     jitter: float = 0.1,
 ) -> float:
-    """Exponential backoff with jitter, capped. Used by both sync & async schedulers."""
+    """Exponential backoff with jitter, capped. Used by both sync & async schedulers.
+
+    ``attempt`` counts from 0: about 30, 60, 120, 240, then 300 seconds by default.
+    """
     import random
-    delay = min(max(initial, base ** attempt), cap)
+    delay = min(initial * base ** attempt, cap)
     # Apply multiplicative jitter to avoid thundering herd
     return delay * random.uniform(1 - jitter, 1 + jitter)
 
@@ -289,12 +297,16 @@ def safe_call(cb, *args) -> None:
                 except Exception as e:
                     log.error("Scheduler async callback raised: %s", e)
             else:
-                # Running loop exists, schedule as task
+                # Running loop exists, schedule as task and keep a strong
+                # reference until it finishes (see _PENDING_CALLBACK_TASKS).
                 task = loop.create_task(result)
-                task.add_done_callback(
-                    lambda t: t.exception() and log.error(
-                        "Scheduler async callback raised: %s", t.exception()
-                    )
-                )
+                _PENDING_CALLBACK_TASKS.add(task)
+
+                def _on_done(t):
+                    _PENDING_CALLBACK_TASKS.discard(t)
+                    if not t.cancelled() and t.exception() is not None:
+                        log.error("Scheduler async callback raised: %s", t.exception())
+
+                task.add_done_callback(_on_done)
     except Exception as e:
         log.error("Scheduler callback raised: %s", e)

@@ -7,7 +7,7 @@ Tests the LiteLLM endpoint parity capabilities.
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import AsyncMock, Mock, patch, MagicMock
 
 import pytest
 
@@ -61,6 +61,27 @@ class TestAudioCapabilities:
         assert result.text == "Transcribed text"
         mock_transcription.assert_called_once()
     
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("model, sent", [
+        ("gpt-transcribe", {"languages": ["en"]}),
+        ("openai/gpt-transcribe", {"languages": ["en"]}),
+        ("whisper-1", {"language": "en", "temperature": 0.0}),
+        ("deepgram/nova-2", {"language": "en", "temperature": 0.0}),
+    ])
+    def test_transcribe_sends_the_language_field_of_the_model(self, use_async, model, sent):
+        import asyncio
+        from praisonai.capabilities.audio import atranscribe, transcribe
+
+        with patch('litellm.transcription', return_value=Mock(text="hi")) as sync_call, \
+                patch('litellm.atranscription', new=AsyncMock(return_value=Mock(text="hi"))) as async_call:
+            if use_async:
+                asyncio.run(atranscribe(b"audio", model=model, language="en"))
+            else:
+                transcribe(b"audio", model=model, language="en")
+
+        kwargs = (async_call if use_async else sync_call).call_args.kwargs
+        assert {k: kwargs[k] for k in ("language", "languages", "temperature") if k in kwargs} == sent
+
     @patch('litellm.speech')
     def test_speech_function(self, mock_speech):
         """Test speech function calls litellm correctly."""
@@ -109,6 +130,187 @@ class TestImagesCapabilities:
         
         assert len(results) == 1
         assert results[0].url == "https://example.com/image.png"
+
+    @patch('litellm.image_generation')
+    def test_image_generate_drops_response_format_for_gpt_image(self, mock_image_generation):
+        """response_format must NOT be forwarded to gpt-image-* (they reject it).
+
+        Regression for #5339: LiteLLM's drop_params does not strip
+        response_format for these models, so the wrapper must omit it itself.
+        drop_params is still scoped for any other unsupported params.
+        """
+        from praisonai.capabilities.images import image_generate
+
+        mock_response = Mock()
+        mock_response.data = []
+        mock_image_generation.return_value = mock_response
+
+        image_generate("green pixel", model="gpt-image-2.5-flare")
+
+        captured = mock_image_generation.call_args.kwargs
+        assert 'response_format' not in captured
+        assert captured.get('drop_params') is True
+        # Prefixed with openai/ when LiteLLM's model map does not list it.
+        assert captured['model'] in ("gpt-image-2.5-flare", "openai/gpt-image-2.5-flare")
+        assert captured['prompt'] == "green pixel"
+
+    @patch('litellm.image_generation')
+    def test_image_generate_drops_response_format_for_dalle3(self, mock_image_generation):
+        """response_format must NOT be forwarded to the current dall-e-3 route.
+
+        Regression for #5339: OpenAI's dall-e-3 images endpoint returns HTTP 400
+        'Unknown parameter: response_format'.
+        """
+        from praisonai.capabilities.images import image_generate
+
+        mock_response = Mock()
+        mock_response.data = []
+        mock_image_generation.return_value = mock_response
+
+        image_generate("green pixel", model="dall-e-3")
+
+        captured = mock_image_generation.call_args.kwargs
+        assert 'response_format' not in captured
+
+    @patch('litellm.image_generation')
+    def test_image_generate_keeps_response_format_for_dalle2(self, mock_image_generation):
+        """dall-e-2 still accepts response_format, so it must be preserved."""
+        from praisonai.capabilities.images import image_generate
+
+        mock_response = Mock()
+        mock_response.data = []
+        mock_image_generation.return_value = mock_response
+
+        image_generate("green pixel", model="dall-e-2", response_format="b64_json")
+
+        captured = mock_image_generation.call_args.kwargs
+        assert captured.get('response_format') == "b64_json"
+
+    @patch('litellm.image_generation')
+    def test_image_generate_respects_explicit_drop_params(self, mock_image_generation):
+        """An explicit drop_params override must be preserved."""
+        from praisonai.capabilities.images import image_generate
+
+        mock_response = Mock()
+        mock_response.data = []
+        mock_image_generation.return_value = mock_response
+
+        image_generate("green pixel", model="dall-e-3", drop_params=False)
+
+        captured = mock_image_generation.call_args.kwargs
+        assert captured.get('drop_params') is False
+
+    @patch('litellm.image_generation')
+    def test_image_generate_default_model_is_not_retired(self, mock_image_generation):
+        """dall-e-2/3 were retired 2026-05-12; the default must be a GPT image model (#6259)."""
+        from praisonai.capabilities.images import image_generate
+
+        mock_image_generation.return_value = Mock(data=[])
+        image_generate("x")
+
+        captured = mock_image_generation.call_args.kwargs
+        # Prefixed with openai/ when LiteLLM's model map does not list it.
+        assert captured['model'] in ("gpt-image-2.5-flare", "openai/gpt-image-2.5-flare")
+        assert 'quality' not in captured  # "standard" is not a valid gpt-image quality
+
+    @patch('litellm.image_generation')
+    def test_image_generate_forwards_quality_and_images_26_params(self, mock_image_generation):
+        """quality must reach gpt-image models, not only dall-e-3 (#6259)."""
+        from praisonai.capabilities.images import image_generate
+
+        mock_image_generation.return_value = Mock(data=[])
+        params = {"frame_count": 4, "frame_duration_ms": 100, "complexity": "low",
+                  "output_format": "gif"}
+        image_generate("x", model="gpt-image-2.6-flare", quality="low", **params)
+
+        captured = mock_image_generation.call_args.kwargs
+        assert captured['quality'] == "low"
+        assert params.items() <= captured.items()
+
+    def test_image_generate_images_26_params_reach_the_wire(self):
+        """Real LiteLLM, fake HTTP: params must be in the request body, not just in
+        the kwargs handed to litellm (drop_params=True could strip them silently)."""
+        import json
+        httpx = pytest.importorskip("httpx")
+        openai = pytest.importorskip("openai")
+        pytest.importorskip("litellm")
+        from praisonai.capabilities.images import image_generate
+
+        bodies = []
+
+        def handler(request):
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "AA=="}]})
+
+        client = openai.OpenAI(api_key="sk-test",
+                               http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        params = {"quality": "low", "frame_count": 4, "frame_duration_ms": 100, "complexity": "low"}
+        results = image_generate("x", model="gpt-image-2.6-flare", api_key="sk-test",
+                                 client=client, **params)
+
+        assert results[0].b64_json == "AA=="
+        assert params.items() <= bodies[0].items()
+        assert "response_format" not in bodies[0]
+
+    def test_aimage_generate_bare_new_model_reaches_the_wire(self):
+        """aimage_generation resolves the provider from the model name alone, so a
+        bare name missing from LiteLLM's model map must still reach OpenAI."""
+        import asyncio
+        import json
+        httpx = pytest.importorskip("httpx")
+        openai = pytest.importorskip("openai")
+        pytest.importorskip("litellm")
+        from praisonai.capabilities.images import aimage_generate
+
+        bodies = []
+
+        def handler(request):
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "AA=="}]})
+
+        client = openai.AsyncOpenAI(api_key="sk-test",
+                                    http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        results = asyncio.run(aimage_generate("x", model="gpt-image-2.6-flare",
+                                              api_key="sk-test", client=client))
+
+        assert results[0].b64_json == "AA=="
+        assert results[0].model == "gpt-image-2.6-flare"
+        assert bodies[0]["model"] == "gpt-image-2.6-flare"
+
+    @patch('litellm.aimage_generation')
+    def test_aimage_generate_forwards_quality(self, mock_aimage_generation):
+        import asyncio
+        from praisonai.capabilities.images import aimage_generate
+
+        async def fake(**kw):
+            return Mock(data=[])
+        mock_aimage_generation.side_effect = fake
+        asyncio.run(aimage_generate("x", model="gpt-image-2.5-flare", quality="low"))
+        assert mock_aimage_generation.call_args.kwargs['quality'] == "low"
+
+    @patch('litellm.image_edit')
+    def test_image_edit_rejects_markup(self, mock_image_edit):
+        """markup is never uploaded as a file by LiteLLM, so fail loudly (#6259)."""
+        from praisonai.capabilities.images import image_edit
+
+        with pytest.raises(ValueError, match="markup"):
+            image_edit(b"img", "make it blue", model="gpt-image-2.5-flare", markup=b"m")
+        mock_image_edit.assert_not_called()
+
+    @patch('litellm.image_edit')
+    def test_image_edit_drops_response_format_for_gpt_image(self, mock_image_edit):
+        """image_edit must also drop response_format for gpt-image-* and scope drop_params."""
+        from praisonai.capabilities.images import image_edit
+
+        mock_response = Mock()
+        mock_response.data = []
+        mock_image_edit.return_value = mock_response
+
+        image_edit(b"imgbytes", "make it blue", model="gpt-image-2.5-flare")
+
+        captured = mock_image_edit.call_args.kwargs
+        assert 'response_format' not in captured
+        assert captured.get('drop_params') is True
 
 
 class TestFilesCapabilities:
@@ -428,34 +630,116 @@ class TestVideoDefaultModelParity:
 
     Guards against cross-surface default drift (issue #5172): the wrapper
     ``video_generate`` / ``avideo_generate`` defaults must match the canonical
-    ``VideoAgent.DEFAULT_MODEL`` (``openai/sora-2``).
+    ``VideoAgent.DEFAULT_MODEL`` (``vertex_ai/veo-3.1-fast-generate-001``).
     """
 
-    def _default_of(self, func, param="model"):
-        import inspect
-        return inspect.signature(func).parameters[param].default
-
-    def test_canonical_default_is_sora2(self):
+    def test_canonical_default_is_a_model_still_served(self):
         """VideoAgent.DEFAULT_MODEL is the single source of truth."""
         from praisonaiagents.agent.video_agent import VideoAgent
-        assert VideoAgent.DEFAULT_MODEL == "openai/sora-2"
+        assert VideoAgent.DEFAULT_MODEL == "vertex_ai/veo-3.1-fast-generate-001"
 
     def test_video_generate_default_matches_canonical(self):
         """Sync wrapper default matches VideoAgent.DEFAULT_MODEL."""
         from praisonaiagents.agent.video_agent import VideoAgent
+        from unittest.mock import patch
         from praisonai.capabilities.videos import video_generate
-        assert self._default_of(video_generate) == VideoAgent.DEFAULT_MODEL
+        with patch("litellm.video_generation") as generate:
+            result = video_generate("a cat")
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert result.model == VideoAgent.DEFAULT_MODEL
 
     def test_avideo_generate_default_matches_canonical(self):
         """Async wrapper default matches VideoAgent.DEFAULT_MODEL."""
         from praisonaiagents.agent.video_agent import VideoAgent
+        import asyncio
+        from unittest.mock import AsyncMock, patch
         from praisonai.capabilities.videos import avideo_generate
-        assert self._default_of(avideo_generate) == VideoAgent.DEFAULT_MODEL
+        with patch("litellm.avideo_generation", new_callable=AsyncMock) as generate:
+            result = asyncio.run(avideo_generate("a cat"))
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert generate.call_args.kwargs["seconds"] == "4"
+        assert result.model == VideoAgent.DEFAULT_MODEL
 
-    def test_sync_and_async_defaults_agree(self):
-        """Sync and async wrapper defaults must not drift apart."""
-        from praisonai.capabilities.videos import video_generate, avideo_generate
-        assert self._default_of(video_generate) == self._default_of(avideo_generate)
+    @pytest.mark.parametrize("options, duration", [
+        ([], 4),
+        (["-m", "vertex_ai/veo-3.1-fast-generate-001"], None),
+    ])
+    def test_videos_command_default_matches_canonical(self, options, duration):
+        """``praisonai videos`` sends VideoAgent.DEFAULT_MODEL when no model is named."""
+        from unittest.mock import MagicMock, patch
+        from praisonaiagents.agent.video_agent import VideoAgent
+        from praisonai_code.cli.features import capabilities
+        generate = MagicMock()
+        with patch.object(capabilities, "_cap", return_value=generate):
+            assert capabilities.CapabilitiesHandler.handle_videos(None, ["a cat", *options]) == 0
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert generate.call_args.kwargs["duration"] == duration
+
+    @pytest.mark.parametrize("options, seconds", [
+        ([], "4"),
+        (["-m", "azure/sora-2"], None),
+    ])
+    def test_videos_command_output_saves_the_finished_video(self, options, seconds, tmp_path, capsys):
+        """``--output`` was read and never used: the video was billed and lost."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        job = SimpleNamespace(id="video_1", status="queued")
+        done = SimpleNamespace(id="video_1", status="completed")
+        with patch("litellm.videos.video_generation", return_value=job) as generate, \
+             patch("litellm.videos.video_status", return_value=done), \
+             patch("litellm.videos.video_content", return_value=b"mp4"):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", *options, "-o", str(output)]) == 0
+        assert output.read_bytes() == b"mp4"
+        assert generate.call_args.kwargs.get("seconds") == seconds
+        assert "video_1" in capsys.readouterr().out
+
+    def test_videos_command_checks_the_output_before_the_video_is_billed(self, tmp_path):
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        with patch("litellm.videos.video_generation") as generate:
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(tmp_path / "no" / "cat.mp4")]) == 1
+            protected = tmp_path / "cat.mp4"
+            protected.write_bytes(b"old")
+            with patch("os.access", side_effect=lambda path, mode: str(path) != str(protected)):
+                assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(protected)]) == 1
+        generate.assert_not_called()
+
+    def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        failed = SimpleNamespace(id="video_1", status="failed", error="blocked by the provider")
+        with patch("litellm.videos.video_generation", return_value=failed), \
+             patch("litellm.videos.video_status", return_value=failed):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(output)]) == 1
+        assert "blocked by the provider" in capsys.readouterr().out
+        assert not output.exists()
+
+    @pytest.mark.parametrize("options, seconds", [
+        ({}, "4"),
+        ({"duration": 6}, "6"),
+        ({"seconds": "8"}, "8"),
+        ({"model": "azure/sora-2"}, None),
+        ({"model": "vertex_ai/veo-3.1-fast-generate-001"}, None),
+    ])
+    def test_default_model_keeps_four_seconds(self, options, seconds):
+        """Veo bills 8 seconds when no length is sent; Sora 2 made 4."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation") as generate:
+            video_generate("a cat", **options)
+        assert generate.call_args.kwargs.get("seconds") == seconds
+
+    def test_missing_google_package_names_the_install(self):
+        """The Vertex AI default needs google-auth; say so instead of "No module"."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation", side_effect=RuntimeError("No module named 'google'")):
+            with pytest.raises(ImportError, match="pip install google-auth"):
+                video_generate("a cat")
 
 
 class TestCapabilitiesModuleImports:
@@ -500,6 +784,34 @@ class TestCapabilitiesModuleImports:
 class TestCLICapabilitiesHandler:
     """Tests for CLI capabilities handler."""
     
+    @pytest.mark.parametrize("command, model", [
+        (["videos", "a cat", "--model", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model=azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "-m", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model", "first", "-m", "second"], "second"),
+        (["completions", "hi", "--model", "azure/my-model"], "azure/my-model"),
+        (["moderate", "--model", "azure/my-moderation", "--", "some text"], "azure/my-moderation"),
+        (["images", "generate", "a cat", "--model", "azure/my-image"], "azure/my-image"),
+        (["images", "edit", "in.png", "make it red", "--model", "azure/my-image"], "azure/my-image"),
+    ])
+    def test_named_model_reaches_the_command(self, monkeypatch, command, model):
+        """The main parser also has --model and must not keep the value to itself."""
+        from unittest.mock import MagicMock
+        from praisonai.cli.legacy.dispatch import argparse_builder
+        from praisonai_code.cli.features import capabilities
+        from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+        call = MagicMock()
+        monkeypatch.setattr(capabilities, "_cap", lambda *_: call)
+        monkeypatch.setattr("sys.argv", ["praisonai", *command])
+        # Under pytest the parser is given no arguments: let it read sys.argv.
+        build = argparse_builder.build_argument_parser
+        monkeypatch.setattr(argparse_builder, "build_argument_parser", lambda _: build(False))
+        with pytest.raises(SystemExit):
+            PraisonAI().parse_args()
+        assert call.call_args.kwargs["model"] == model
+        assert not any("--model" in str(value) for value in call.call_args.kwargs.values())
+
     def test_handler_exists(self):
         """Test CapabilitiesHandler can be imported."""
         from praisonai.cli.features import CapabilitiesHandler
@@ -560,6 +872,78 @@ class TestNewCapabilities:
         assert result.id == "msg-abc123"
         assert len(result.content) == 1
     
+    @pytest.mark.offline
+    @pytest.mark.asyncio
+    async def test_messages_create_routes_sonnet_55(self, monkeypatch):
+        import json
+        import httpx
+        import litellm
+        from praisonai.capabilities.messages import amessages_create, messages_create
+
+        # Force the same route selection as a model map missing this model.
+        monkeypatch.setattr(litellm, "anthropic_models", [])
+        requests = []
+
+        def reply(request):
+            body = json.loads(request.content)
+            requests.append((str(request.url), body))
+            return httpx.Response(200, request=request, json={
+                "id": "msg_fixture", "model": body["model"], "type": "message",
+                "role": "assistant", "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn", "stop_sequence": None,
+                "usage": {"input_tokens": 9, "output_tokens": 3},
+            })
+
+        async def async_reply(client, request, **kwargs):
+            return reply(request)
+
+        monkeypatch.setattr(httpx.Client, "send", lambda client, request, **kwargs: reply(request))
+        monkeypatch.setattr(httpx.AsyncClient, "send", async_reply)
+        options = {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "api_base": "https://fixture.invalid",
+            "api_key": "fixture-key",
+        }
+        assert messages_create(**options).content == [{"type": "text", "text": "hello"}]
+        assert (await amessages_create(**options)).content == [{"type": "text", "text": "hello"}]
+
+        assert len(requests) == 2
+        for url, body in requests:
+            assert url == "https://fixture.invalid/v1/messages"
+            assert body["model"] == "claude-sonnet-5-5"
+            assert not {"temperature", "top_p", "top_k"}.intersection(body)
+
+    def test_messages_create_preserves_sampling_for_another_model(self):
+        from unittest.mock import MagicMock, patch
+        from praisonai.capabilities.messages import messages_create
+
+        litellm = MagicMock()
+        with patch.dict("sys.modules", {"litellm": litellm}):
+            messages_create(
+                [{"role": "user", "content": "Hello"}],
+                model="claude-sonnet-4-6",
+                temperature=0.3,
+                top_p=0.8,
+            )
+
+        request = litellm.completion.call_args.kwargs
+        assert request["model"] == "claude-sonnet-4-6"
+        assert request["temperature"] == 0.3
+        assert request["top_p"] == 0.8
+
+    @pytest.mark.parametrize("sampling", [{"temperature": 0.5}, {"top_p": 0.8}, {"top_k": 5}])
+    def test_messages_create_rejects_unsupported_sonnet_55_sampling(self, sampling):
+        from unittest.mock import MagicMock, patch
+        from praisonai.capabilities.messages import messages_create
+        from praisonaiagents.errors import ValidationError
+
+        litellm = MagicMock()
+        with patch.dict("sys.modules", {"litellm": litellm}):
+            with pytest.raises(ValidationError, match="does not support sampling"):
+                messages_create([{"role": "user", "content": "Hello"}], **sampling)
+
+        litellm.completion.assert_not_called()
+
     def test_guardrail_result_dataclass(self):
         """Test GuardrailResult dataclass."""
         from praisonai.capabilities.guardrails import GuardrailResult
@@ -593,7 +977,27 @@ class TestNewCapabilities:
         )
         
         assert session.id == "realtime-abc123"
-    
+
+    def test_realtime_connect_defaults_to_gpt_realtime(self):
+        """Default model must be the GA (non-deprecated) gpt-realtime-2.1 id."""
+        from praisonai.capabilities.realtime import realtime_connect
+
+        session = realtime_connect(api_base="wss://api.openai.com")
+
+        assert session.model == "gpt-realtime-2.1"
+        assert "model=gpt-realtime-2.1" in session.url
+
+    def test_arealtime_connect_defaults_to_gpt_realtime(self):
+        """Async default model must match the sync GA gpt-realtime-2.1 id."""
+        import asyncio
+
+        from praisonai.capabilities.realtime import arealtime_connect
+
+        session = asyncio.run(arealtime_connect(api_base="wss://api.openai.com"))
+
+        assert session.model == "gpt-realtime-2.1"
+        assert "model=gpt-realtime-2.1" in session.url
+
     def test_mcp_result_dataclass(self):
         """Test MCPResult dataclass."""
         from praisonai.capabilities.mcp import MCPResult
@@ -672,6 +1076,21 @@ class TestCapabilityImports:
         """Test container_files module imports."""
         from praisonai.capabilities import container_file_read
         assert callable(container_file_read)
+
+    def test_unimplemented_container_stubs_not_advertised(self):
+        """Backend-less container stubs stay importable but are not in __all__."""
+        import praisonai.capabilities as caps
+        stubs = [
+            'container_create', 'acontainer_create',
+            'container_file_read', 'acontainer_file_read',
+            'container_file_write', 'acontainer_file_write',
+            'container_file_list', 'acontainer_file_list',
+        ]
+        for name in stubs:
+            assert name not in caps.__all__
+            assert callable(getattr(caps, name))
+        with pytest.raises(NotImplementedError):
+            caps.container_create(image="python:3.11")
 
 
 class TestEmbeddingAliases:
@@ -871,3 +1290,124 @@ class TestGuardrailFailClosed:
 
         result = asyncio.run(_run())
         assert result.passed is False
+
+
+class TestVideoGenerateKwargs:
+    """video_generate must only send OpenAI Videos API field names upstream.
+
+    LiteLLM forwards unknown keys (e.g. ``duration``) verbatim to
+    OpenAI-compatible ``/v1/videos`` servers, which reject them.
+    """
+
+    @patch('litellm.video_generation')
+    def test_defaults_send_no_duration_or_aspect_ratio(self, mock_gen):
+        from praisonai.capabilities.videos import video_generate
+
+        mock_gen.return_value = SimpleNamespace(id="video_1", status="queued")
+        result = video_generate("a boat", model="openai/my-video-model")
+
+        sent = mock_gen.call_args.kwargs
+        assert "duration" not in sent
+        assert "aspect_ratio" not in sent
+        assert "seconds" not in sent
+        assert result.id == "video_1"
+        assert result.status == "queued"
+
+    @patch('litellm.video_generation')
+    def test_duration_maps_to_seconds(self, mock_gen):
+        from praisonai.capabilities.videos import video_generate
+
+        mock_gen.return_value = SimpleNamespace(id="video_1", status="queued")
+        video_generate("a boat", model="openai/my-video-model", duration=8)
+
+        sent = mock_gen.call_args.kwargs
+        assert sent["seconds"] == "8"
+        assert "duration" not in sent
+
+    @patch('litellm.video_generation')
+    def test_explicit_seconds_and_size_win(self, mock_gen):
+        from praisonai.capabilities.videos import video_generate
+
+        mock_gen.return_value = SimpleNamespace(id="video_1", status="queued")
+        video_generate(
+            "a boat", model="openai/my-video-model", duration=8, seconds="4", size="1344x768"
+        )
+
+        sent = mock_gen.call_args.kwargs
+        assert sent["seconds"] == "4"
+        assert sent["size"] == "1344x768"
+
+    def test_async_uses_same_mapping(self):
+        import asyncio
+        from praisonai.capabilities.videos import avideo_generate
+
+        async def fake(**kwargs):
+            fake.kwargs = kwargs
+            return SimpleNamespace(id="video_2", status="queued")
+
+        with patch('litellm.avideo_generation', fake):
+            asyncio.run(
+                avideo_generate("a boat", model="openai/my-video-model", aspect_ratio="9:16")
+            )
+
+        assert "duration" not in fake.kwargs
+        assert fake.kwargs["aspect_ratio"] == "9:16"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_speech_default_model_uses_chat_audio(monkeypatch, use_async):
+    """The default OpenAI voice speaks through a chat completion, not /audio/speech."""
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+
+    import litellm
+    from praisonai.capabilities import aspeech, speech
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+    audio = SimpleNamespace(data=base64.b64encode(b"AUDIO").decode(), transcript="Hello")
+    choice = SimpleNamespace(message=SimpleNamespace(audio=audio), finish_reason="stop")
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[choice])
+
+    async def acompletion(**kwargs):
+        return completion(**kwargs)
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    result = asyncio.run(aspeech("Hello")) if use_async else speech("Hello")
+
+    assert (result.audio, result.model) == (b"AUDIO", "openai/gpt-audio-1.5")
+    assert calls[0]["model"] == "openai/gpt-audio-1.5"
+    assert calls[0]["audio"] == {"voice": "alloy", "format": "mp3"}
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_default_speech_keeps_its_model_name_on_a_litellm_proxy(monkeypatch, use_async):
+    """A proxy looks the model up exactly as sent, so the bare name must stay."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import litellm
+    from praisonai.capabilities import aspeech, speech
+
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    calls = []
+
+    def fake_speech(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(content=b"AUDIO")
+
+    async def fake_aspeech(**kwargs):
+        return fake_speech(**kwargs)
+
+    monkeypatch.setattr(litellm, "speech", fake_speech)
+    monkeypatch.setattr(litellm, "aspeech", fake_aspeech)
+    result = asyncio.run(aspeech("Hello")) if use_async else speech("Hello")
+
+    assert (result.audio, calls[0]["model"]) == (b"AUDIO", "tts-1")

@@ -9,6 +9,8 @@ from typing import List, Optional
 
 import typer
 
+from praisonai_bot.cli.commands.pairing import app as pairing_app
+
 app = typer.Typer(
     help="Manage the PraisonAI Gateway server",
     no_args_is_help=True,
@@ -115,11 +117,16 @@ def _ensure_config_current(config_path: str) -> None:
     if isinstance(result, str):
         print(f"config: {result}")
         raise typer.Exit(78)
-    reasons, from_version, to_version = result
-    applied = _repair_config_version(config_path)
+    _, from_version, to_version = result
+    try:
+        applied = _repair_config_version(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"config: {exc}")
+        raise typer.Exit(78) from exc
     for reason in applied:
         print(f"config: {reason}")
-    print(f"config: migrated config_version {from_version} -> {to_version}")
+    if from_version != to_version:
+        print(f"config: migrated config_version {from_version} -> {to_version}")
 
 
 @app.command("start")
@@ -228,6 +235,26 @@ def gateway_start(
         "reverse proxy this keeps per-IP rate-limits and the operator id keyed "
         "on the real client; unattributable proxies fail closed (#5312)",
     ),
+    pure: bool = typer.Option(
+        False, "--pure", "--no-plugins", "--safe-mode",
+        help="Safe mode for incident triage: skip external plugins and inbound "
+        "YAML hooks so only the core agent + channels serve (equivalent to "
+        "PRAISONAI_NO_PLUGINS=1); config is not modified (#5747)",
+    ),
+    tunnel: Optional[str] = typer.Option(
+        None, "--tunnel",
+        help="Give the gateway a public address with an installed tunnel program: "
+        "cloudflared | ngrok. A free address changes at each start. Every request "
+        "then needs the gateway token (a strong one), local requests too. Add "
+        "--trusted-proxy 127.0.0.1 to rate-limit each visitor separately (#8519)",
+    ),
+    tracing: Optional[bool] = typer.Option(
+        None, "--tracing/--no-tracing",
+        help="Publish a start and an end event for each WebSocket and channel turn "
+        "on the default EventBus, for a plugin that exports traces. Events carry no "
+        "message text, but a session id can contain a user's phone number or email "
+        "address. Defaults to the config's gateway.tracing (off) (#8577)",
+    ),
 ):
     """Start the gateway server.
 
@@ -246,10 +273,18 @@ def gateway_start(
         praisonai gateway start --config gateway.yaml --openai-api --mcp
         praisonai gateway start --config gateway.yaml --reliability production
         praisonai gateway start --config gateway.yaml --max-concurrent-runs 8 --queue-depth 32
+        praisonai gateway start --config gateway.yaml --safe-mode
+        praisonai gateway start --config gateway.yaml --tunnel cloudflared
         GATEWAY_PORT=9000 praisonai gateway start
     """
     import os
     from ..features.gateway import GatewayHandler
+
+    # A direct Python call that omits the option gets Typer's OptionInfo here.
+    tunnel = tunnel if isinstance(tunnel, str) else None
+    tracing = tracing if isinstance(tracing, bool) else None
+    if tunnel not in (None, "cloudflared", "ngrok"):
+        raise typer.BadParameter("Expected cloudflared or ngrok.", param_hint="--tunnel")
 
     # Check for GATEWAY_PORT environment variable if port not specified
     if port is None:
@@ -257,6 +292,11 @@ def gateway_start(
             port = int(os.environ.get("GATEWAY_PORT", "8765"))
         except ValueError:
             port = 8765
+
+    # Set before the --verify-turn pre-flight below so its agent turn also
+    # skips plugins; handler.start persists it for ``restart`` (#5747).
+    if pure:
+        os.environ["PRAISONAI_NO_PLUGINS"] = "1"
 
     # Resolve one canonical gateway config shared with onboard/doctor (#3880).
     # Without this, no --config silently started WebSocket-only with NO channels
@@ -421,6 +461,9 @@ def gateway_start(
             if isinstance(trusted_proxy, (list, tuple))
             else None
         ),
+        safe_mode=True if pure else None,
+        tunnel=tunnel,
+        tracing=tracing,
     )
     raise typer.Exit(code if isinstance(code, int) else 0)
 
@@ -640,6 +683,19 @@ def gateway_status(
         try:
             handler = GatewayHandler()
             handler.status(host=host, port=port, deep=deep)
+            info_status, info = _fetch_gateway(host, port, "/info")
+            if info_status is not None:
+                access = _summarise_access(host, info_status, info)
+                if access["authorized"]:
+                    scopes = access.get("scopes")
+                    scope_s = ", ".join(scopes) if scopes is not None else "unknown"
+                    print(f"  Access: authorized (scopes: {scope_s})")
+                elif access["authorized"] is False:
+                    print(f"  Access: credential refused (HTTP {info_status})")
+                else:
+                    print(f"  Access: unknown (/info returned HTTP {info_status})")
+                if access.get("next_step"):
+                    print(f"  Next step: {access['next_step']}")
             if deep and config and os.path.exists(config):
                 from praisonai_bot.daemon.launchd import get_logs
 
@@ -705,6 +761,7 @@ from praisonai_bot.gateway.preflight import (  # noqa: E402 — re-exported for 
     check_gateway_running as _check_gateway_running,
     check_inbound as _check_inbound,
     check_runtime as _check_runtime,
+    load_channels_mapping,
     probe_channels as _probe_channels,
     probe_results_to_dict as _probe_results_to_dict,
     resolve_env_token as _resolve_env_token,
@@ -785,11 +842,10 @@ def _preflight_tools(config: str, strict_tools: bool = True) -> None:
     ``strict_tools: false`` also disables the gate so operators can opt into a
     partial tool set from config alone.
     """
-    import yaml
+    from praisonai_bot.bots._config_compose import load_composed_yaml
 
     try:
-        with open(config) as fh:
-            cfg = yaml.safe_load(fh) or {}
+        cfg = load_composed_yaml(config) or {}
     except Exception:  # pragma: no cover — defensive; start will surface it
         return
 
@@ -840,17 +896,14 @@ def _preflight_tools(config: str, strict_tools: bool = True) -> None:
 
 def _load_channels(config: str) -> dict:
     """Load the ``channels`` mapping from a gateway.yaml file (or exit)."""
-    import os
-    import yaml
-
-    if not os.path.exists(config):
+    try:
+        return load_channels_mapping(config)
+    except FileNotFoundError as exc:
         print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    return cfg.get("channels", {})
+        raise typer.Exit(1) from exc
+    except ValueError as exc:
+        print(f"Could not resolve gateway config: {exc}", file=sys.stderr)
+        raise typer.Exit(78) from exc
 
 
 def _compute_secret_availability(channels: dict) -> dict:
@@ -919,26 +972,80 @@ def _resolve_gateway_auth_token() -> str:
     return ""
 
 
-def _fetch_gateway_json(host: str, port: int, path: str, timeout: float = 5.0):
-    """GET a JSON gateway endpoint over loopback, returning None on failure.
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
+
+def _fetch_gateway(host: str, port: int, path: str, timeout: float = 5.0):
+    """GET a JSON gateway endpoint, returning ``(http_status, body)``.
+
+    ``http_status`` is ``None`` when nothing answered, so callers can tell an
+    unreachable gateway apart from one that refused the credential (#5776).
     Attaches the loopback-only bearer token (resolved from the environment or
     the persisted ``~/.praisonai/.env``) so authenticated gateways still
     answer, without leaking the credential onto a remote plaintext hop.
     """
     import json
+    import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}{path}"
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}{path}"
     try:
         req = urllib.request.Request(url)
         token = _resolve_gateway_auth_token()
-        if token and host in ("127.0.0.1", "localhost", "::1"):
+        if token and host in _LOOPBACK_HOSTS:
             req.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return json.loads(response.read().decode())
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
     except Exception:
-        return None
+        return None, None
+
+
+def _fetch_gateway_json(host: str, port: int, path: str, timeout: float = 5.0):
+    """GET a JSON gateway endpoint over loopback, returning None on failure."""
+    status, body = _fetch_gateway(host, port, path, timeout)
+    return body if status == 200 else None
+
+
+def _summarise_access(host: str, info_status, info) -> dict:
+    """Classify what this CLI's credential may do on a reachable gateway (#5776).
+
+    Distinguishes "reachable but the credential was refused" and "reachable
+    with limited operator scopes" from a dead socket, with a named next step.
+    """
+    if info_status == 200 and isinstance(info, dict):
+        scopes = info.get("scopes")
+        access = {"authorized": True, "scopes": scopes}
+        if scopes is not None and not ({"admin", "write"} & set(scopes)):
+            access["next_step"] = (
+                "credential lacks operator write/admin scope; grant it via "
+                "gateway.auth_scopes in the gateway config"
+            )
+        return access
+    if info_status not in (401, 403):
+        # No auth decision was made (timeout, 404, 5xx): don't blame the token.
+        return {"authorized": None, "http_status": info_status}
+    access = {"authorized": False, "http_status": info_status}
+    if host not in _LOOPBACK_HOSTS:
+        access["next_step"] = (
+            "the CLI only sends GATEWAY_AUTH_TOKEN to loopback; run "
+            "`praisonai gateway status` on the gateway host"
+        )
+    elif not _resolve_gateway_auth_token():
+        access["next_step"] = (
+            "no GATEWAY_AUTH_TOKEN found; export it or run "
+            "`praisonai gateway doctor --fix`"
+        )
+    else:
+        access["next_step"] = (
+            "GATEWAY_AUTH_TOKEN was rejected; it does not match the "
+            "running gateway's auth token"
+        )
+    return access
 
 
 def _build_status_snapshot(host: str, port: int) -> dict:
@@ -966,8 +1073,12 @@ def _build_status_snapshot(host: str, port: int) -> dict:
     except Exception as exc:  # noqa: BLE001
         snapshot["daemon"] = {"error": str(exc)}
 
-    health = _fetch_gateway_json(host, port, "/health")
-    info = _fetch_gateway_json(host, port, "/info")
+    health_status, health = _fetch_gateway(host, port, "/health")
+    if health_status != 200:
+        health = None
+    info_status, info = _fetch_gateway(host, port, "/info")
+    if info_status != 200:
+        info = None
 
     if info:
         snapshot["version"] = info.get("version")
@@ -998,6 +1109,7 @@ def _build_status_snapshot(host: str, port: int) -> dict:
         # (#5363, greptile P1).
         if info is None and snapshot.get("version") is None:
             snapshot["version_unavailable"] = "info_unreachable"
+        snapshot["access"] = _summarise_access(host, info_status, info)
 
     return snapshot
 
@@ -1029,8 +1141,32 @@ def _render_probe_results(results: dict, json_output: bool = False) -> bool:
         else:
             detail = getattr(r, "error", None) or "unknown error"
         print(f"{name:<12} {mark}  {detail}")
+        # Advisory only: a warning never changes the verdict or the exit code.
+        for warning in (getattr(r, "details", None) or {}).get("warnings") or []:
+            print(f"  ⚠ {warning}")
 
     return all_ok
+
+
+def _run_turn(config, channels, channel, turn, probe_ok, payload, json_output) -> bool:
+    """Run ``--turn``, fill ``payload["turn"]`` and print the text form."""
+    import asyncio
+
+    target = channel or next(iter(channels)) or None
+    error = None
+    if not target:
+        error = "--turn requires at least one configured channel"
+    elif not probe_ok:
+        error = f"channel '{target}' probe failed — cannot run --turn"
+    ok, message = (False, error) if error else asyncio.run(
+        _run_gateway_turn_test(config, target, turn)
+    )
+    payload["turn"] = {"channel": target, "ok": ok, "response": message}
+    if not json_output:
+        if not error:
+            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
+        print(message if ok else f"Error: {message}")
+    return ok
 
 
 @app.command("doctor")
@@ -1061,6 +1197,14 @@ def gateway_doctor(
         False,
         "--dry-run",
         help="With --fix, preview repairs without writing anything",
+    ),
+    restore_config: bool = typer.Option(
+        False,
+        "--restore-config",
+        help=(
+            "Restore gateway.yaml from the .bak saved before its last "
+            "edit or repair (the replaced file becomes the new .bak, which can contain older credentials)"
+        ),
     ),
 ):
     """Validate every configured channel's credentials (pre-flight check).
@@ -1093,6 +1237,25 @@ def gateway_doctor(
     import json
 
     config = _resolve_doctor_config(config)
+
+    if restore_config:
+        if fix or dry_run:
+            raise typer.BadParameter("--restore-config cannot be combined with --fix or --dry-run")
+
+        from praisonai_bot.gateway.admin import restore_config as _restore
+
+        try:
+            src = _restore(config)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot restore {config}: {exc}", file=sys.stderr)
+            raise typer.Exit(1)
+        if json_output:
+            import json
+
+            print(json.dumps({"restored": config, "backup": src}))
+        else:
+            print(f"Restored {config} from {src}")
+        return
 
     health_results = _run_gateway_health_checks(config, fix=fix, dry_run=dry_run)
     auth_health = _health_result(health_results, "core/gateway/auth-token")
@@ -1132,9 +1295,10 @@ def gateway_doctor(
         if config_health.repair and config_health.repair.message:
             config_fix_report = config_health.repair.message
 
-    extension_results = [
+    # Built-in checks have their own lines below, except for one that failed.
+    listed_results = [
         result for result in health_results
-        if not result.check_id.startswith("core/gateway/")
+        if result.error or not result.check_id.startswith("core/gateway/")
     ]
     health_failed = any(
         finding.severity == "error"
@@ -1155,7 +1319,7 @@ def gateway_doctor(
             f"{summary['checksRun']} run, {summary['repaired']} repaired, "
             f"{summary['validated']} validated"
         )
-        for result in extension_results:
+        for result in listed_results:
             for finding in result.residual_findings:
                 hint = f"; fix: {finding.fix_description}" if finding.fix_description else ""
                 print(
@@ -1163,24 +1327,25 @@ def gateway_doctor(
                     f"{finding.message}{hint}"
                 )
 
+    findings: dict = {}
+    if gateway_secret_error:
+        findings["gateway_auth_token"] = "weak"
+    if auth_check_error:
+        findings["gateway_auth_token_check_error"] = auth_check_error
+    if config_migration:
+        findings["config_version"] = "out-of-date"
+    if config_version_error:
+        findings["config_version"] = "unsupported"
+        findings["config_version_error"] = config_version_error
+    if fix_report:
+        findings["fix"] = fix_report
+    if config_fix_report:
+        findings["config_fix"] = config_fix_report
+
     channels = _load_channels(config)
 
     if not channels:
-        payload: dict = {"probes": {}}
-        payload["health"] = _health_payload(health_results)
-        if gateway_secret_error:
-            payload["gateway_auth_token"] = "weak"
-        if auth_check_error:
-            payload["gateway_auth_token_check_error"] = auth_check_error
-        if config_migration:
-            payload["config_version"] = "out-of-date"
-        if config_version_error:
-            payload["config_version"] = "unsupported"
-            payload["config_version_error"] = config_version_error
-        if fix_report:
-            payload["fix"] = fix_report
-        if config_fix_report:
-            payload["config_fix"] = config_fix_report
+        payload: dict = {"probes": {}, "health": _health_payload(health_results), **findings}
         if json_output:
             print(json.dumps(payload, indent=2))
         else:
@@ -1204,19 +1369,7 @@ def gateway_doctor(
     }
     if availability:
         payload["secrets"] = availability
-    if gateway_secret_error:
-        payload["gateway_auth_token"] = "weak"
-    if auth_check_error:
-        payload["gateway_auth_token_check_error"] = auth_check_error
-    if config_migration:
-        payload["config_version"] = "out-of-date"
-    if config_version_error:
-        payload["config_version"] = "unsupported"
-        payload["config_version_error"] = config_version_error
-    if fix_report:
-        payload["fix"] = fix_report
-    if config_fix_report:
-        payload["config_fix"] = config_fix_report
+    payload.update(findings)
 
     if not json_output:
         _print_secret_availability(availability)
@@ -1224,11 +1377,11 @@ def gateway_doctor(
         if gateway_secret_error:
             print(gateway_secret_error)
         if config_migration:
-            print(
-                "config: out of date (config_version "
-                f"{config_migration[1]} -> {config_migration[2]}); "
-                "run 'gateway doctor --fix'"
-            )
+            _, from_version, to_version = config_migration
+            message = "config: out of date"
+            if from_version != to_version:
+                message += f" (config_version {from_version} -> {to_version})"
+            print(f"{message}. Run 'gateway doctor --fix'.")
 
     if health_failed:
         if json_output:
@@ -1241,38 +1394,10 @@ def gateway_doctor(
             print(json.dumps(payload, indent=2))
         raise typer.Exit(1)
 
-    if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if json_output:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        if not ok or not all_ok:
-            raise typer.Exit(1)
-        return
-
+    turn_ok = not turn or _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output)
     if json_output:
         print(json.dumps(payload, indent=2))
-    if not all_ok:
+    if not turn_ok or not all_ok:
         raise typer.Exit(1)
 
 
@@ -1400,6 +1525,11 @@ def gateway_test(
                     probe = getattr(runtime_result, key)
                     mark = "✓" if probe.ok else "✗"
                     print(f"gateway {name:<6} {mark}  HTTP {probe.status_code or '—'}")
+                ready_body = runtime_result.ready.body
+                degraded = ready_body.get("degraded") if isinstance(ready_body, dict) else None
+                if degraded and isinstance(degraded, list):
+                    # ascii(): the body comes from the network, so escape it.
+                    print(f"  - degraded: {', '.join(map(ascii, degraded))}")
         else:
             running_ok, running_msg = _check_gateway_running(config)
             payload["running"] = {"ok": running_ok, "message": running_msg}
@@ -1440,29 +1570,7 @@ def gateway_test(
         failed = failed or not inbound_result.ok
 
     if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if not json_output:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        failed = failed or not ok
+        failed = not _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output) or failed
 
     if json_output:
         print(json.dumps(payload, indent=2))
@@ -1471,8 +1579,16 @@ def gateway_test(
         raise typer.Exit(1)
 
 
-@app.command("channels")
+channels_app = typer.Typer(
+    help="List, probe and edit channels in gateway.yaml",
+    invoke_without_command=True,
+)
+app.add_typer(channels_app, name="channels")
+
+
+@channels_app.callback()
 def gateway_channels(
+    ctx: typer.Context,
     config: str = typer.Option("gateway.yaml", "--config", "-c", help="Path to gateway.yaml"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
     probe: bool = typer.Option(False, "--probe", help="Probe each channel's credentials"),
@@ -1489,8 +1605,8 @@ def gateway_channels(
         praisonai gateway channels --probe
         praisonai gateway channels --available
     """
-    import os
-    import yaml
+    if ctx.invoked_subcommand is not None:
+        return
 
     if available:
         try:
@@ -1523,14 +1639,7 @@ def gateway_channels(
 
     config = _resolve_doctor_config(config)
 
-    if not os.path.exists(config):
-        print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    channels = cfg.get("channels", {})
+    channels = _load_channels(config)
 
     if not channels:
         print("No channels configured.")
@@ -1580,6 +1689,128 @@ def gateway_channels(
             print(f"{name:<20} {platform:<12} {has_token:<12}")
 
 
+def _parse_channel_settings(pairs: Optional[List[str]]) -> dict:
+    """Parse repeated ``--set key=value`` flags; values are YAML-typed."""
+    import yaml
+
+    settings = {}
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            print(f"Error: --set expects key=value, got {pair!r}")
+            raise typer.Exit(1)
+        settings[key.strip()] = yaml.safe_load(value) if value else ""
+    return settings
+
+
+def _edit_channel(
+    ctx: typer.Context, config: Optional[str], name: str, settings=None, *, remove=False, must_exist=True
+) -> None:
+    """Run one validated channel edit, mapping failures to CLI exits (#6079)."""
+    import os
+
+    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.gateway.admin import _editable_channels, edit_gateway_channel
+
+    # ``gateway channels --config X <cmd>`` applies to the subcommand too.
+    config = _resolve_doctor_config(config or ctx.parent.params.get("config") or "gateway.yaml")
+    if not os.path.exists(config):
+        print(f"Error: Config file not found: {config}")
+        raise typer.Exit(1)
+    try:
+        exists = name in _editable_channels(load_composed_yaml(config) or {})
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        raise typer.Exit(1) from exc
+    if must_exist and not exists:
+        print(f"Error: channel {name!r} is not configured in {config}")
+        raise typer.Exit(1)
+    if not must_exist and exists:
+        print(f"Error: channel {name!r} already exists in {config}; use 'update'")
+        raise typer.Exit(1)
+    try:
+        edit_gateway_channel(config, name, settings, remove=remove)
+    except ValueError as exc:
+        print(f"Error: {exc}\nNo changes written to {config}.")
+        raise typer.Exit(1) from exc
+
+
+@channels_app.command("add")
+def gateway_channels_add(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Channel name, e.g. 'telegram'"),
+    platform: Optional[str] = typer.Option(None, "--platform", help="Platform (default: the channel name)"),
+    token: Optional[str] = typer.Option(
+        None, "--token",
+        help="Channel token (default: ${VAR} reference to the platform's credential env var)",
+    ),
+    set_: Optional[List[str]] = typer.Option(None, "--set", help="Extra setting key=value (repeatable)"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to gateway.yaml"),
+):
+    """Add one channel to gateway.yaml without touching the others.
+
+    Examples:
+        praisonai gateway channels add telegram
+        praisonai gateway channels add support --platform discord --set group_policy=mention_only
+    """
+    from praisonai_bot.bots._config_schema import GatewayConfigSchema
+
+    platform = platform or name
+    settings = {"platform": platform}
+    settings["token"] = token if token is not None else GatewayConfigSchema._credential_env_ref(platform)
+    settings.update(_parse_channel_settings(set_))
+    _edit_channel(ctx, config, name, settings, must_exist=False)
+    print(f"Added channel {name!r}.")
+
+
+@channels_app.command("update")
+def gateway_channels_update(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Channel name to update"),
+    token: Optional[str] = typer.Option(None, "--token", help="New channel token"),
+    set_: Optional[List[str]] = typer.Option(None, "--set", help="Setting key=value (repeatable)"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to gateway.yaml"),
+):
+    """Update settings of one configured channel.
+
+    Examples:
+        praisonai gateway channels update telegram --set group_policy=mention_only
+    """
+    settings = _parse_channel_settings(set_)
+    if token is not None:
+        settings["token"] = token
+    if not settings:
+        print("Error: nothing to update; pass --set key=value, --token, or both")
+        raise typer.Exit(1)
+    _edit_channel(ctx, config, name, settings)
+    print(f"Updated channel {name!r}.")
+
+
+@channels_app.command("disable")
+def gateway_channels_disable(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Channel name to disable"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to gateway.yaml"),
+):
+    """Stop serving a channel but keep its config (sets ``enabled: false``).
+
+    Re-enable with ``praisonai gateway channels update <name> --set enabled=true``.
+    """
+    _edit_channel(ctx, config, name, {"enabled": False})
+    print(f"Disabled channel {name!r}.")
+
+
+@channels_app.command("remove")
+def gateway_channels_remove(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Channel name to remove"),
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to gateway.yaml"),
+):
+    """Delete a channel block from gateway.yaml."""
+    _edit_channel(ctx, config, name, remove=True)
+    print(f"Removed channel {name!r}.")
+
+
 def _resolve_gateway_rest_url(
     url: Optional[str],
     host: Optional[str] = None,
@@ -1609,8 +1840,9 @@ def _resolve_gateway_rest_url(
                 resolved_port = 8765
         else:
             resolved_port = port
+        scheme = "http"
         try:
-            from praisonai_bot.gateway.port_utils import GatewayPIDLock
+            from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint
 
             # Key the lock lookup by the requested host+port so a gateway on a
             # non-default endpoint is found instead of silently probing 8765.
@@ -1619,10 +1851,10 @@ def _resolve_gateway_rest_url(
             ).get_lock_info()
             if info and info.get("is_running"):
                 resolved_host, resolved_port = info["host"], info["port"]
+            scheme, _ = local_endpoint(resolved_host, resolved_port)
         except Exception:  # pragma: no cover — advisory only
             pass
         parsed = urlparse(f"http://{resolved_host}:{resolved_port}")
-        scheme = "http"
 
     rest_url = urlunparse(
         (scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
@@ -1640,15 +1872,28 @@ def _channel_control(
     port: Optional[int] = None,
 ) -> None:
     """POST a pause/resume/reconnect action to the running gateway."""
-    import requests
+    import json
     import sys
+    import urllib.request
+    from urllib.parse import quote, urlsplit
+
+    from praisonai_bot.gateway.port_utils import local_endpoint
 
     rest_url = _resolve_gateway_rest_url(url, host=host, port=port)
     try:
-        response = requests.post(f"{rest_url}api/channels/{name}/{action}", timeout=10)
-        response.raise_for_status()
+        endpoint = f"{rest_url}api/channels/{quote(name)}/{action}"
+        if url:
+            import requests
 
-        result = response.json()
+            response = requests.post(endpoint, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+        else:
+            at = urlsplit(rest_url)
+            _, tls = local_endpoint(at.hostname, at.port)
+            request = urllib.request.Request(endpoint, method="POST")
+            with urllib.request.urlopen(request, timeout=10, **tls) as response:
+                result = json.loads(response.read())
         if result.get("success"):
             print(f"✅ Channel '{name}' {action}{'ed' if action != 'pause' else 'd'} successfully")
         else:
@@ -1918,18 +2163,9 @@ def gateway_send(
     """
     import os
     import asyncio
-    import yaml
 
     config = _resolve_doctor_config(config)
-
-    if not os.path.exists(config):
-        print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    channels_cfg = cfg.get("channels", {})
+    channels_cfg = _load_channels(config)
     ch_cfg = channels_cfg.get(channel)
 
     if not ch_cfg:
@@ -2021,6 +2257,86 @@ def gateway_schema(
         sys.stdout.write(schema_json + "\n")
 
 
+@app.command("config")
+def gateway_config(
+    host: str = typer.Option("127.0.0.1", "--host", help="Gateway host (keys the persisted start-flags)"),
+    port: Optional[int] = typer.Option(None, "--port", help="Gateway port (keys the persisted start-flags)"),
+    config: Optional[str] = typer.Option(
+        None, "--config", "-c",
+        help="Declared gateway.yaml to merge (default: the file the running "
+        "gateway was started with, else auto-discovered)",
+    ),
+    resolved: bool = typer.Option(
+        False, "--resolved",
+        help="Print the resolved effective config (declared YAML ⊕ CLI "
+        "overrides), secret-redacted",
+    ),
+    export: Optional[str] = typer.Option(
+        None, "--export",
+        help="Write the resolved effective config to a YAML file for diff / "
+        "version control",
+    ),
+    no_redact: bool = typer.Option(
+        False, "--no-redact",
+        help="Do not redact secrets (local inspection only — never share)",
+    ),
+):
+    """Show or export the gateway's resolved effective configuration (#5646).
+
+    The running gateway's posture is split between the declared ``gateway.yaml``
+    and a hidden per-host:port start-flags side file that stores the CLI-only
+    runtime knobs so ``restart`` can replay them. This command merges both into
+    ONE inspectable document — the configuration actually in force — so the YAML
+    can be the single source of truth. Secrets are redacted by default, so the
+    output is safe to diff, review, and commit.
+
+    Examples:
+        praisonai gateway config --resolved
+        praisonai gateway config --export gateway.resolved.yaml
+        praisonai gateway config --resolved --port 9000
+    """
+    import os
+
+    from ..features.gateway import export_effective_config
+
+    if port is None:
+        try:
+            port = int(os.environ.get("GATEWAY_PORT", "8765"))
+        except ValueError:
+            port = 8765
+
+    # Discover the same onboarded config start/status use when none is passed so
+    # the merge reflects the declared file the operator actually maintains.
+    if config is None:
+        config = _resolve_gateway_config_path(None)
+
+    # Default action is --resolved so a bare ``gateway config`` is useful.
+    if not resolved and not export:
+        resolved = True
+
+    try:
+        text = export_effective_config(
+            host, port, config_file=config, redact=not no_redact
+        )
+    except ValueError as exc:
+        print(f"Could not resolve gateway config: {exc}", file=sys.stderr)
+        raise typer.Exit(1) from exc
+
+    if export:
+        from pathlib import Path
+
+        out_path = Path(export)
+        try:
+            out_path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            print(f"Failed to write {out_path}: {exc}")
+            raise typer.Exit(1)
+        print(f"Wrote resolved gateway config to {out_path}")
+
+    if resolved:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+
+
 hooks_app = typer.Typer(
     help="Manage inbound trigger hooks (POST /hooks/<path>) in gateway.yaml",
     no_args_is_help=True,
@@ -2055,6 +2371,138 @@ outbox_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(outbox_app, name="outbox")
+
+
+# ── Human-in-the-loop approvals (CLI leg of /api/approval/*) ──
+approvals_app = typer.Typer(
+    help="List, approve or deny parked tool approvals on a running gateway.",
+    no_args_is_help=True,
+)
+app.add_typer(approvals_app, name="approvals")
+
+# The same commands as `praisonai pairing`: a running gateway re-reads that store.
+app.add_typer(pairing_app, name="pair")
+
+_HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent only to loopback)")
+_PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
+
+
+def _approval_request(host: str, port: Optional[int], path: str, payload: Optional[dict] = None) -> dict:
+    """Call a gateway approval endpoint directly, without redirects or proxies."""
+    import http.client
+    import json
+    import os
+
+    if port is None:
+        try:
+            port = int(os.environ.get("GATEWAY_PORT", "8765"))
+        except ValueError:
+            port = 8765
+    headers = {"Accept": "application/json"}
+    data = json.dumps(payload).encode() if payload is not None else None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if host in _LOOPBACK_HOSTS:
+        token = _resolve_gateway_auth_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+    connection = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        connection.request("POST" if data is not None else "GET", path, data, headers)
+        response = connection.getresponse()
+        status = response.status
+        raw = response.read()
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"Gateway not reachable at {host}:{port}: {exc}")
+        raise typer.Exit(1) from exc
+    finally:
+        connection.close()
+
+    try:
+        body = json.loads(raw)
+    except (UnicodeError, ValueError):
+        body = None
+
+    if status != 200:
+        detail = body.get("error") if isinstance(body, dict) else None
+        suffix = f": {json.dumps(detail)}" if isinstance(detail, str) and detail else ""
+        print(f"Gateway refused the request (HTTP {status}){suffix}")
+        if status in (401, 403) and host not in _LOOPBACK_HOSTS:
+            print("Run the command on the gateway host to use its loopback credentials.")
+        raise typer.Exit(1)
+    if not isinstance(body, dict):
+        print("Gateway returned an invalid approval response.")
+        raise typer.Exit(1)
+    return body
+
+
+@approvals_app.command("list")
+def gateway_approvals_list(
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """List pending tool approvals visible to this operator."""
+    import json
+
+    body = _approval_request(host, port, "/api/approval/pending")
+    pending = body.get("pending")
+    if not isinstance(pending, list) or not all(isinstance(item, dict) for item in pending):
+        print("Gateway returned an invalid pending approvals response.")
+        raise typer.Exit(1)
+    if json_output:
+        print(json.dumps(pending, indent=2))
+        return
+    if not pending:
+        print("No pending approvals.")
+    for item in pending:
+        print(
+            f"{item.get('request_id', '')!a:<14} {item.get('tool_name', '')!a:<20} "
+            f"agent={item.get('agent_name') or '-'!a} "
+            f"risk={item.get('risk_level') or '-'!a} "
+            f"age={item.get('age_seconds', 0)!a}s"
+        )
+        print(f"  Arguments: {json.dumps(item.get('arguments', {}))}")
+
+
+def _resolve_approval(host, port, request_id, approved, reason, allow_always=False):
+    body = _approval_request(host, port, "/api/approval/resolve", {
+        "request_id": request_id,
+        "approved": approved,
+        "reason": reason,
+        "allow_always": allow_always,
+    })
+    if (body.get("resolved") is not True or body.get("request_id") != request_id
+            or body.get("approved") is not approved):
+        print("Gateway did not confirm this approval decision.")
+        raise typer.Exit(1)
+    print(f"{'Approved' if approved else 'Denied'} {request_id}")
+
+
+@approvals_app.command("approve")
+def gateway_approvals_approve(
+    request_id: str = typer.Argument(..., help="Pending request id (e.g. apr-ab12cd34)"),
+    reason: str = typer.Option("", "--reason", help="Optional reason recorded with the decision"),
+    allow_always: bool = typer.Option(
+        False, "--always", help="Also allow this tool for this agent in future",
+    ),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Approve a parked tool call."""
+    _resolve_approval(host, port, request_id, True, reason, allow_always)
+
+
+@approvals_app.command("deny")
+def gateway_approvals_deny(
+    request_id: str = typer.Argument(..., help="Pending request id (e.g. apr-ab12cd34)"),
+    reason: str = typer.Option("", "--reason", help="Optional reason recorded with the decision"),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Deny a parked tool call."""
+    _resolve_approval(host, port, request_id, False, reason)
 
 
 def _resolve_outbox_path(path: Optional[str]) -> str:
@@ -2149,7 +2597,9 @@ def outbox_retry(
 
     from praisonai_bot.bots import OutboundQueue
 
-    outbox = OutboundQueue(path=_resolve_outbox_path(path))
+    # read_only: the gateway may be live — never flip its in-flight 'sending'
+    # rows to 'recovered' (duplicate delivery). Targeted ops still work.
+    outbox = OutboundQueue(path=_resolve_outbox_path(path), read_only=True)
     ok = asyncio.run(outbox.retry(key))
     if ok:
         typer.echo("requeued 1 entry")
@@ -2172,7 +2622,9 @@ def outbox_purge(
     """Delete a single outbound entry by key, or all entries with --all."""
     from praisonai_bot.bots import OutboundQueue
 
-    outbox = OutboundQueue(path=_resolve_outbox_path(path))
+    # read_only: the gateway may be live — never flip its in-flight 'sending'
+    # rows to 'recovered' (duplicate delivery). Targeted ops still work.
+    outbox = OutboundQueue(path=_resolve_outbox_path(path), read_only=True)
 
     if all_entries:
         n = outbox.size()
@@ -2499,6 +2951,10 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Session ID for delivery, idle checks and shared context. Needs --channel, or --session-target main to run silently in that session"),
+    session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
+    idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
+    idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),
     config: str = typer.Option("gateway.yaml", "--config", help="Path to gateway.yaml"),
 ):
     """Add a recurring agent→channel schedule to gateway.yaml.
@@ -2513,7 +2969,8 @@ def gateway_schedule_add(
     _run_schedule_action(
         schedules_command="add", name=name, agent=agent, prompt=prompt,
         cron=cron, every=every, at=at, channel=channel, channel_id=channel_id,
-        pre_run=pre_run, config_file=config,
+        pre_run=pre_run, config_file=config, session_id=session_id,
+        session_target=session_target, idle_only=idle_only, idle_threshold=idle_threshold,
     )
 
 
@@ -2556,6 +3013,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]restart[/green]     Gracefully drain + relaunch (daemon-aware)
   [green]stop[/green]        Stop a running gateway instance
   [green]status[/green]      Check gateway and daemon status
+  [green]config[/green]      Show/export the resolved effective config (--resolved | --export)
   [green]doctor[/green]      Validate channel credentials (pre-flight check)
   [green]test[/green]        One-shot readiness (probes + shell + optional turn)
   [green]channels[/green]    List channels from gateway.yaml (use --probe to check creds)
@@ -2567,12 +3025,15 @@ Manage the gateway server: praisonai gateway <command>
   [green]uninstall[/green]   Uninstall daemon service
   [green]logs[/green]        Show daemon service logs
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
+  [green]approvals[/green]   List / approve / deny parked tool approvals
+  [green]pair[/green]        List / approve / revoke chat user pairings (list --pending: waiting requests)
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N
   --overflow-policy {reject,queue,shed_oldest}  --drain-timeout S
   --scale-to-zero --idle-minutes N  --identity-store PATH  --drain-marker PATH
-  --watchdog [--watchdog-timeout S]
+  --watchdog [--watchdog-timeout S]  --tunnel {cloudflared,ngrok}
+  --tracing/--no-tracing
 
 [bold]Multi-Bot Mode:[/bold]
   praisonai gateway start --config gateway.yaml

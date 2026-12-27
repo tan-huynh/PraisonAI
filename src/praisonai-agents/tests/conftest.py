@@ -10,6 +10,7 @@ Provides fixtures and markers for testing, including:
 import asyncio
 import inspect
 import os
+import socketserver
 import sys
 import pytest
 
@@ -27,6 +28,15 @@ import pytest
 # A test that genuinely needs live data opts back in with monkeypatch.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default. Hundreds of tests stop a local stub server each, so
+# that wait alone was most of the suite's run time.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
+
+# These servers write headers and body separately. On a reused connection the
+# kernel holds the body back until the client's delayed ACK, about 40 ms per reply.
+socketserver.StreamRequestHandler.disable_nagle_algorithm = True
 
 # Add the local package to the path for development testing
 _package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -96,6 +106,15 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if "live" in item.keywords:
                 item.add_marker(skip_live)
+
+    # Wall-clock assertions fail whenever other xdist workers load the CPU,
+    # on main too, which teaches everyone to ignore red. They run serially
+    # instead: CI has a dedicated step, locally use ``pytest -m perf``.
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        skip_perf = pytest.mark.skip(reason="Timing test; run serially with: pytest -m perf")
+        for item in items:
+            if "perf" in item.keywords:
+                item.add_marker(skip_perf)
 
     if os.environ.get("PRAISONAI_ALLOW_NETWORK") != "1":
         skip_net = pytest.mark.skip(
@@ -168,6 +187,56 @@ def _no_unmarked_network(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log and artifact that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)
+
+
+@pytest.fixture(autouse=True)
+def _keep_user_rules_approval_per_test():
+    """Undo ``let_user_rules_approve(False)`` after a test that serves an agent.
+
+    ``launch()`` and A2A switch it off for the whole process, as a server
+    should. Left off, the user's allow rules answer nothing in later tests.
+    """
+    def rules():
+        return sys.modules.get("praisonaiagents.permissions.user_rules")
+
+    before = getattr(rules(), "_approve", True)
+    yield
+    if rules() is not None:
+        rules().let_user_rules_approve(before)
+
+
+def clear_warning_registries():
+    """Clear every loaded module's ``__warningregistry__``.
+
+    Reads the module's own ``__dict__`` and never calls ``getattr``: a lazy
+    module (transformers leaves ~190 behind) answers unknown attributes through
+    a module-level ``__getattr__`` that imports the real module. After one
+    failed optional import, getattr retried it before every later test and each
+    errored at setup -- 500 errors in a full run (T-01).
+    """
+    import sys
+    import types
+
+    for module in list(sys.modules.values()):
+        if isinstance(module, types.ModuleType):
+            registry = module.__dict__.get("__warningregistry__")
+            if registry:
+                registry.clear()
+
+
+@pytest.fixture(autouse=True)
 def _clear_warning_registries():
     """Let a test see a warning an earlier test already triggered.
 
@@ -182,12 +251,7 @@ def _clear_warning_registries():
     Clearing the registries before each test makes the assertion depend on the
     code under test rather than on what ran before it.
     """
-    import sys
-
-    for module in list(sys.modules.values()):
-        registry = getattr(module, "__warningregistry__", None)
-        if registry:
-            registry.clear()
+    clear_warning_registries()
 
     # praisonaiagents.utils.deprecation keeps its own "warn once per process"
     # set (_warned_params) to keep Agent.__init__ off a hot path. That is the

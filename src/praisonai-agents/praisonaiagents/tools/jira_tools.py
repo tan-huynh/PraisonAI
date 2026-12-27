@@ -3,11 +3,25 @@ import os
 import time
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 from .decorator import tool
 
+import warnings
+
+warnings.warn(
+    "praisonaiagents.tools.jira_tools is deprecated and will be removed in a future release; "
+    "use praisonai_tools.tools.jira_watch_tool instead (pip install praisonai-tools)",
+    DeprecationWarning,
+    stacklevel=2,
+)
+
 logger = logging.getLogger(__name__)
+
+def _origin(url: str) -> tuple:
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    return parts.scheme.lower(), (parts.hostname or "").lower(), parts.port
 
 def _get_jira_connection(
     url: str,
@@ -18,7 +32,8 @@ def _get_jira_connection(
     """Create JIRA connection with proper authentication.
     
     Args:
-        url: JIRA server URL
+        url: JIRA server URL (JIRA_URL when empty). JIRA_API_TOKEN from the
+            environment is sent only to JIRA_URL.
         username: Username or use JIRA_USERNAME env var
         token: API token or use JIRA_API_TOKEN env var  
         email: Email for cloud JIRA or use JIRA_EMAIL env var
@@ -30,6 +45,16 @@ def _get_jira_connection(
             "JIRA library not installed. Install with: pip install jira"
         )
     
+    if not token and os.getenv('JIRA_API_TOKEN'):
+        # The operator's token goes only to the operator's server, never to a
+        # URL the model chose.
+        server = os.getenv('JIRA_URL', '')
+        if not server:
+            raise ValueError("Set JIRA_URL to the server JIRA_API_TOKEN belongs to")
+        url = url or server
+        if _origin(url) != _origin(server):
+            raise ValueError(f"Refusing to send JIRA_API_TOKEN to {url!r}; JIRA_URL is {server!r}")
+
     # Get credentials from environment if not provided
     username = username or os.getenv('JIRA_USERNAME')
     token = token or os.getenv('JIRA_API_TOKEN')
@@ -61,7 +86,9 @@ def _parse_timestamp(ts_str: str) -> datetime:
         ts_str: ISO 8601 timestamp string
         
     Returns:
-        datetime object
+        Timezone-aware datetime object. A timestamp without an offset is
+        taken as UTC, so it can be compared with the offset-carrying
+        timestamps JIRA returns.
         
     Raises:
         ValueError: If timestamp format is invalid
@@ -80,17 +107,20 @@ def _parse_timestamp(ts_str: str) -> datetime:
         ts_str = ts_str[:-2] + ':' + ts_str[-2:]
     
     try:
-        return datetime.fromisoformat(ts_str)
+        parsed = datetime.fromisoformat(ts_str)
     except ValueError:
         # Fallback to dateutil if available
         try:
             import dateutil.parser
-            return dateutil.parser.parse(ts_str)
+            parsed = dateutil.parser.parse(ts_str)
         except ImportError:
             raise ValueError(
                 f"Could not parse timestamp: {ts_str}. " 
                 "Install python-dateutil for better timestamp parsing: pip install python-dateutil"
             )
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 def _validate_timestamp(timestamp: str) -> None:
     """Validate timestamp format to prevent injection.

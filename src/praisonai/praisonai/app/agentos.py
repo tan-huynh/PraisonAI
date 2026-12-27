@@ -8,9 +8,15 @@ It creates a FastAPI-based web service for deploying agents.
 from typing import Any, Dict, List, Optional, Union
 
 import asyncio
+import json
 import os
+import threading
 
 from praisonaiagents import AgentOSConfig, AgentOSProtocol
+
+from .._api_auth import ApiCaller, build_api_key_middleware, find_caller, named_callers
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _run_to_dict(record: Any) -> Dict[str, Any]:
@@ -21,6 +27,37 @@ def _run_to_dict(record: Any) -> Dict[str, Any]:
     if hasattr(record, "__dict__"):
         return {k: v for k, v in vars(record).items() if not k.startswith("_")}
     return {"run": str(record)}
+
+
+def _failure_text(what: str, error: BaseException) -> str:
+    """The client's text for a failed ``what``. The cause can name files, hosts
+    or keys, so it goes to the log, under the id that the text holds."""
+    import logging
+    import uuid
+
+    if isinstance(error, InterruptedError):  # a limit or a cancel cut the turn: the text is our own
+        return str(error)
+    error_id = uuid.uuid4().hex
+    logging.getLogger(__name__).error(
+        "AgentOS %s failed [%s]", what, error_id, exc_info=(type(error), error, error.__traceback__),
+    )
+    return f"The {what} failed (error id {error_id})"
+
+
+def _local_requests_only(app: Any, host: str, cors_origins: Optional[List[str]]) -> Any:
+    """The shared check of keyless loopback servers: ``Host`` and any ``Origin``
+    must name this machine. An origin listed in ``cors_origins`` is let in."""
+    from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+    guarded = guard_loopback_requests(app, host)
+    listed = set(cors_origins or ())
+
+    async def served(scope, receive, send):
+        origin = dict(scope.get("headers") or ()).get(b"origin")
+        allowed = origin is not None and ("*" in listed or origin.decode("latin-1") in listed)
+        await (app if allowed else guarded)(scope, receive, send)
+
+    return served
 
 
 class AgentOS:
@@ -68,6 +105,7 @@ class AgentOS:
         # Backward compatibility aliases
         managers: Optional[List[Any]] = None,  # Deprecated: use teams
         workflows: Optional[List[Any]] = None,  # Deprecated: use flows
+        api_keys: Optional[Dict[str, Dict[str, Any]]] = None,
         **kwargs: Any
     ):
         """
@@ -79,6 +117,13 @@ class AgentOS:
             teams: List of AgentTeam instances to serve (alias: managers)
             flows: List of AgentFlow instances to serve (alias: workflows)
             config: AgentOSConfig for server configuration
+            api_keys: Named keys, accepted beside the single ``api_key``:
+                ``{key: {"name": "crm", "agents": ["support"]}}``. ``agents``,
+                ``teams`` and ``flows`` are optional; without any of them the key
+                reaches everything, with one the kinds left out are closed. What
+                an allowed agent, team or flow calls itself is not limited, nor
+                are routes that you add to ``get_app()`` yourself. The chat
+                sessions of a named key are stored as ``<name>:<session_id>``.
             **kwargs: Additional configuration passed to AgentOSConfig
         """
         self.name = name
@@ -91,9 +136,14 @@ class AgentOS:
         if config is None:
             config = AgentOSConfig(name=name, **kwargs)
         self.config = config
-        
+        self._named_keys: Dict[str, ApiCaller] = {}
+        if api_keys is not None:
+            single_key = config.api_key or os.environ.get("PRAISONAI_AGENTOS_API_KEY")
+            self._named_keys = named_callers(api_keys, single_key)
+
         # FastAPI app instance (lazy initialized)
         self._app = None
+        self._app_token = None
     
     def _create_app(self) -> Any:
         """Create the FastAPI application."""
@@ -114,11 +164,14 @@ class AgentOS:
             openapi_url=self.config.openapi_url,
         )
         
-        # Add CORS middleware
+        # Add CORS middleware. Credentials are never combined with a "*"
+        # origin: Starlette would reflect any caller's Origin back, letting
+        # arbitrary sites make credentialed requests.
+        cors_origins = list(self.config.cors_origins or [])
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=self.config.cors_origins,
-            allow_credentials=True,
+            allow_origins=cors_origins,
+            allow_credentials="*" not in cors_origins,
             allow_methods=["*"],
             allow_headers=["*"],
         )
@@ -127,15 +180,21 @@ class AgentOS:
         self._register_routes(app)
 
         launch_token = self.config.api_key or os.environ.get("PRAISONAI_AGENTOS_API_KEY")
-        if launch_token:
-            from .._api_auth import build_api_key_middleware
-            app.add_middleware(build_api_key_middleware(launch_token, {"/health", "/"}))
+        # The key is captured at build time; serve() checks this, not the
+        # current config, so a key set after get_app() cannot fake auth. Any one
+        # named key shows that the app is protected.
+        self._app_token = launch_token or next(iter(self._named_keys), None)
+        if self._app_token:
+            app.add_middleware(build_api_key_middleware(
+                launch_token, {"/health", "/"}, named_keys=self._named_keys,
+            ))
         
         return app
     
     def _register_routes(self, app: Any) -> None:
         """Register API routes."""
-        from fastapi import HTTPException, Query
+        from fastapi import Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+        from fastapi.responses import StreamingResponse
         from pydantic import BaseModel
         
         class ChatRequest(BaseModel):
@@ -147,6 +206,88 @@ class AgentOS:
             response: str
             agent_name: str
             session_id: Optional[str] = None
+
+        class RunRequest(BaseModel):
+            message: str
+            session_id: Optional[str] = None
+
+        launch_token = self.config.api_key or os.environ.get("PRAISONAI_AGENTOS_API_KEY")
+        not_allowed = "Not allowed for this API key"
+
+        async def _caller(request: Request) -> ApiCaller:
+            """Who the middleware let in; only an app without keys needs no caller."""
+            caller = getattr(request.state, "api_caller", None)
+            if isinstance(caller, ApiCaller):
+                return caller
+            if launch_token or self._named_keys:
+                raise HTTPException(status_code=401, detail="Unauthorized")
+            return ApiCaller()
+
+        async def _no_limits(caller: ApiCaller = Depends(_caller)) -> None:
+            """For routes that hold the data of all callers."""
+            if caller.limited:
+                raise HTTPException(status_code=403, detail=not_allowed)
+
+        def _default_agent(caller: ApiCaller) -> Any:
+            """The first agent that the key may use."""
+            return next(
+                (a for a in self.agents if caller.may_use("agents", getattr(a, "name", None))),
+                None,
+            )
+
+        # Per-instance locks serialising invocations of a single team/flow.
+        # Teams and flows carry mutable run state on the stored instance, so two
+        # overlapping requests for the *same* object would corrupt each other
+        # (e.g. AgentFlow.run rejects a re-entrant run). Agents are cloned per
+        # request (see _isolate_agent); teams/flows aren't safely deep-copyable,
+        # so the safe-by-default behaviour is to run one at a time per instance.
+        # Different teams/flows still run concurrently; only same-instance calls
+        # queue. The lock is created lazily on the serving loop.
+        _target_locks: Dict[int, "asyncio.Lock"] = {}
+
+        async def _invoke(target: Any, message: str) -> Any:
+            """Invoke a team/flow without blocking the loop: prefer its async
+            entry point, else offload the sync call to a worker thread. Calls on
+            the same instance are serialised so concurrent requests can't trample
+            its shared run state."""
+            lock = _target_locks.get(id(target))
+            if lock is None:
+                lock = _target_locks.setdefault(id(target), asyncio.Lock())
+            async with lock:
+                for attr in ("arun", "astart"):
+                    fn = getattr(target, attr, None)
+                    if callable(fn):
+                        return await fn(message)
+                for attr in ("run", "start"):
+                    fn = getattr(target, attr, None)
+                    if callable(fn):
+                        return await asyncio.to_thread(fn, message)
+            raise HTTPException(
+                status_code=501,
+                detail="target exposes no run/start entry point",
+            )
+
+        def _isolate_agent(template: Any, session_id: Optional[str]) -> Any:
+            """Return a per-request agent so concurrent callers never share one
+            agent's mutable chat_history.
+
+            Reuses the wrapper's existing clone/bind helpers (api/agent_invoke.py)
+            rather than reinventing cloning. Agents with handoffs are cloned too:
+            ``clone_for_channel`` rebinds their delegation tools to the clone.
+            Plain mocks / lightweight callables that don't support isolation fall
+            back to the template.
+            Shared by both POST /chat and the WebSocket endpoint so they can never
+            drift apart on this safety property.
+            """
+            from praisonai.api.agent_invoke import (
+                _supports_session_isolation,
+                _clone_agent,
+                bind_session,
+            )
+            if _supports_session_isolation(template):
+                agent = _clone_agent(template)
+                return bind_session(agent, session_id)
+            return template
         
         @app.get("/")
         async def root():
@@ -179,7 +320,7 @@ class AgentOS:
                 detail=f"{what} is not available: {how}",
             )
 
-        @app.get(f"{self.config.api_prefix}/runs")
+        @app.get(f"{self.config.api_prefix}/runs", dependencies=[Depends(_no_limits)])
         async def list_runs(limit: int = Query(50, ge=1, le=500)):
             ledger = getattr(self, "run_ledger", None)
             if ledger is None:
@@ -191,7 +332,7 @@ class AgentOS:
             records = ledger.list_all(limit=limit)
             return {"runs": [_run_to_dict(r) for r in records], "count": len(records)}
 
-        @app.get(f"{self.config.api_prefix}/runs/{{run_id}}")
+        @app.get(f"{self.config.api_prefix}/runs/{{run_id}}", dependencies=[Depends(_no_limits)])
         async def get_run(run_id: str):
             ledger = getattr(self, "run_ledger", None)
             if ledger is None:
@@ -204,7 +345,7 @@ class AgentOS:
                 raise HTTPException(status_code=404, detail=f"No run {run_id!r}")
             return _run_to_dict(record)
 
-        @app.get(f"{self.config.api_prefix}/sessions")
+        @app.get(f"{self.config.api_prefix}/sessions", dependencies=[Depends(_no_limits)])
         async def list_sessions(limit: int = Query(20, ge=1, le=200)):
             store = getattr(self, "session_store", None)
             if store is None or not hasattr(store, "recent"):
@@ -221,7 +362,7 @@ class AgentOS:
                 "count": len(summaries),
             }
 
-        @app.get(f"{self.config.api_prefix}/sessions/{{session_id}}")
+        @app.get(f"{self.config.api_prefix}/sessions/{{session_id}}", dependencies=[Depends(_no_limits)])
         async def get_session(session_id: str, limit: int = Query(100, ge=1, le=500)):
             store = getattr(self, "session_store", None)
             if store is None:
@@ -242,7 +383,7 @@ class AgentOS:
                 "messages": store.get_chat_history(session_id, limit),
             }
 
-        @app.get(f"{self.config.api_prefix}/approvals")
+        @app.get(f"{self.config.api_prefix}/approvals", dependencies=[Depends(_no_limits)])
         async def list_approvals():
             try:
                 from praisonaiagents.approval import get_approval_registry
@@ -250,11 +391,13 @@ class AgentOS:
                 _unavailable("Approvals", "praisonaiagents.approval is not installed.")
             registry = get_approval_registry()
 
-            # The registry stores approval requirements across four fields --
-            # global tools plus per-agent overrides -- rather than a single
-            # dict. Reading the public accessors (is_required/get_risk_level)
-            # keeps this decoupled from that private shape. Fall back to the
-            # attributes only to enumerate which (agent, tool) pairs exist.
+            # Prefer the registry's public requirement listing so a core-SDK
+            # refactor of its internal storage can never silently 503 this
+            # production surface. Fall back to the private fields only on older
+            # cores that predate list_requirements().
+            if hasattr(registry, "list_requirements"):
+                return {"requirements": registry.list_requirements()}
+
             global_tools = getattr(registry, "_required_tools", None)
             agent_tools = getattr(registry, "_agent_required_tools", None)
             if global_tools is None and agent_tools is None:
@@ -280,7 +423,7 @@ class AgentOS:
             return {"requirements": requirements}
 
         @app.get(f"{self.config.api_prefix}/agents")
-        async def list_agents():
+        async def list_agents(caller: ApiCaller = Depends(_caller)):
             return {
                 "agents": [
                     {
@@ -291,11 +434,12 @@ class AgentOS:
                             else getattr(a, 'instructions', None),
                     }
                     for i, a in enumerate(self.agents)
+                    if caller.may_use("agents", getattr(a, 'name', None))
                 ]
             }
-        
-        @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
-        async def chat(request: ChatRequest):
+
+        def _resolve_chat_agent(request: ChatRequest, caller: ApiCaller) -> Any:
+            """Per-request agent for the HTTP chat routes (404/403/400/500 on failure)."""
             # Find the agent template (shared instance in self.agents).
             template = None
             if request.agent_name:
@@ -305,51 +449,271 @@ class AgentOS:
                         break
                 if template is None:
                     raise HTTPException(status_code=404, detail=f"Agent '{request.agent_name}' not found")
+                if not caller.may_use("agents", request.agent_name):
+                    raise HTTPException(status_code=403, detail=not_allowed)
             elif self.agents:
-                template = self.agents[0]
+                template = _default_agent(caller)
+                if template is None:
+                    raise HTTPException(status_code=403, detail=not_allowed)
             else:
                 raise HTTPException(status_code=400, detail="No agents available")
 
             # Isolate a per-request/session agent so concurrent callers never
-            # share mutable chat_history. Reuse the wrapper's existing helpers
-            # (api/agent_invoke.py) rather than reinventing cloning here. Plain
-            # mocks / lightweight callables fall back to the shared template.
-            from praisonai.api.agent_invoke import (
-                _supports_session_isolation,
-                _clone_agent,
-                bind_session,
-            )
-            # ``clone_for_channel`` intentionally drops handoffs (nested Agents
-            # can't be safely deep-copied and would share RLocks). To avoid
-            # silently losing configured delegation, agents with handoffs stay
-            # on the shared template rather than being cloned.
-            has_handoffs = bool(getattr(template, "handoffs", None))
-            if _supports_session_isolation(template) and not has_handoffs:
-                try:
-                    agent = _clone_agent(template)
-                    agent = bind_session(agent, request.session_id)
-                except Exception as e:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Failed to isolate agent for session: {e}",
-                    )
-            else:
-                agent = template
-
-            # Call the agent without blocking the event loop: prefer the async
-            # twin, otherwise offload the sync call to a worker thread.
+            # share mutable chat_history (shared helper, see _isolate_agent).
             try:
-                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                    response = await agent.achat(request.message)
-                else:
-                    response = await asyncio.to_thread(agent.chat, request.message)
+                return _isolate_agent(template, caller.session_id(request.session_id))
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=_failure_text("start of the chat session", e),
+                )
+
+        async def _ask(agent: Any, message: str) -> Any:
+            """One chat turn off the event loop: the async twin, else the sync call in a worker thread.
+
+            A turn that a limit or a cancel cut raises on every model route.
+            """
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
+            if callable(getattr(agent, "achat", None)):
+                return await achat_or_raise_if_cut(agent, message)
+            return await asyncio.to_thread(chat_or_raise_if_cut, agent, message)
+
+        @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
+        async def chat(request: ChatRequest, caller: ApiCaller = Depends(_caller)):
+            agent = _resolve_chat_agent(request, caller)
+
+            try:
+                response = await _ask(agent, request.message)
                 return ChatResponse(
                     response=str(response),
                     agent_name=getattr(agent, 'name', 'unknown'),
                     session_id=request.session_id,
                 )
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("chat turn", e))
+
+        # ── Teams & flows ─────────────────────────────────────────────────
+        # The constructor accepts teams/flows and `/` reports their counts, so
+        # a POST to invoke them must exist or those collections silently do
+        # nothing. Routed by name; 404 when the name is unknown.
+
+        @app.post(f"{self.config.api_prefix}/teams/{{team_name}}/run")
+        async def run_team(team_name: str, request: RunRequest, caller: ApiCaller = Depends(_caller)):
+            team = next(
+                (t for t in self.teams if getattr(t, "name", None) == team_name),
+                None,
+            )
+            if team is None:
+                raise HTTPException(status_code=404, detail=f"Team '{team_name}' not found")
+            if not caller.may_use("teams", team_name):
+                raise HTTPException(status_code=403, detail=not_allowed)
+            try:
+                result = await _invoke(team, request.message)
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=_failure_text("team run", e))
+            return {"team": team_name, "result": str(result), "session_id": request.session_id}
+
+        @app.post(f"{self.config.api_prefix}/flows/{{flow_name}}/run")
+        async def run_flow(flow_name: str, request: RunRequest, caller: ApiCaller = Depends(_caller)):
+            flow = next(
+                (f for f in self.flows if getattr(f, "name", None) == flow_name),
+                None,
+            )
+            if flow is None:
+                raise HTTPException(status_code=404, detail=f"Flow '{flow_name}' not found")
+            if not caller.may_use("flows", flow_name):
+                raise HTTPException(status_code=403, detail=not_allowed)
+            try:
+                result = await _invoke(flow, request.message)
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=_failure_text("flow run", e))
+            return {"flow": flow_name, "result": str(result), "session_id": request.session_id}
+
+        # ── WebSocket chat ────────────────────────────────────────────────
+        # Streams {"delta": ...} frames from the core Agent's iter_stream(),
+        # then a terminal {"done": true}. Agents without iter_stream, or with an
+        # output guardrail (which streaming cannot apply), get the whole
+        # response from achat/chat as one {"response": ...} frame instead.
+        #
+        # Two invariants this endpoint must share with POST /chat:
+        #   1. Authentication — the HTTP api-key middleware does not run on the
+        #      WebSocket handshake, so when any key is configured the socket
+        #      must validate it itself or it would be an unauthenticated
+        #      back door to the same agents the REST surface guards.
+        #   2. Session isolation — resolve a per-request agent (clone + bind the
+        #      session) exactly like /chat so concurrent sockets never share one
+        #      agent's mutable chat_history.
+
+        def _ws_token(ws: WebSocket) -> str:
+            # Accept the key via the same surfaces as the HTTP middleware
+            # (Bearer / X-API-Key header) plus an ``?api_key=`` query param,
+            # since browser WebSocket clients cannot set arbitrary headers.
+            auth = ws.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                return auth[7:]
+            return ws.headers.get("X-API-Key", "") or ws.query_params.get("api_key", "")
+
+        def _resolve_ws_agent(agent_name: Optional[str], session_id: Optional[str], caller: ApiCaller):
+            template = None
+            if agent_name:
+                template = next(
+                    (a for a in self.agents if getattr(a, "name", None) == agent_name),
+                    None,
+                )
+            else:
+                template = _default_agent(caller)
+            if template is None:
+                return None
+            return _isolate_agent(template, caller.session_id(session_id))
+
+        async def _chat_frames(agent: Any, message: str):
+            """Frames of one chat turn, shared by the WebSocket and SSE routes:
+            ``{"delta"}``... from iter_stream, or one ``{"response"}`` for agents
+            without it or with an output guardrail; then ``{"done": true}``."""
+            iter_stream = getattr(agent, "iter_stream", None)
+            if callable(iter_stream) and getattr(agent, "guardrail", None) is None:
+                chunks = _iter_chunks(iter_stream, message)
+                try:
+                    async for chunk in chunks:
+                        yield {"delta": str(chunk)}
+                finally:
+                    await chunks.aclose()
+            else:
+                yield {"response": str(await _ask(agent, message))}
+            yield {"done": True}
+
+        async def _iter_chunks(iter_stream: Any, message: str):
+            # iter_stream is a sync generator: drain it on a worker thread and
+            # hand chunks back to the loop so other clients keep being served.
+            # ``slots`` bounds the chunks in flight so a slow client cannot grow
+            # the buffer; ``stop`` makes the worker close the generator (ending
+            # the model/tool work) once the client is gone (on aclose()).
+            loop = asyncio.get_running_loop()
+            chunks: "asyncio.Queue[Any]" = asyncio.Queue()
+            slots = threading.Semaphore(64)
+            stop = threading.Event()
+            end = object()
+
+            def _emit(item: Any) -> None:
+                try:
+                    loop.call_soon_threadsafe(chunks.put_nowait, item)
+                except RuntimeError:  # loop already closed
+                    stop.set()
+
+            def _pump():
+                gen = None
+                try:
+                    gen = iter(iter_stream(message))
+                    for chunk in gen:
+                        slots.acquire()
+                        if stop.is_set():
+                            break
+                        _emit(chunk)
+                except BaseException as e:
+                    _emit(e)
+                finally:
+                    try:
+                        close = getattr(gen, "close", None)
+                        if close is not None:
+                            close()
+                    finally:
+                        _emit(end)
+
+            loop.run_in_executor(None, _pump)
+            try:
+                while (chunk := await chunks.get()) is not end:
+                    if isinstance(chunk, BaseException):
+                        raise chunk
+                    slots.release()
+                    yield chunk
+            finally:
+                # Not awaiting the worker: a stalled model call must not pin
+                # this handler. The worker exits at its next chunk.
+                stop.set()
+                slots.release()
+
+        class _ChatStreamingResponse(StreamingResponse):
+            media_type = "text/event-stream"
+
+            async def stream_response(self, send):
+                try:
+                    await super().stream_response(send)
+                finally:
+                    # A disconnect can interrupt send() while the generator is
+                    # suspended at a yield. Close it before the request exits.
+                    await self.body_iterator.aclose()
+
+        @app.post(
+            f"{self.config.api_prefix}/chat/stream", response_class=_ChatStreamingResponse,
+        )
+        async def chat_stream_http(request: ChatRequest, caller: ApiCaller = Depends(_caller)):
+            # Server-Sent Events twin of the WebSocket route below, for HTTP-only
+            # clients (curl, serverless, mobile). Same frames; same API-key
+            # middleware and session isolation as POST /chat.
+            agent = _resolve_chat_agent(request, caller)
+
+            async def sse():
+                frames = _chat_frames(agent, request.message)
+                try:
+                    async for frame in frames:
+                        yield f"data: {json.dumps(frame)}\n\n"
+                except Exception as e:
+                    yield f"data: {json.dumps({'error': _failure_text('chat turn', e)})}\n\n"
+                finally:
+                    await frames.aclose()
+
+            return _ChatStreamingResponse(
+                sse(),
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        @app.websocket(f"{self.config.api_prefix}/chat/stream")
+        async def chat_stream(ws: WebSocket):
+            caller: Optional[ApiCaller] = ApiCaller()
+            if launch_token or self._named_keys:
+                caller = find_caller(_ws_token(ws), launch_token, self._named_keys)
+                if caller is None:
+                    # 1008 = policy violation; reject before accepting the socket.
+                    await ws.close(code=1008)
+                    return
+            await ws.accept()
+            try:
+                while True:
+                    payload = await ws.receive_json()
+                    message = payload.get("message")
+                    if not message:
+                        await ws.send_json({"error": "message is required"})
+                        continue
+                    agent_name = payload.get("agent_name")
+                    session_id = payload.get("session_id")
+                    if agent_name and not any(
+                        getattr(a, "name", None) == agent_name for a in self.agents
+                    ):
+                        await ws.send_json({"error": f"Agent '{agent_name}' not found"})
+                        continue
+                    if agent_name and not caller.may_use("agents", agent_name):
+                        await ws.send_json({"error": not_allowed})
+                        continue
+                    agent = _resolve_ws_agent(agent_name, session_id, caller)
+                    if agent is None:
+                        await ws.send_json({"error": not_allowed if self.agents else "no agents available"})
+                        continue
+                    frames = _chat_frames(agent, message)
+                    try:
+                        async for frame in frames:
+                            await ws.send_json(frame)
+                    except Exception as e:
+                        await ws.send_json({"error": _failure_text("chat turn", e)})
+                    finally:
+                        # Close now (not at GC) so a gone client stops the worker.
+                        await frames.aclose()
+            except WebSocketDisconnect:
+                return
     
     def get_app(self) -> Any:
         """
@@ -385,14 +749,63 @@ class AgentOS:
                 "Uvicorn is required for AgentOS. "
                 "Install with: pip install praisonai[api]"
             )
-        
+
+        resolved_host = host or self.config.host
+        resolved_port = port or self.config.port
+        enable_reload = reload or self.config.reload
+
+        # Fail closed: never expose agents on a non-loopback bind without auth.
+        # Check the key baked into the app actually served (it may be cached).
         app = self.get_app()
-        
+        is_loopback = (resolved_host or "").lower() in _LOOPBACK_HOSTS
+        from praisonaiagents.agent.launch_security import require_bind_token
+
+        try:
+            require_bind_token(
+                resolved_host or "", self._app_token, server="AgentOS",
+                hint="Set AgentOSConfig(api_key=...), AgentOS(api_keys=...) or PRAISONAI_AGENTOS_API_KEY",
+            )
+        except ValueError as e:
+            raise RuntimeError(str(e)) from None  # AgentOS has always raised RuntimeError
+        # Default bind is loopback (unreachable from outside a container);
+        # log it so Docker users see why and how to expose it.
+        import logging
+        logging.getLogger(__name__).warning(
+            "AgentOS binding to %s:%s (auth %s)%s", resolved_host, resolved_port,
+            "on" if self._app_token else "off",
+            "; set host='0.0.0.0' and an API key to expose (e.g. in Docker)"
+            if is_loopback else "",
+        )
+
+        if enable_reload:
+            # Uvicorn's reload spawns a fresh worker *process* that re-imports
+            # the target module; it cannot see this parent process's in-memory
+            # state. Because an AgentOS is built programmatically from live
+            # Agent/Team/Flow objects (not an importable module-level app), a
+            # reload worker has no way to reconstruct it — the app factory would
+            # start with no instance and fail. So reload is unsupported for a
+            # programmatically-built AgentOS: warn and serve without it rather
+            # than crash. To get reload, run uvicorn against your own module
+            # that exposes the app, e.g.
+            # ``uvicorn "mymodule:create_app" --factory --reload``.
+            import warnings
+            warnings.warn(
+                "AgentOS.serve(reload=True) is not supported for a "
+                "programmatically-built AgentOS: uvicorn's reload worker runs in "
+                "a separate process and cannot access this instance's live "
+                "agents. Serving without reload. For auto-reload, run uvicorn "
+                "against an importable app factory in your own module "
+                "(e.g. `uvicorn \"mymodule:create_app\" --factory --reload`).",
+                stacklevel=2,
+            )
+
+        from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+        mark_served_to_others()
         uvicorn.run(
-            app,
-            host=host or self.config.host,
-            port=port or self.config.port,
-            reload=reload or self.config.reload,
+            app if self._app_token else _local_requests_only(app, resolved_host, self.config.cors_origins),
+            host=resolved_host,
+            port=resolved_port,
             log_level=self.config.log_level,
             **kwargs
         )

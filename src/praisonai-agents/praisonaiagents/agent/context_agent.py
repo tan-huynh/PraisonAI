@@ -18,6 +18,7 @@ from praisonaiagents._logging import get_logger
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Any, Dict, Union, List, TYPE_CHECKING
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Lazy imports for performance - these are only loaded when needed
 _subprocess = None
@@ -47,41 +48,6 @@ def _get_asyncio():
         import asyncio
         _asyncio = asyncio
     return _asyncio
-
-async def _async_subprocess_run(cmd: list, timeout: int = 60) -> tuple:
-    """
-    Run subprocess asynchronously (non-blocking).
-    
-    Args:
-        cmd: Command list to execute
-        timeout: Timeout in seconds
-        
-    Returns:
-        Tuple of (stdout, stderr, returncode)
-    """
-    asyncio = _get_asyncio()
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(),
-            timeout=timeout
-        )
-        return (
-            stdout.decode() if stdout else "",
-            stderr.decode() if stderr else "",
-            process.returncode
-        )
-    except asyncio.TimeoutError:
-        if process:
-            process.kill()
-            await process.wait()
-        raise
-    except FileNotFoundError:
-        raise
 
 from ..agent.agent import Agent
 from ..task import Task
@@ -248,7 +214,8 @@ class ContextAgent(Agent):
             self.output_dir / "agent_responses",
             self.output_dir / "markdown_outputs", 
             self.output_dir / "debug_logs",
-            self.output_dir / "final_results"
+            self.output_dir / "final_results",
+            self.output_dir / "PRPs",
         ]
         
         for directory in directories:
@@ -400,8 +367,8 @@ This report contains all agent interactions and outputs from a complete ContextA
             response_filename = f"{self.interaction_counter:03d}_{safe_agent_name}_{timestamp.replace(':', '_')}.json"
             response_path = os.path.join(self.output_dir, "agent_responses", response_filename)
             
-            with open(response_path, "w") as f:
-                json.dump(interaction_data, f, indent=2)
+            with open(response_path, "w", encoding="utf-8") as f:
+                json.dump(interaction_data, f, indent=2, ensure_ascii=False)
             
             # Save individual markdown files - debug only
             md_filename = f"{self.interaction_counter:03d}_{safe_agent_name}_{timestamp.replace(':', '_')}"
@@ -526,7 +493,7 @@ This report contains all agent interactions and outputs from a complete ContextA
                     
                     Provide comprehensive analysis that follows the PRD template principles and enables 
                     AI assistants to implement features that perfectly match existing codebase patterns.""",
-                    llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+                    llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
                 )
                 
                 prompt = f"""Analyze this gitingest codebase digest following PRD template methodology:
@@ -606,7 +573,7 @@ codebase style and architecture following PRD template principles."""
             role="Expert Manual Codebase Analysis Specialist",
             goal="Perform comprehensive manual codebase analysis following PRD methodology",
             instructions="""Analyze the codebase samples following PRD template methodology for complete understanding.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Format comprehensive sample
@@ -656,7 +623,7 @@ Analyze following PRD principles to extract patterns, conventions, and architect
             6. Design pattern implementations
             7. Code complexity metrics
             8. API and interface patterns""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Perform AST analysis on Python files
@@ -713,7 +680,7 @@ Extract comprehensive patterns that follow PRD template principles for implement
             
             For each pattern, provide the pattern name, where it's used, and how to replicate it 
             following PRD template principles.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Get representative code samples
@@ -762,7 +729,7 @@ patterns and best practices for first-try success."""
             goal="Analyze testing patterns for comprehensive validation framework design",
             instructions="""Analyze testing patterns to understand validation approaches and create 
             comprehensive test frameworks following PRD methodology.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Get test files
@@ -888,7 +855,7 @@ Extract testing patterns for validation framework creation following PRD princip
             Confidence level for one-pass implementation
             
             Generate PRPs following this EXACT structure for first-try implementation success.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         prompt = f"""Generate a comprehensive Product Requirements Prompt (PRP) following the EXACT PRD template structure:
@@ -936,7 +903,7 @@ on the first try following PRD template principles."""
             6. CODE QUALITY: Complexity analysis, maintainability
             7. DOCUMENTATION VALIDATION: Documentation completeness
             8. DEPENDENCY VALIDATION: Dependency analysis and security""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Analyze existing validation patterns
@@ -982,7 +949,7 @@ following PRD template principles."""
             instructions="""Compile all available documentation following PRD methodology including:
             README files, API documentation, setup guides, architecture docs, and any other 
             relevant documentation that provides context for implementation.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Get documentation files
@@ -1027,7 +994,7 @@ following PRD template principles."""
             instructions="""Analyze integration points following PRD methodology including:
             APIs, databases, external services, configuration points, and any other 
             integration requirements that affect implementation.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Get configuration and dependency files
@@ -1087,7 +1054,7 @@ following PRD template principles."""
             8. DOCUMENTATION UPDATES: Documentation to create/update
             9. INTEGRATION STEPS: How to integrate with existing systems
             10. VALIDATION CHECKPOINTS: Validation steps at each phase""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         prompt = f"""Create detailed implementation blueprint following PRD methodology:
@@ -1201,20 +1168,20 @@ detailed, actionable implementation steps."""
     def _save_context_engineering_results(self):
         """Save all Context Engineering results following PRD methodology."""
         # Save comprehensive analysis
-        with open(os.path.join(self.output_dir, "comprehensive_analysis.json"), "w") as f:
-            json.dump(self.codebase_analysis, f, indent=2)
+        with open(os.path.join(self.output_dir, "comprehensive_analysis.json"), "w", encoding="utf-8") as f:
+            json.dump(self.codebase_analysis, f, indent=2, ensure_ascii=False)
         
         # Save pattern library
-        with open(os.path.join(self.output_dir, "pattern_library.json"), "w") as f:
-            json.dump(self.pattern_library, f, indent=2)
+        with open(os.path.join(self.output_dir, "pattern_library.json"), "w", encoding="utf-8") as f:
+            json.dump(self.pattern_library, f, indent=2, ensure_ascii=False)
             
         # Save validation framework
-        with open(os.path.join(self.output_dir, "validation_framework.json"), "w") as f:
-            json.dump(self.validation_framework, f, indent=2)
+        with open(os.path.join(self.output_dir, "validation_framework.json"), "w", encoding="utf-8") as f:
+            json.dump(self.validation_framework, f, indent=2, ensure_ascii=False)
             
         # Save all agent interactions summary
-        with open(os.path.join(self.output_dir, "all_agent_interactions.json"), "w") as f:
-            json.dump(self.agent_interactions, f, indent=2)
+        with open(os.path.join(self.output_dir, "all_agent_interactions.json"), "w", encoding="utf-8") as f:
+            json.dump(self.agent_interactions, f, indent=2, ensure_ascii=False)
         
         print(f"💾 Context Engineering results saved to: {self.output_dir}/")
         print(f"💾 Agent interactions ({len(self.agent_interactions)} total) saved to: agent_responses/")
@@ -1267,7 +1234,7 @@ Product Requirements Prompts following PRD template methodology.
 Every agent interaction has been saved for full audit trail and reproducibility.
 """
         
-        with open(os.path.join(self.output_dir, "analysis_summary.md"), "w") as f:
+        with open(os.path.join(self.output_dir, "analysis_summary.md"), "w", encoding="utf-8") as f:
             f.write(summary)
         
         print(f"📋 Analysis summary saved following PRD methodology")
@@ -1305,11 +1272,12 @@ Every agent interaction has been saved for full audit trail and reproducibility.
             return self._generate_combined_analysis(feature_request)
         
         # Otherwise just save and return the PRP
+        from ..utils.atomic_io import atomic_write_text, safe_join
+        prp_dir = os.path.join(self.output_dir, "PRPs")
+        os.makedirs(prp_dir, exist_ok=True)
         safe_filename = feature_request.lower().replace(' ', '_').replace('-', '_')[:50]
-        prp_path = os.path.join(self.output_dir, "PRPs", f"{safe_filename}.md")
-        
-        with open(prp_path, "w") as f:
-            f.write(prp)
+        prp_path = safe_join(prp_dir, safe_filename, ".md")
+        atomic_write_text(prp_path, prp)
         
         print(f"📄 Comprehensive PRP following PRD template saved to: {prp_path}")
         return prp
@@ -1384,7 +1352,7 @@ Every agent interaction has been saved for full audit trail and reproducibility.
             GOAL: [extracted implementation goal]
             
             Be precise and extract only what is explicitly mentioned or clearly implied.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         prompt = f"""Parse this user input to extract codebase and goal:
@@ -1617,7 +1585,7 @@ Note: Detailed function/class metadata not available due to content access limit
             5. Documentation topics
             
             Make the output easy for a file selection agent to understand which files contain what functionality.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         structure_text = basic_structure.get('structure', '')
@@ -1657,7 +1625,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
             # Validate GitHub token first
             github_token = os.getenv('GITHUB_TOKEN')
             if github_token:
-                print(f"    🔑 GitHub token found: {github_token[:8]}...{github_token[-4:]} (length: {len(github_token)})")
+                print("    🔑 GitHub token found")
                 
                 # Validate token format
                 import re
@@ -1674,8 +1642,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
                     test_headers = {'Authorization': f'Bearer {github_token}'}
                     test_response = requests.get('https://api.github.com/user', headers=test_headers, timeout=5)
                     if test_response.status_code == 200:
-                        user_data = test_response.json()
-                        print(f"    ✅ Token is valid for user: {user_data.get('login')}")
+                        print("    ✅ Token is valid")
                     elif test_response.status_code == 401:
                         print("    ❌ Token is invalid or expired!")
                         print("    📝 Generate new token at: https://github.com/settings/tokens")
@@ -1777,7 +1744,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
                     
                     request = urllib.request.Request(api_url, headers=headers)
                     
-                    with urllib.request.urlopen(request) as response:
+                    with urllib.request.urlopen(request, timeout=15) as response:
                         file_data = json.loads(response.read())
                         
                     if file_data.get('content') and file_data.get('encoding') == 'base64':
@@ -1850,7 +1817,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
             ["README.md", "src/auth/login.py", "config/settings.py", ...]
             
             Maximum 50 files for efficient analysis.""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         # Prepare enhanced structure information
@@ -2002,7 +1969,7 @@ Maximum 50 files.""".format(goal=goal)
             8. EXAMPLES: Similar features that can guide {goal} implementation
             
             Since these files were pre-selected for relevance, provide deep analysis of how each contributes to implementing: {goal}""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         prompt = f"""Analyze these carefully selected repository files for implementing: {goal}
@@ -2102,7 +2069,7 @@ Since these files were pre-selected for relevance, explain how each contributes 
             - Success criteria for {goal}
             
             Focus everything on successfully implementing: {goal}""",
-            llm=self.llm if hasattr(self, 'llm') else "gpt-4o-mini",
+            llm=self.llm if hasattr(self, 'llm') else DEFAULT_MODEL,
         )
         
         chunk_info = ""
@@ -2350,7 +2317,7 @@ This PRP provides:
             import urllib.request
             import json
             
-            with urllib.request.urlopen(api_url) as response:
+            with urllib.request.urlopen(api_url, timeout=15) as response:
                 data = json.loads(response.read())
                 
             file_structure = []
@@ -2485,6 +2452,6 @@ def create_context_agent(llm: Optional[Union[str, Any]] = None, **kwargs) -> Con
         ContextAgent: Configured ContextAgent for comprehensive context generation following PRD principles
     """
     if llm is None:
-        llm = "gpt-4o-mini"
+        llm = DEFAULT_MODEL
     
     return ContextAgent(llm=llm, **kwargs)

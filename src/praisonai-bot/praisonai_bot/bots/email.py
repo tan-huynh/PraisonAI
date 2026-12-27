@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -37,13 +37,14 @@ from praisonaiagents.bots import (
 )
 
 from ._session import BotSessionManager
+from ._unknown_user import is_sender_allowed
 from ._email_utils import is_auto_reply, is_blocked_sender
 from ._outbound_resilience import OutboundResilienceMixin
 
 logger = logging.getLogger(__name__)
 
 
-class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Email bot runtime for PraisonAI agents.
     
     Connects an agent to email via IMAP/SMTP, handling incoming emails
@@ -72,6 +73,7 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
     
     _outbound_platform = "email"
+    _checks_narration_on_send = False
     
     def __init__(
         self,
@@ -133,16 +135,8 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._poll_task: Optional[asyncio.Task] = None
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "email"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -155,14 +149,6 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             "edit_rate_limit": 0,
             "reaction_rate_limit": 0,
         }
-    
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
     
     async def start(self) -> None:
         """Start the Email bot (begin IMAP polling)."""
@@ -380,6 +366,14 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self.fire_message_received(message).get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
+
+        # The same sender allow-list as every other channel: allowed_users, an
+        # existing pairing, or unknown_user_policy="allow". Email has no
+        # pairing prompt, so an unknown sender is dropped (and logged).
+        sender = message.sender.user_id if message.sender else ""
+        if not is_sender_allowed(self, sender, sender):
+            logger.warning("Dropped email from %s: sender not allowed", sender)
+            return
         
         # Check command prefix in subject
         subject = message.metadata.get("subject", "")
@@ -387,6 +381,14 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             command = subject[len(self.config.command_prefix):].split()[0].lower()
             if command in self._command_handlers:
                 try:
+                    if denial := self.command_denial(sender, command):
+                        await self.send_message(
+                            channel_id=sender,
+                            content={"subject": f"Re: {subject}", "body": denial},
+                            reply_to=message.message_id,
+                            thread_id=message.thread_id,
+                        )
+                        return
                     await self._command_handlers[command](message)
                 except Exception as e:
                     logger.error(f"Command handler error: {e}")
@@ -419,7 +421,7 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     account=getattr(self.config, "account", "default"),
                 )
                 
-                if response:
+                if response and not self._is_narrated_silence(response):
                     # Reply to the email
                     await self.send_message(
                         channel_id=message.sender.user_id,
@@ -572,11 +574,6 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Delete a message (not supported for email)."""
         logger.warning("Email does not support message deletion.")
         return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
     
     def on_command(self, command: str) -> Callable:
         """Decorator to register a command handler.

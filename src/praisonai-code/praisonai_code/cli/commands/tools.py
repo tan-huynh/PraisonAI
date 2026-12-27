@@ -106,20 +106,27 @@ def _discover_mcp_tools() -> Tuple[Dict[str, str], Dict[str, str]]:
 def _discover_single_server(handler, server) -> Optional[Dict[str, str]]:
     """Connect to one MCP server and enumerate its tools under a hard timeout.
 
-    Runs the (potentially blocking) connect + enumerate in a worker thread so a
-    slow or unreachable server cannot stall the whole listing for its full
-    configured timeout — it is abandoned after :data:`_MCP_DISCOVERY_TIMEOUT_S`.
+    Connects in a thread of its own, so a slow or unreachable server delays the
+    listing by at most :data:`_MCP_DISCOVERY_TIMEOUT_S`. The thread also closes
+    the server, after its answer or the timeout. It is not a daemon: the CLI
+    exits only once the server it started is closed.
 
     Returns a mapping of runtime tool name -> one-line description, ``None`` if
     the server was unreachable/misconfigured, or ``{}`` if it connected but
     exposed no tools. Raises on timeout so the caller records a reason.
     """
     import concurrent.futures
+    import threading
 
-    def _work() -> Optional[Dict[str, str]]:
-        mcp = handler.create_mcp_from_server(server)
-        if mcp is None:
-            return None
+    # The client gives up at the same time, so that the thread ends as well.
+    limit_ms = _MCP_DISCOVERY_TIMEOUT_S * 1000
+    configured = server.get("timeout")
+    if isinstance(configured, (int, float)) and 0 < configured < limit_ms:
+        limit_ms = configured
+    server = {**server, "timeout": limit_ms}
+    future: "concurrent.futures.Future[Optional[Dict[str, str]]]" = concurrent.futures.Future()
+
+    def _tool_docs(mcp) -> Dict[str, str]:
         found: Dict[str, str] = {}
         for tool in mcp:
             tool_name = getattr(tool, "__name__", None)
@@ -129,14 +136,40 @@ def _discover_single_server(handler, server) -> Optional[Dict[str, str]]:
             found[tool_name] = doc.split("\n")[0] if doc else "MCP tool"
         return found
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(_work)
+    def _work() -> None:
+        mcp = None
         try:
-            return future.result(timeout=_MCP_DISCOVERY_TIMEOUT_S)
-        except concurrent.futures.TimeoutError:
-            raise TimeoutError(
-                f"timed out after {_MCP_DISCOVERY_TIMEOUT_S}s"
-            )
+            mcp = handler.create_mcp_from_server(server)
+            future.set_result(None if mcp is None else _tool_docs(mcp))
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            if mcp is not None:
+                mcp.shutdown()
+
+    threading.Thread(target=_work, name="mcp-discovery").start()
+    try:
+        return future.result(timeout=_MCP_DISCOVERY_TIMEOUT_S)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError(f"timed out after {_MCP_DISCOVERY_TIMEOUT_S}s")
+
+
+@app.command("doctor")
+def tools_doctor(
+    json_output: bool = typer.Option(False, "--json", help="Render diagnostics as JSON"),
+):
+    """Diagnose tool availability and dependencies."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+
+    try:
+        tools_feature = import_wrapper_module("praisonai.cli.features.tools")
+    except ImportError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    args = ["--json"] if json_output else []
+    if not tools_feature.ToolsHandler().action_doctor(args):
+        raise typer.Exit(1)
 
 
 @app.command("list")
@@ -264,10 +297,19 @@ def tools_search(
         name: desc for name, desc in available.items() if needle in name.lower()
     }
 
+    from praisonai_code.cli.extension_catalogue import search_catalogue
+
+    catalogue = search_catalogue(query)
+
     safe_query = escape(query)
-    if not matches:
+    if not matches and not catalogue:
         console.print(f"[yellow]No tools matching '{safe_query}'.[/yellow]")
         console.print("[dim]Run 'praisonai tools list' to see all available tools.[/dim]")
+        return
+
+    if catalogue:
+        _print_catalogue(catalogue, f"Installable tools matching '{safe_query}'")
+    if not matches:
         return
 
     table = Table(title=f"Tools matching '{safe_query}'", show_header=True, header_style="bold cyan")
@@ -286,6 +328,57 @@ def tools_search(
 
     console.print(table)
     console.print(f"\n[dim]Total: {len(matches)} match(es)[/dim]")
+
+
+def _print_catalogue(entries, title: str) -> None:
+    """Render official catalogue entries with their install requirement."""
+    table = Table(title=title, show_header=True, header_style="bold cyan")
+    table.add_column("Name", style="green", no_wrap=True)
+    table.add_column("Install", style="blue", no_wrap=True)
+    table.add_column("Trust", no_wrap=True)
+    table.add_column("Summary", style="dim")
+    for e in entries:
+        table.add_row(escape(e.name), escape(e.requirement), e.trust, escape(e.summary))
+    console.print(table)
+
+
+@app.command("install")
+def tools_install(
+    name: str = typer.Argument(..., help="Catalogue name of the tool (see 'tools search')"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the resolved requirement without installing"),
+    upgrade: bool = typer.Option(False, "--upgrade", "-U", help="Upgrade if already installed"),
+    global_env: bool = typer.Option(False, "--global", help="Install into the ambient/system environment"),
+):
+    """Install an official PraisonAI-Tools tool by name via its declared extra.
+
+    For a PyPI package or other requirement, use 'praisonai tools add'.
+    """
+    from praisonai_code.cli.extension_catalogue import get_entry
+
+    entry = get_entry(name)
+    if entry is None:
+        console.print(f"[red]No installable catalogue tool named '{escape(name)}'.[/red]")
+        console.print("[dim]Run 'praisonai tools search <query>', or 'praisonai tools add <package>'.[/dim]")
+        raise typer.Exit(1)
+    console.print(f"{entry.name} -> {entry.requirement}", markup=False)
+    console.print(f"Trust: {entry.trust}")
+    if dry_run:
+        return
+    _run_installer(entry.requirement, upgrade=upgrade, global_env=global_env)
+
+    from praisonai_code.tool_resolver import ToolResolver
+
+    if entry.name not in ToolResolver().list_available():
+        console.print(
+            f"[yellow]Installed '{escape(entry.requirement)}', but '{escape(entry.name)}' "
+            "is not discoverable. Run 'praisonai tools list' to inspect.[/yellow]"
+        )
+        raise typer.Exit(1)
+    console.print(
+        f"[green]'{escape(entry.name)}' is discoverable.[/green]\n"
+        "[dim]Discovery does not verify vendor dependencies, credentials or that the tool "
+        f"runs; use 'praisonai tools test {escape(entry.name)}' to try it.[/dim]"
+    )
 
 
 @app.command("validate")
@@ -309,7 +402,8 @@ def tools_validate(
         raise typer.Exit(1)
     
     try:
-        with open(yaml_path) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]Error parsing YAML: {e}[/red]")
@@ -435,22 +529,7 @@ def tools_add(
     before = set(resolver.list_available().keys())
 
     if not dry_run:
-        import importlib
-        import subprocess
-
-        cmd = _resolve_installer(global_env)
-        if upgrade:
-            cmd = cmd + ["--upgrade"]
-        cmd = cmd + [package]
-        console.print(f"Installing {package} ...")
-        result = subprocess.run(cmd)
-        if result.returncode != 0:
-            console.print(f"[red]Error: installation failed for '{package}'.[/red]")
-            raise typer.Exit(1)
-        # A package installed into the running interpreter is only importable
-        # after the finder caches are refreshed; otherwise discovery below can
-        # miss the just-installed distribution.
-        importlib.invalidate_caches()
+        _run_installer(package, upgrade=upgrade, global_env=global_env)
 
     # Use a fresh resolver so instance-level availability caches (e.g. whether
     # ``praisonai_tools`` is importable) are re-evaluated against the now-updated
@@ -482,6 +561,26 @@ def tools_add(
         table.add_row(name, sources.get(name, "builtin"))
 
     console.print(table)
+
+
+def _run_installer(package: str, *, upgrade: bool, global_env: bool) -> None:
+    """Install ``package`` with the shared installer; exit 1 on failure."""
+    import importlib
+    import subprocess
+
+    cmd = _resolve_installer(global_env)
+    if upgrade:
+        cmd = cmd + ["--upgrade"]
+    cmd = cmd + [package]
+    console.print(f"Installing {escape(package)} ...")
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        console.print(f"[red]Error: installation failed for '{escape(package)}'.[/red]")
+        raise typer.Exit(1)
+    # A package installed into the running interpreter is only importable
+    # after the finder caches are refreshed; otherwise discovery below can
+    # miss the just-installed distribution.
+    importlib.invalidate_caches()
 
 
 @app.command("test")

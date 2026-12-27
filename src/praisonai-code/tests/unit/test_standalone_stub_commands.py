@@ -60,11 +60,12 @@ def test_run_wrapper_command_exits_one_without_traceback(monkeypatch):
         ("workflow", ["list"]),
         ("registry", ["list"]),
         ("memory", ["show"]),
-        ("skills", ["list"]),
+        ("skills", ["validate", "example"]),
         ("hooks", ["list"]),
         ("eval", ["accuracy", "agent", "--input", "x", "--expected", "y"]),
         ("package", ["list"]),
         ("templates", ["list"]),
+        ("templates", ["run", "example"]),
         ("todo", ["list"]),
         # research/commit/call use an invoke_without_command callback, so the
         # migrated stub runs with an empty argv.

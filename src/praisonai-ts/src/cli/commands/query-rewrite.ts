@@ -7,7 +7,7 @@ import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, handleCommandError } from '../output/errors';
 
 export interface QueryRewriteOptions {
   model?: string;
@@ -42,11 +42,11 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
 
     const agent = createQueryRewriterAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       defaultStrategy: options.strategy as any
     });
 
-    const result = await agent.rewrite(query);
+    const result = await agent.rewrite(query, { numQueries: options.count });
 
     const duration = Date.now() - startTime;
 
@@ -55,7 +55,9 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
         originalQuery: query,
         rewrittenQueries: result.rewritten,
         strategy: result.strategy,
-        confidence: result.confidence
+        confidence: result.confidence,
+        stepBackQuestion: result.stepBackQuestion,
+        hypotheticalDocument: result.hypotheticalDocument
       }, {
         duration_ms: duration,
         model: config.model
@@ -65,16 +67,12 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
       for (let i = 0; i < result.rewritten.length; i++) {
         await pretty.plain(`  ${i + 1}. ${result.rewritten[i]}`);
       }
+      if (result.stepBackQuestion) await pretty.plain(`  Step back: ${result.stepBackQuestion}`);
       await pretty.newline();
       await pretty.dim(`Strategy: ${result.strategy}`);
       await pretty.success(`Completed in ${duration}ms`);
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }

@@ -16,13 +16,43 @@ Usage:
 """
 
 import asyncio
+import functools
 import inspect
+import sys
 from praisonaiagents._logging import get_logger
 from typing import Any, Callable, Dict, List, Optional
 
 from .mcp_utils import function_to_mcp_schema
 
 logger = get_logger(__name__)
+
+def _hide_injected_params(func: Callable) -> Callable:
+    """``func`` without its ``Injected[...]`` parameters, which no client can send.
+
+    They are filled on each call, as in an agent run.
+    """
+    from ..tools.injected import get_injected_params, inject_into_plain_callable
+
+    hidden = get_injected_params(func)
+    if not hidden:
+        return func
+
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def call(**kwargs):
+            return await func(**inject_into_plain_callable(func, kwargs))
+    else:
+        @functools.wraps(func)
+        def call(**kwargs):
+            return func(**inject_into_plain_callable(func, kwargs))
+
+    # Names in postponed annotations belong to the module of ``func``.
+    signature = inspect.signature(func, eval_str=True)
+    call.__signature__ = signature.replace(
+        parameters=[p for name, p in signature.parameters.items() if name not in hidden]
+    )
+    return call
+
 
 class ToolsMCPServer:
     """MCP Server that exposes Python functions as MCP tools.
@@ -125,13 +155,10 @@ class ToolsMCPServer:
         
         func = self._tool_map[tool_name]
         
-        # Handle async functions
+        # Handle async functions (works with or without a running event loop)
         if asyncio.iscoroutinefunction(func):
-            loop = asyncio.new_event_loop()
-            try:
-                return loop.run_until_complete(func(**arguments))
-            finally:
-                loop.close()
+            from ..utils.async_bridge import run_coroutine_from_any_context
+            return run_coroutine_from_any_context(func(**arguments), timeout=None)
         
         return func(**arguments)
     
@@ -186,8 +213,20 @@ class ToolsMCPServer:
         mcp = FastMCP(self.name)
         
         # Register each tool with FastMCP
+        refused = []
         for func in self.tools:
-            self._register_tool_with_fastmcp(mcp, func)
+            try:
+                self._register_tool_with_fastmcp(mcp, func)
+            except Exception as e:
+                # FastMCP refuses a parameter that has no JSON form. The other
+                # tools must stay reachable.
+                refused.append(e)
+                logger.warning(
+                    "Tool %r is not offered over MCP: %s",
+                    getattr(func, "__name__", func), e,
+                )
+        if refused and len(refused) == len(self.tools):
+            raise ValueError(f"MCP server {self.name!r} has no tool to offer: {refused[0]}") from refused[0]
         
         return mcp
     
@@ -205,19 +244,9 @@ class ToolsMCPServer:
             docstring = inspect.getdoc(func)
             description = docstring.split('\n')[0] if docstring else tool_name
         
-        # Create wrapper that preserves signature
-        if asyncio.iscoroutinefunction(func):
-            @mcp.tool(name=tool_name, description=description)
-            async def tool_wrapper(**kwargs):
-                return await func(**kwargs)
-        else:
-            @mcp.tool(name=tool_name, description=description)
-            def tool_wrapper(**kwargs):
-                return func(**kwargs)
-        
-        # Copy signature for proper schema generation
-        tool_wrapper.__signature__ = inspect.signature(func)
-        tool_wrapper.__annotations__ = getattr(func, '__annotations__', {})
+        # Register the function itself: FastMCP reads the parameters from its
+        # signature at this moment, and awaits it when it is asynchronous.
+        mcp.add_tool(_hide_injected_params(func), name=tool_name, description=description, structured_output=False)
     
     def run(self, transport: str = "stdio") -> None:
         """Run the MCP server.
@@ -236,8 +265,9 @@ class ToolsMCPServer:
         """Run the MCP server using stdio transport."""
         mcp = self.get_fastmcp()
         
-        print(f"🚀 Starting MCP server '{self.name}' with stdio transport")
-        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}")
+        # stdout carries the protocol
+        print(f"🚀 Starting MCP server '{self.name}' with stdio transport", file=sys.stderr)
+        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}", file=sys.stderr)
         
         mcp.run()
     
@@ -290,6 +320,20 @@ class ToolsMCPServer:
         if host is None:
             host = resolved_config.get_bind_address()
 
+        # A non-loopback bind is never keyless: the shared guard mints, exports
+        # and prints a token when none is configured.
+        from praisonaiagents.agent.launch_security import require_bind_token
+
+        token = require_bind_token(
+            host, resolved_token, server="MCP SSE server",
+            hint="Set MCP_SSE_AUTH_TOKEN", generate_into="MCP_SSE_AUTH_TOKEN",
+        )
+        if token != resolved_token:
+            from dataclasses import replace
+
+            resolved_token = token
+            resolved_config = security = replace(resolved_config, require_auth=True)
+
         # Refuse to start an unauthenticated server when auth was requested but
         # no token is available (env var unset/typo'd). Previously the
         # request-time guard `require_auth and self._token` evaluated False and
@@ -327,7 +371,9 @@ class ToolsMCPServer:
             ]
         )
 
-        app = build_sse_security_app(app, security)
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+        app = guard_loopback_requests(build_sse_security_app(app, security), host)
         print(f"🚀 Starting MCP server '{self.name}' with SSE transport")
         print(f"📡 SSE endpoint: http://{host}:{port}{sse_path}")
         print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}")
@@ -339,7 +385,7 @@ def launch_tools_mcp_server(
     tool_names: Optional[List[str]] = None,
     name: str = "praisonai-tools",
     transport: str = "stdio",
-    host: str = "0.0.0.0",
+    host: Optional[str] = None,
     port: int = 8080,
     debug: bool = False
 ) -> None:
@@ -350,7 +396,7 @@ def launch_tools_mcp_server(
         tool_names: List of tool names to load from praisonaiagents.tools
         name: Name of the MCP server
         transport: Transport type - "stdio" or "sse"
-        host: Host for SSE transport
+        host: Host for SSE transport (default: 127.0.0.1 via SecurityConfig)
         port: Port for SSE transport
         debug: Enable debug logging
     
@@ -373,14 +419,16 @@ def launch_tools_mcp_server(
     # Load and register tools by name
     if tool_names:
         from praisonaiagents import tools as praison_tools
+        from praisonaiagents.tools.resolver import get_builtin_tool
         
         for tool_name in tool_names:
             if hasattr(praison_tools, tool_name):
-                tool_func = getattr(praison_tools, tool_name)
-                if callable(tool_func):
+                tool_func = get_builtin_tool(tool_name)
+                # register_tool() needs a name, which a tool object like clarify has not.
+                if callable(tool_func) and hasattr(tool_func, "__name__"):
                     server.register_tool(tool_func)
                 else:
-                    logger.warning(f"Tool '{tool_name}' is not callable")
+                    logger.warning(f"Tool '{tool_name}' cannot be served, it is not a function")
             else:
                 logger.warning(f"Tool '{tool_name}' not found in praisonaiagents.tools")
     

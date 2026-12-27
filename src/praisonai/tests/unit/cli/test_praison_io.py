@@ -226,7 +226,7 @@ class TestREPLConfig:
         from praisonai.cli.interactive.repl import REPLConfig
         
         config = REPLConfig()
-        assert config.model == "gpt-4o-mini"
+        assert config.model == "gpt-6-luna"
         assert config.verbose is False
         assert config.memory is False
         assert config.tools is None
@@ -347,9 +347,7 @@ class TestInteractiveREPL:
         from praisonai.cli.interactive.repl import InteractiveREPL
         
         repl = InteractiveREPL()
-        repl._total_tokens = 100
-        repl._total_cost = 0.01
-        
+
         result = repl._handle_command("/cost")
         assert result is True
     

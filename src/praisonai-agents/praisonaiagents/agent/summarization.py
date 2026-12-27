@@ -20,6 +20,8 @@ class SummarizationManager:
     
     # Context window sizes for common models
     MODEL_CONTEXT_WINDOWS = {
+        "gpt-6": 922000,
+        "gpt-5": 272000,
         "gpt-4o": 128000,
         "gpt-4o-mini": 128000,
         "gpt-4-turbo": 128000,
@@ -155,7 +157,10 @@ SUMMARY:"""
                 m for m in messages[-recent_count:]
                 if m.get('role') != 'system'
             ]
-            new_history.extend(recent_messages)
+            # The slice can split a parallel tool turn after its assistant call.
+            from ..context.optimizer import _skip_leading_tool_messages
+
+            new_history.extend(_skip_leading_tool_messages(recent_messages))
             
         self._summarization_count += 1
         logger.info(f"Conversation summarized (count: {self._summarization_count})")

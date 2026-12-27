@@ -11,6 +11,17 @@ import praisonai_train.train.llm.trainer as trainer_mod
 import praisonai_train.train._ollama as ollama_mod
 
 
+@pytest.fixture(autouse=True)
+def _ollama_installed(monkeypatch):
+    """These tests cover export WITH the ollama CLI (subprocess is faked);
+    without this they depended on the machine having ollama on PATH. The
+    missing-binary path has its own tests in test_gguf_export_preflight.py."""
+    real = ollama_mod.shutil.which
+    monkeypatch.setattr(ollama_mod.shutil, "which",
+                        lambda name, *a, **k: "/usr/bin/ollama" if name == "ollama"
+                        else real(name, *a, **k))
+
+
 # --------------------------------------------------------------------------- #
 # Helpers / fakes
 # --------------------------------------------------------------------------- #
@@ -35,6 +46,8 @@ class _FreeDisk:
 def _make_trainer(config, monkeypatch, gpu=True, free_gb=500):
     """Build a bare TrainModel with a controllable GPU/disk environment."""
     monkeypatch.setattr(trainer_mod, "torch", _FakeTorch(gpu), raising=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: False)  # same on a Mac
     monkeypatch.setattr(trainer_mod.shutil, "disk_usage", lambda *_a, **_k: _FreeDisk(free_gb))
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.config = config
@@ -97,7 +110,7 @@ def test_main_wrapper_keyboardinterrupt_clean(monkeypatch, capsys):
 # --------------------------------------------------------------------------- #
 def test_no_gpu_raises_friendly(monkeypatch):
     obj = _make_trainer(_valid_config(), monkeypatch, gpu=False)
-    with pytest.raises(ValueError, match="No CUDA GPU detected"):
+    with pytest.raises(ValueError, match="No GPU detected"):
         obj.validate_config()
 
 
@@ -112,8 +125,10 @@ def test_missing_hf_token_raises_friendly(monkeypatch):
         _valid_config(huggingface_save=True, hf_model_name="me/model"),
         monkeypatch,
     )
-    with pytest.raises(ValueError, match="no credentials were found"):
+    with pytest.raises(ValueError, match="no credentials were found") as e:
         obj.validate_config()
+    # huggingface_hub >= 1.0 installs only the `hf` command.
+    assert "hf auth login" in str(e.value) and "huggingface-cli" not in str(e.value)
 
 
 def test_bad_quantization_raises_friendly(monkeypatch):
@@ -148,7 +163,7 @@ def test_low_disk_raises_friendly(monkeypatch):
 
 
 def test_cached_hf_login_accepted(monkeypatch):
-    """A cached `huggingface-cli login` (no env token) must NOT be rejected."""
+    """A cached `hf auth login` (no env token) must NOT be rejected."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     monkeypatch.setattr(
@@ -177,6 +192,21 @@ def test_check_gpu_no_crash_on_cpu(monkeypatch, capsys):
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.check_gpu()  # must not raise on CPU-only
     assert "No CUDA GPU" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+def test_ram_lines_are_debug_only_in_the_text_trainer(monkeypatch, capsys, debug):
+    from praisonai_train.train_vision import TrainVisionModel
+    memory = types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(total=64e9))
+    monkeypatch.setitem(sys.modules, "psutil", memory)
+    monkeypatch.setattr(trainer_mod, "virtual_memory", memory.virtual_memory, raising=False)
+    monkeypatch.setenv("PRAISON_DEBUG", debug)
+    lines = ("DEBUG: Your runtime has 64.0 gigabytes of available RAM\n"
+             "DEBUG: You are using a high-RAM runtime!\n")
+    TrainVisionModel.__new__(TrainVisionModel).check_ram()
+    assert capsys.readouterr().out == lines
+    trainer_mod.TrainModel.__new__(trainer_mod.TrainModel).check_ram()
+    assert capsys.readouterr().out == (lines if debug == "1" else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -294,6 +324,10 @@ def test_export_command_dispatches_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_merged(self):
             called["target"] = "hf"
 
@@ -339,6 +373,10 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
 
@@ -360,7 +398,8 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
     assert called.get("calls") == ["save_gguf"]
 
 
-def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
+@pytest.mark.parametrize("saved_gguf", [None, "new.Q4_K_M.gguf"])
+def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path, saved_gguf):
     """`export gguf --hf` must save locally AND push to the Hub."""
     import praisonai_train.cli.commands.train as cli
 
@@ -378,11 +417,17 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
+            return saved_gguf
 
-        def push_model_gguf(self):
+        def push_model_gguf(self, **kwargs):
             called.setdefault("calls", []).append("push_gguf")
+            called["push_kwargs"] = kwargs
 
     monkeypatch.setattr(trainer_mod, "TrainModel", _FakeTrainer)
 
@@ -396,6 +441,7 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
         base_model="unsloth/gemma-2-2b",
     )
     assert called.get("calls") == ["save_gguf", "push_gguf"]
+    assert called["push_kwargs"] == ({"saved_gguf": saved_gguf} if saved_gguf else {})
 
 
 def test_export_command_bad_target_exits(monkeypatch, tmp_path):
@@ -412,3 +458,107 @@ def test_export_command_bad_target_exits(monkeypatch, tmp_path):
             quant=None,
             base_model=None,
         )
+
+
+def test_ollama_no_push_skips_push(monkeypatch, tmp_path):
+    """push=False stops after `ollama create`; nothing is sent to ollama.com."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ollama_mod, "_check_ollama_disk", lambda *_a, **_k: None)
+    monkeypatch.setattr(ollama_mod, "ensure_ollama_running", lambda *_a, **_k: None)
+    calls = []
+
+    def _fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ollama_mod.subprocess, "run", _fake_run)
+    ollama_mod.create_and_push_ollama_model(
+        "my-model", "latest", "FROM ./model\n", push=False)
+    assert [c[1] for c in calls] == ["create"]
+    assert not any("push" in c for c in calls)
+
+
+def _ollama_export_cfg(monkeypatch, tmp_path, push, config_push=None):
+    """Run `export ollama` with a fake trainer; return the config it received."""
+    import praisonai_train.cli.commands.train as cli
+
+    seen = {}
+
+    class _FakeTrainer:
+        @classmethod
+        def for_export(cls, cfg):
+            obj = cls()
+            obj.config = cfg
+            obj.model = None
+            obj.hf_tokenizer = None
+            return obj
+
+        def load_model(self):
+            return ("MODEL", "TOK")
+
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
+        def create_and_push_ollama_model(self):
+            seen.update(self.config)
+
+    monkeypatch.setattr(trainer_mod, "TrainModel", _FakeTrainer)
+    config = None
+    if config_push is not None:
+        config = tmp_path / "cfg.yaml"
+        config.write_text(f"ollama_push: {config_push}\n")
+    cli.train_export(
+        target="ollama", model_dir=str(tmp_path), config=str(config) if config else None,
+        ollama="my-model", hf=None, quant=None, base_model="unsloth/gemma-2-2b",
+        mtp_draft=False, push=push,
+    )
+    return seen
+
+
+def test_export_ollama_no_push_flag_sets_config(monkeypatch, tmp_path):
+    assert _ollama_export_cfg(monkeypatch, tmp_path, push=False)["ollama_push"] is False
+
+
+def test_export_ollama_explicit_push_overrides_config(monkeypatch, tmp_path):
+    cfg = _ollama_export_cfg(monkeypatch, tmp_path, push=True, config_push="false")
+    assert cfg["ollama_push"] is True
+
+
+def test_export_ollama_unset_push_keeps_config(monkeypatch, tmp_path):
+    cfg = _ollama_export_cfg(monkeypatch, tmp_path, push=None, config_push="false")
+    assert cfg["ollama_push"] is False  # YAML bool preserved, not overridden
+    assert "ollama_push" not in _ollama_export_cfg(monkeypatch, tmp_path, push=None)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (False, False), ("false", False), (True, True), ("true", True), (None, True),
+])
+def test_llm_trainer_forwards_ollama_push(monkeypatch, value, expected):
+    """TrainModel forwards `ollama_push` (bool or string) to the helper."""
+    captured = {}
+    monkeypatch.setattr(
+        ollama_mod, "create_and_push_ollama_model",
+        lambda *a, **k: captured.update(k))
+    fake = types.SimpleNamespace(
+        config={"ollama_model": "m", "ollama_push": value},
+        prepare_modelfile_content=lambda: "FROM ./model\n",
+        _flag=trainer_mod.TrainModel._flag,
+    )
+    trainer_mod.TrainModel.create_and_push_ollama_model(fake)
+    assert captured["push"] is expected
+
+
+@pytest.mark.parametrize("method,refused", [("rloo", True), ("reward", True), ("grpo", False),
+                                            ("dpo", False)])
+def test_methods_mlx_cannot_run_are_refused_before_any_download(monkeypatch, method, refused):
+    monkeypatch.setenv("HF_TOKEN", "hf_fake")
+    obj = _make_trainer(_valid_config(method=method), monkeypatch, gpu=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    if refused:
+        with pytest.raises(ValueError, match=r"does not run on Apple Silicon.*grpo"):
+            obj.validate_config()
+    else:
+        obj.validate_config()
+        assert obj.backend == "mlx"

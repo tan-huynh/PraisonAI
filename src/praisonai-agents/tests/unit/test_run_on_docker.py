@@ -13,7 +13,6 @@ Everything that needs a live daemon is marked, so it is skipped loudly rather
 than passing quietly when Docker is not running.
 """
 
-import shutil
 import subprocess
 
 import pytest
@@ -21,6 +20,34 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.agent.execution_location import describe
 from praisonaiagents.agent.placement import managed_runtimes, tool_places
+
+
+def _docker_backend_missing():
+    """Why `run_on="docker"` cannot resolve in this environment, or None.
+
+    `run_on="docker"` resolves through the wrapper's backend registry, which
+    the sibling packages fill. On a developer machine a stale PyPI `praisonai`,
+    or the checkout's wrapper put on sys.path without its siblings (several bot
+    tests do that), has no docker backend, and 20 of these tests then fail for
+    a reason outside this code (T-02). In CI the monorepo is installed whole,
+    so there this never skips: a registry that loses docker must fail loudly.
+    """
+    import os
+
+    if os.environ.get("CI") or "docker" in managed_runtimes():
+        return None
+    try:
+        import praisonai
+        from praisonai.version import __version__
+    except ImportError:
+        return "the praisonai wrapper is not installed; run_on='docker' needs it"
+    return (f"the importable praisonai wrapper ({__version__}, {os.path.dirname(praisonai.__file__)}) "
+            "registers no docker backend: stale or partial install. Install the monorepo "
+            "(.github/actions/install-monorepo-packages); CI runs these tests")
+
+
+_DOCKER_BACKEND_MISSING = _docker_backend_missing()
+pytestmark = pytest.mark.skipif(_DOCKER_BACKEND_MISSING is not None, reason=str(_DOCKER_BACKEND_MISSING))
 
 
 def _docker_running() -> bool:
@@ -50,9 +77,13 @@ def _docker_running() -> bool:
         return False
 
 
-needs_docker = pytest.mark.skipif(
-    not _docker_running(), reason="needs a Docker daemon the runtime agrees is available"
-)
+@pytest.fixture
+def _require_docker():
+    if not _docker_running():
+        pytest.skip("needs a Docker daemon the runtime agrees is available")
+
+
+needs_docker = pytest.mark.usefixtures("_require_docker")
 
 
 def _agent(**kw):
@@ -150,12 +181,12 @@ def test_the_result_is_read_from_a_marked_line():
 # ── failure is reported, not swallowed ───────────────────────────────────────
 def test_a_missing_daemon_says_what_to_do():
     import asyncio
+    from types import SimpleNamespace
 
     from praisonai.integrations.compute_managed_agent import ComputeManagedAgent
 
     backend = ComputeManagedAgent("docker")
-    if backend.is_available:
-        pytest.skip("Docker is running, so this path cannot be exercised")
+    backend._provider = SimpleNamespace(is_available=False)
     with pytest.raises(RuntimeError) as exc:
         asyncio.run(backend._ensure())
     message = str(exc.value)
@@ -301,18 +332,22 @@ def test_docker_is_no_longer_a_special_case():
         assert isinstance(_agent(run_on=place).backend, ComputeManagedAgent)
 
 
-def test_a_hosted_backend_reclaims_its_instance_when_collected():
+def test_a_hosted_backend_reclaims_its_instance_when_collected(monkeypatch):
     """run_on= keeps its instance alive across calls on purpose -- keep_alive
     defaults to True -- but it should not outlive the process. There was no
     finalizer at all, so a docker container survived every script and a cloud
     instance kept billing until the provider's own idle timer noticed, which
     docker and flyio do not have."""
     import gc
-    import time
+    import threading
 
-    from praisonai.integrations.compute_managed_agent import ComputeManagedAgent
+    from praisonai.integrations.compute_managed_agent import ComputeManagedAgent, _KEY_VARS
+
+    for name in _KEY_VARS:
+        monkeypatch.delenv(name, raising=False)
 
     released = []
+    release_done = threading.Event()
 
     class Fake:
         provider_name = "fake"
@@ -328,6 +363,7 @@ def test_a_hosted_backend_reclaims_its_instance_when_collected():
 
         async def shutdown(self, instance_id):
             released.append(instance_id)
+            release_done.set()
 
     import asyncio
 
@@ -339,12 +375,7 @@ def test_a_hosted_backend_reclaims_its_instance_when_collected():
 
     del backend
     gc.collect()
-    # During live GC the finalizer reclaims fire-and-forget on the shared
-    # AsyncBridge's background loop, so the shutdown lands a beat after
-    # gc.collect() returns. Wait (bounded) for it rather than racing it.
-    deadline = time.monotonic() + 5.0
-    while not released and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert release_done.wait(5), "the background instance release did not complete"
     assert released == ["inst-1"], "the instance outlived the backend that owned it"
 
 
@@ -368,25 +399,57 @@ def test_release_reclaims_even_on_an_event_loop_thread():
     ever runs, silently leaking the instance -- so _release must bridge the loop
     the way SharedCompute does, not call asyncio.run() directly."""
     import asyncio
-    import time
+    import threading
 
     from praisonai.integrations.compute_managed_agent import _release
 
     released = []
+    release_done = threading.Event()
 
     class Fake:
         async def shutdown(self, instance_id):
             released.append(instance_id)
+            release_done.set()
 
     async def collect_on_the_loop():
         _release(Fake(), "inst-loop", "docker")
+        assert await asyncio.to_thread(release_done.wait, 5), "background release did not complete"
 
     asyncio.run(collect_on_the_loop())
-    # _release routes through the shared AsyncBridge's background loop
-    # fire-and-forget, so the shutdown lands a beat after asyncio.run()
-    # returns. Wait (bounded) for it rather than racing it — the assertion
-    # still fails if _release ever leaks (never schedules the shutdown).
-    deadline = time.monotonic() + 5.0
-    while not released and time.monotonic() < deadline:
-        time.sleep(0.01)
     assert released == ["inst-loop"], "an instance leaked when GC ran on a live loop"
+
+
+def test_release_returns_before_a_slow_provider_finishes():
+    """A live event loop must remain runnable while the cloud teardown waits."""
+    import asyncio
+    import threading
+
+    from praisonai.integrations.compute_managed_agent import _release
+
+    started = threading.Event()
+    allow_completion = threading.Event()
+    completed = threading.Event()
+    released = []
+
+    class Fake:
+        async def shutdown(self, instance_id):
+            started.set()
+            try:
+                assert await asyncio.to_thread(allow_completion.wait, 5)
+                released.append(instance_id)
+            finally:
+                completed.set()
+
+    async def collect_on_the_loop():
+        try:
+            _release(Fake(), "slow-instance", "docker")
+            assert await asyncio.to_thread(started.wait, 5)
+            assert not completed.is_set(), "release blocked the caller until teardown ended"
+            # This caller's loop can still advance before permitting teardown.
+            await asyncio.sleep(0)
+        finally:
+            allow_completion.set()
+            assert await asyncio.to_thread(completed.wait, 5)
+
+    asyncio.run(collect_on_the_loop())
+    assert released == ["slow-instance"]

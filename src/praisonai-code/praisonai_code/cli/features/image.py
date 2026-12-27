@@ -20,22 +20,32 @@ logger = logging.getLogger(__name__)
 # Supported image extensions for vision/description
 SUPPORTED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.tiff'}
 
-# Default vision-capable models (gpt-4o has better vision support than gpt-4o-mini)
-DEFAULT_VISION_MODEL = "gpt-4o"
+# Default vision-capable model. The ``openai/`` prefix lets LiteLLM resolve the
+# provider even when its bundled model map does not list this id yet.
+DEFAULT_VISION_MODEL = "openai/gpt-6-luna"
 
 # Default image generation models
-DEFAULT_IMAGE_GEN_MODEL = "dall-e-3"
+DEFAULT_IMAGE_GEN_MODEL = "gpt-image-2.5-flare"
 SUPPORTED_IMAGE_GEN_MODELS = [
-    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5', 
+    'gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
+    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5',
     'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
 ]
+
+
+def _resolve_image_gen_model(model: str) -> str:
+    """Prefix bare OpenAI ``gpt-image-*`` models with ``openai/`` so LiteLLM
+    resolves the provider even when ``LITELLM_LOCAL_MODEL_COST_MAP=True``."""
+    if "/" not in model and model.lower().startswith("gpt-image"):
+        return f"openai/{model}"
+    return model
 
 
 class ImageHandler(FlagHandler):
     """
     Handler for --image flag (Image Description/Vision).
     
-    Describes/analyzes existing images using vision-capable LLMs like GPT-4o.
+    Describes/analyzes existing images using vision-capable LLMs like GPT-6 Luna.
     This is for understanding what's IN an image, not generating new images.
     
     Example:
@@ -59,6 +69,7 @@ class ImageHandler(FlagHandler):
     def check_dependencies(self) -> Tuple[bool, str]:
         """Check if litellm is available for vision."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return True, ""
         except ImportError:
@@ -256,12 +267,12 @@ class ImageGenerateHandler(FlagHandler):
     """
     Handler for --image-generate flag (Image Generation).
     
-    Generates NEW images from text prompts using DALL-E or similar models.
+    Generates NEW images from text prompts using GPT Image or similar models.
     This is for CREATING images, not analyzing existing ones.
     
     Example:
         praisonai "A sunset over mountains" --image-generate
-        praisonai "A cat wearing a hat" --image-generate --llm dall-e-3
+        praisonai "A cat wearing a hat" --image-generate --llm gpt-image-2.6-sunburst
     """
     
     @property
@@ -298,7 +309,7 @@ class ImageGenerateHandler(FlagHandler):
         
         Args:
             prompt: Text description of the image to generate
-            llm: Image generation model (dall-e-3, dall-e-2, etc.)
+            llm: Image generation model (gpt-image-2.5-flare, gpt-image-2.6-sunburst, etc.)
             output_path: Optional path to save the generated image
             
         Returns:
@@ -313,18 +324,21 @@ class ImageGenerateHandler(FlagHandler):
         # Use provided model or default
         model = llm or DEFAULT_IMAGE_GEN_MODEL
         
-        # Validate model is supported for generation
-        if model not in SUPPORTED_IMAGE_GEN_MODELS:
+        # Validate model is supported for generation (accept optional openai/ prefix)
+        bare_model = model.split("/", 1)[1] if model.startswith("openai/") else model
+        if bare_model not in SUPPORTED_IMAGE_GEN_MODELS:
             return {
                 "error": f"Invalid model: '{model}'. Supported image generation models: {', '.join(SUPPORTED_IMAGE_GEN_MODELS)}"
             }
+        
+        resolved_model = _resolve_image_gen_model(model)
         
         try:
             agent = ImageAgent(
                 name="ImageGenerator",
                 role="Image Generation Assistant",
                 goal="Generate high-quality images from text descriptions",
-                llm=model
+                llm=resolved_model
             )
             
             result = agent.chat(prompt)
@@ -343,14 +357,14 @@ class ImageGenerateHandler(FlagHandler):
     def _save_image(self, result: Dict[str, Any], output_path: str) -> bool:
         """Save generated image to file."""
         try:
-            import requests
-            
             if 'data' in result and len(result['data']) > 0:
                 image_data = result['data'][0]
                 
                 if 'url' in image_data:
-                    # Download from URL
-                    response = requests.get(image_data['url'])
+                    # Provider-returned URL: address checked and pinned.
+                    from praisonaiagents.tools.url_safety import safe_fetch
+                    response = safe_fetch(image_data['url'], timeout=60)
+                    response.raise_for_status()
                     with open(output_path, 'wb') as f:
                         f.write(response.content)
                     return True

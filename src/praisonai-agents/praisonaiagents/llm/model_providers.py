@@ -14,7 +14,9 @@ so a plugin can also override built-in detection.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional
+import os
+from threading import RLock
+from typing import Callable, Dict, Optional, Tuple
 
 # Built-in model-name → provider matchers. Kept intentionally small and data
 # driven; extend via the entry-point group rather than editing callers.
@@ -34,6 +36,21 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     "xai": lambda m: m.startswith("grok-"),
     "perplexity": lambda m: m.startswith(("pplx-", "sonar-")),
 }
+
+
+# Substring predicates from the caller chain that predates this module, in its
+# original order, and applied only after every provider-specific matcher
+# (built-in or entry point) has declined. They keep the aliases that chain
+# accepted resolving: ``custom-gpt-4o`` -> ``openai``, ``my-anthropic-proxy`` ->
+# ``anthropic``, ``google-vertex-gemini`` -> ``google``, ``llama-3.1-70b`` ->
+# ``meta``. A name a real provider matcher recognises (``gemini-openai-bridge``)
+# still wins, so this tail cannot override routing for a known vendor.
+_LEGACY_FAMILY_MATCHERS: Tuple[Tuple[str, Callable[[str], bool]], ...] = (
+    ("anthropic", lambda m: "anthropic" in m),
+    ("openai", lambda m: "gpt" in m or "openai" in m),
+    ("google", lambda m: "gemini" in m or "google" in m),
+    ("meta", lambda m: "llama" in m),
+)
 
 
 # Closed-weights model families that no local runtime can serve. Used to stop a
@@ -74,6 +91,10 @@ def is_hosted_only_model(model_name: str) -> bool:
     return False
 
 
+# Canonical default OpenAI model across core SDK entry points (Agent,
+# OpenAIClient, UnifiedLLMDispatcher, and internal auxiliary calls).
+DEFAULT_MODEL = "gpt-6-luna"
+
 # The small helper model used for internal auxiliary calls -- memory quality
 # scoring, context compaction, session titling, workflow routing. Historically
 # about a dozen sites resolved this from OPENAI_MODEL_NAME while about twenty
@@ -81,7 +102,7 @@ def is_hosted_only_model(model_name: str) -> bool:
 # else. That, not the endpoint, is what blocks running fully locally: litellm and
 # the openai SDK both honour OPENAI_BASE_URL, so those sites do reach a local
 # server -- and then ask it for a model no local server serves.
-DEFAULT_AUXILIARY_MODEL = "gpt-4o-mini"
+DEFAULT_AUXILIARY_MODEL = DEFAULT_MODEL
 
 
 def default_auxiliary_model(explicit: Optional[str] = None) -> str:
@@ -105,26 +126,109 @@ def default_auxiliary_model(explicit: Optional[str] = None) -> str:
     return DEFAULT_AUXILIARY_MODEL
 
 
-def _entry_point_matchers():
-    """Yield (provider_id, matcher) pairs registered by third-party plugins.
+# NVIDIA NIM (build.nvidia.com / local NIM containers). NIM catalog ids already
+# start with ``nvidia/`` but litellm's provider prefix is ``nvidia_nim/``, so
+# ``nvidia/<model>`` is rewritten. Short aliases map to catalog slugs verified
+# against ``GET https://integrate.api.nvidia.com/v1/models`` on 2026-10-15.
+NVIDIA_NIM_ALIASES = {
+    "nemotron-super": "nemotron-3-super-120b-a12b",
+    "nemotron-nano": "nemotron-nano-3-30b-a3b",
+    "nemotron-ultra": "nemotron-3-ultra-550b-a55b",
+}
 
-    Isolated so a broken plugin cannot take down provider resolution: any
-    import/metadata failure yields nothing and falls back to built-ins.
+
+def require_local_server_address(params: dict) -> None:
+    """Raise when a request for a self-hosted server does not say where it runs.
+
+    litellm sends such a request to api.openai.com. The address counts wherever
+    litellm looks for it: the call, its settings or the environment.
     """
+    model = str(params.get("model") or "")
+    provider = model.split("/", 1)[0]
+    if provider not in ("hosted_vllm", "lm_studio") or params.get("base_url") or params.get("api_base"):
+        return
+    import litellm
+    _, routed_to, _, address = litellm.get_llm_provider(model=model)
+    # A LiteLLM proxy that is on for every model serves this one too.
+    if routed_to != provider or address or litellm.api_base:
+        return
+    if provider == "lm_studio" and (os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")):
+        return
+    raise ValueError(
+        f"{model} runs on your own server, but no address is set. "
+        f"Pass base_url= or set {provider.upper()}_API_BASE."
+    )
+
+
+def to_litellm_nvidia_nim(model: str) -> Optional[str]:
+    """Map a user-facing ``nvidia/...`` id to litellm's ``nvidia_nim/...`` route.
+
+    ``nvidia/<x>`` -> ``nvidia_nim/nvidia/<x>`` (aliases expanded) and
+    ``nvidia/<publisher>/<x>`` -> ``nvidia_nim/<publisher>/<x>``. Anything else,
+    including an already-routed ``nvidia_nim/...``, returns None.
+    """
+    if not isinstance(model, str) or not model.lower().startswith("nvidia/"):
+        return None
+    rest = model[len("nvidia/"):]
+    if not rest:
+        return None
+    if "/" in rest:
+        return f"nvidia_nim/{rest}"
+    rest = NVIDIA_NIM_ALIASES.get(rest.lower(), rest)
+    return f"nvidia_nim/nvidia/{rest}"
+
+
+_entry_points_cache: Optional[tuple] = None
+_entry_points_lock = RLock()
+_discovering_entry_points = False
+
+
+def _reset_entry_point_discovery_after_fork() -> None:
+    """Leave inherited metadata usable without waiting on a vanished thread."""
+    global _entry_points_lock, _discovering_entry_points
+    _entry_points_lock = RLock()
+    _discovering_entry_points = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_entry_point_discovery_after_fork)
+
+
+def _discover_entry_points() -> Optional[tuple]:
+    """Scan provider metadata without loading plugins, or return None on failure."""
     try:
         from importlib.metadata import entry_points
-    except Exception:  # pragma: no cover - importlib.metadata always present on 3.8+
-        return
 
-    try:
-        eps = entry_points(group="praisonaiagents.model_providers")
-    except TypeError:
-        # Python 3.9 returns a dict-like object without the group kwarg.
-        eps = entry_points().get("praisonaiagents.model_providers", [])
+        try:
+            return tuple(entry_points(group="praisonaiagents.model_providers"))
+        except TypeError:
+            # Older metadata implementations return a mapping without the group kwarg.
+            return tuple(entry_points().get("praisonaiagents.model_providers", ()))
     except Exception:
-        return
+        return None
 
-    for ep in eps:
+
+def _provider_entry_points() -> tuple:
+    """Reuse successful metadata discovery and retry a failed scan on the next call."""
+    global _entry_points_cache, _discovering_entry_points
+    if _entry_points_cache is not None:
+        return _entry_points_cache
+    with _entry_points_lock:
+        if _discovering_entry_points:
+            # A custom metadata finder can re-enter provider resolution on this thread.
+            return ()
+        if _entry_points_cache is None:
+            _discovering_entry_points = True
+            try:
+                _entry_points_cache = _discover_entry_points()
+            finally:
+                _discovering_entry_points = False
+        return _entry_points_cache or ()
+
+
+def _entry_point_matchers():
+    """Yield (provider_id, matcher) pairs only as the resolver needs them."""
+    for ep in _provider_entry_points():
         try:
             matcher = ep.load()
         except Exception:
@@ -159,6 +263,23 @@ def resolve_provider(model_name: str) -> Optional[str]:
 
     # 3. Built-ins.
     for provider, matcher in _BUILTINS.items():
+        if matcher(lower):
+            return provider
+
+    return None
+
+
+def _resolve_agent_provider(model_name: str) -> Optional[str]:
+    """Resolve Agent runtime keys, preserving its explicit prefixes and aliases."""
+    if "/" in model_name:
+        return model_name.split("/", 1)[0]
+
+    provider = resolve_provider(model_name)
+    if provider is not None:
+        return provider
+
+    lower = model_name.lower()
+    for provider, matcher in _LEGACY_FAMILY_MATCHERS:
         if matcher(lower):
             return provider
 

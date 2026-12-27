@@ -153,7 +153,7 @@ _LAZY_IMPORTS = {
     
     # Main display utilities (imports rich)
     'TaskOutput': ('praisonaiagents.main', 'TaskOutput'),
-    'ReflectionOutput': ('praisonaiagents.main', 'ReflectionOutput'),
+    'ReflectionOutput': ('praisonaiagents.output._legacy_reflection', 'ReflectionOutput'),
     'display_interaction': ('praisonaiagents.main', 'display_interaction'),
     'display_self_reflection': ('praisonaiagents.main', 'display_self_reflection'),
     'display_instruction': ('praisonaiagents.main', 'display_instruction'),
@@ -227,6 +227,20 @@ _LAZY_IMPORTS = {
     'aembed': ('praisonaiagents.embedding.embed', 'aembed'),
     'EmbeddingResult': ('praisonaiagents.embedding.result', 'EmbeddingResult'),
     'get_dimensions': ('praisonaiagents.embedding.dimensions', 'get_dimensions'),
+
+    # System One / Jev decision models (Ollama /v1/systemone)
+    'system_one': ('praisonaiagents.decisions', 'system_one'),
+    'asystem_one': ('praisonaiagents.decisions', 'asystem_one'),
+    'SystemOneResult': ('praisonaiagents.decisions', 'SystemOneResult'),
+    'choice_question': ('praisonaiagents.decisions', 'choice_question'),
+    'noul_question': ('praisonaiagents.decisions', 'noul_question'),
+    'score_question': ('praisonaiagents.decisions', 'score_question'),
+    'is_decision_model': ('praisonaiagents.decisions', 'is_decision_model'),
+    'DecisionRoutePlan': ('praisonaiagents.decisions', 'DecisionRoutePlan'),
+    'DecisionTriageRouter': ('praisonaiagents.decisions', 'DecisionTriageRouter'),
+    'triaged_start': ('praisonaiagents.decisions', 'triaged_start'),
+    'triage_decision': ('praisonaiagents.decisions', 'triage_decision'),
+    'default_ticket_triage_questions': ('praisonaiagents.decisions', 'default_ticket_triage_questions'),
     
     # Guardrails
     'GuardrailResult': ('praisonaiagents.guardrails', 'GuardrailResult'),
@@ -236,6 +250,7 @@ _LAZY_IMPORTS = {
     # Approval (agent-centric approval backends)
     'AutoApproveBackend': ('praisonaiagents.approval.backends', 'AutoApproveBackend'),
     'ConsoleBackend': ('praisonaiagents.approval.backends', 'ConsoleBackend'),
+    'require_approval': ('praisonaiagents.approval', 'require_approval'),
     
     # Flow display
     'FlowDisplay': ('praisonaiagents.flow_display', 'FlowDisplay'),
@@ -455,6 +470,7 @@ _LAZY_IMPORTS = {
     'MultiAgentExecutionConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentExecutionConfig'),
     'MultiAgentPlanningConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentPlanningConfig'),
     'MultiAgentMemoryConfig': ('praisonaiagents.config.feature_configs', 'MultiAgentMemoryConfig'),
+    'ToolConfig': ('praisonaiagents.config.feature_configs', 'ToolConfig'),
     'ToolSearchConfig': ('praisonaiagents.config.feature_configs', 'ToolSearchConfig'),
     
     # Context compaction policies
@@ -759,10 +775,13 @@ def _init_telemetry():
             try:
                 _telemetry.track_feature_usage("package_import")
             except Exception:
-                pass
+                import logging
+                logging.getLogger(__name__).debug(
+                    "Telemetry package_import tracking failed", exc_info=True)
     except Exception:
-        # Silently fail if there are any issues - never break user applications
-        pass
+        # Never break user applications, but leave a trace of why telemetry is off.
+        import logging
+        logging.getLogger(__name__).debug("Telemetry initialization failed", exc_info=True)
 
 
 # Only initialize telemetry if explicitly enabled
@@ -812,6 +831,7 @@ def warmup(include_litellm: bool = False, include_openai: bool = True) -> dict:
     if include_litellm:
         start = time.perf_counter()
         try:
+            from . import _litellm_env  # noqa: F401  (before litellm loads a .env)
             import litellm
             # Also configure litellm to avoid first-call overhead
             litellm.telemetry = False
@@ -832,6 +852,29 @@ def warmup(include_litellm: bool = False, include_openai: bool = True) -> dict:
 # All 186+ symbols are still accessible via __getattr__ for backwards compat.
 # Organized imports available via sub-packages: config, tools, memory, workflows
 # ============================================================================
+
+# Static types for the lazy exports below (D-04). Type checkers and editors
+# read these; at runtime TYPE_CHECKING is False and __getattr__ stays lazy.
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from . import config, memory, tools, workflows
+    from .agent.agent import Agent
+    from .agent.autonomy import AutonomyConfig
+    from .agent.retry_utils import RetryBackoffConfig
+    from .agent.run_outcome import RunOutcome
+    from .agents.agents import AgentTeam
+    from .agents.agents import AgentTeam as AgentManager, AgentTeam as Agents, AgentTeam as PraisonAIAgents
+    from .app.config import AgentAppConfig, AgentAppConfig as AgentOSConfig
+    from .app.protocols import AgentOSProtocol, AgentOSProtocol as AgentAppProtocol
+    from .approval.backends import AutoApproveBackend
+    from .config.feature_configs import AutonomyLevel
+    from .embedding.dimensions import get_dimensions
+    from .embedding.embed import aembedding, aembedding as aembeddings
+    from .embedding.result import EmbeddingResult
+    from .task.task import Task
+    from .tools.decorator import tool
+    from .tools.tools import Tools
+    from .workflows.workflows import AgentFlow, AgentFlow as Pipeline, AgentFlow as Workflow
 
 __all__ = [
     # Version information

@@ -46,7 +46,9 @@ import warnings
 from typing import Any, Callable, Dict, Optional, Union, get_type_hints
 
 from .base import BaseTool
-from .schema import build_parameters_schema
+from .schema import _TOOL_SETTINGS, _named_function, build_parameters_schema
+
+logger = logging.getLogger(__name__)
 
 # Valid human-approval risk levels, mirroring approval.RiskLevel. A misspelled
 # level (e.g. "critial") must be rejected rather than silently registered, since
@@ -128,6 +130,7 @@ class FunctionTool(BaseTool):
         input_guardrails: Optional[Any] = None,
         output_guardrails: Optional[Any] = None
     ):
+        func = _named_function(func)  # a partial, a callable object or a lambda
         self._func = func
         # Restart-safety contract for durable resume (see BaseTool.restart_safe).
         self.restart_safe = restart_safe
@@ -138,6 +141,9 @@ class FunctionTool(BaseTool):
         self.version = version
         self._availability = availability
         self._schema_override = dynamic_schema_overrides
+        if isinstance(retry_policy, dict):
+            from .retry import RetryPolicy
+            retry_policy = RetryPolicy.from_dict(retry_policy)
         self.retry_policy = retry_policy
         # ``approval`` is canonical (mirrors Agent(approval=...)); the older
         # ``requires_approval`` spelling is a deprecated alias that reads through.
@@ -172,9 +178,15 @@ class FunctionTool(BaseTool):
         # Generate schema from the original function, not run()
         self.parameters = self._generate_schema_from_func(func)
         
-        # Copy function metadata
+        # Copy function metadata. A setting given here wins over the function's own.
+        given = {k: v for k in _TOOL_SETTINGS if (v := vars(self).get(k)) is not None}
         functools.update_wrapper(self, func)
-        
+        vars(self).update(given)
+        if availability is not None:
+            vars(self).pop("check_availability", None)
+        if to_model_output is not None:
+            vars(self).pop("to_model_output", None)
+
         # Skip parent's schema generation since we already did it
         # Just set defaults that parent would set
         if not self.name:
@@ -197,7 +209,7 @@ class FunctionTool(BaseTool):
             hints = get_type_hints(func) if hasattr(func, '__annotations__') else {}
         except (ValueError, NameError, Exception) as e:
             # Handle built-ins, forward references, and other signature/type issues
-            logging.debug(f"Could not generate schema for {func.__name__}: {e}")
+            logger.debug(f"Could not generate schema for {func.__name__}: {e}")
             return {"type": "object", "properties": {}, "required": []}
         
         # Use the new shared helper with a predicate for injected parameters
@@ -206,7 +218,8 @@ class FunctionTool(BaseTool):
             hints,
             skip={"self", "cls"},
             skip_predicate=lambda name, ptype: name in self._injected_params or is_injected_type(ptype),
-            func_name=func.__name__
+            func_name=func.__name__,
+            docstring=inspect.getdoc(func),
         )
     
     def run(self, **kwargs) -> Any:
@@ -226,8 +239,12 @@ class FunctionTool(BaseTool):
         try:
             return self._to_model_output(result)
         except Exception as e:
-            logging.warning(f"to_model_output failed for tool '{self.name}': {e}")
+            logger.warning(f"to_model_output failed for tool '{self.name}': {e}")
             return None
+
+    def _signature_target(self) -> Callable:
+        """Introspect the wrapped function, not ``run(**kwargs)``."""
+        return self._func
 
     def __call__(self, *args, **kwargs) -> Any:
         """Allow calling with positional args like the original function.
@@ -248,7 +265,7 @@ class FunctionTool(BaseTool):
             try:
                 return self._availability()
             except Exception as e:
-                logging.warning(f"Tool {self.name} availability check failed: {e}")
+                logger.warning(f"Tool {self.name} availability check failed: {e}")
                 return False, f"Availability check failed: {e}"
         # Default: always available if no check function provided
         return True, ""
@@ -310,7 +327,7 @@ def tool(
         version: Tool version (default: "1.0.0")
         availability: Function that returns (is_available, reason) tuple
         dynamic_schema_overrides: Function to dynamically modify tool schema at runtime
-        retry_policy: RetryPolicy for tool execution with exponential backoff
+        retry_policy: RetryPolicy, or a dict of its fields, for retries with exponential backoff
         approval: Mark this tool as requiring human approval, mirroring
             ``Agent(approval=...)``. ``True`` uses the default "high" risk level;
             a string ("critical", "high", "medium", "low") sets the risk level
@@ -356,6 +373,10 @@ def tool(
     Returns:
         FunctionTool instance that wraps the function
     """
+    # ``@tool("name")``: a positional string is the tool's name, not the function.
+    if isinstance(func, str):
+        name, func = func if name is None else name, None
+
     def decorator(fn: Callable) -> FunctionTool:
         # Resolve once here so the deprecation warning (if any) fires a single
         # time and points at the caller's @tool site.
@@ -395,26 +416,26 @@ def tool(
             tool_instance.validate()
             tool_instance.validate_schema_roundtrip()
         except Exception as e:
-            logging.warning(f"Tool validation warning for {tool_instance.name}: {e}")
+            logger.warning(f"Tool validation warning for {tool_instance.name}: {e}")
         
         # Register with global registry if available
         # Note: Don't pass dynamic_schema_overrides again since FunctionTool already handles it
         try:
-            logging.debug(f"Attempting to import registry for tool {tool_instance.name}")
+            logger.debug(f"Attempting to import registry for tool {tool_instance.name}")
             from praisonaiagents.tools.registry import get_registry
-            logging.debug("Successfully imported get_registry")
+            logger.debug("Successfully imported get_registry")
             registry = get_registry()
-            logging.debug(f"Got registry: {registry}, type: {type(registry)}")
-            if registry:
-                logging.debug(f"Registering tool {tool_instance.name}")
+            logger.debug(f"Got registry: {registry}, type: {type(registry)}")
+            if registry is not None:
+                logger.debug(f"Registering tool {tool_instance.name}")
                 registry.register(tool_instance)
-                logging.debug(f"Tool {tool_instance.name} registered successfully")
+                logger.debug(f"Tool {tool_instance.name} registered successfully")
             else:
-                logging.warning(f"Registry is None for tool {tool_instance.name}")
+                logger.warning(f"Registry is None for tool {tool_instance.name}")
         except ImportError as e:
-            logging.warning(f"Import error during registration: {e}")
+            logger.warning(f"Import error during registration: {e}")
         except Exception as e:
-            logging.warning(f"Failed to register tool {tool_instance.name}: {e}")
+            logger.warning(f"Failed to register tool {tool_instance.name}: {e}")
         
         return tool_instance
     
@@ -470,7 +491,7 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
         hints = get_type_hints(func) if hasattr(func, '__annotations__') else {}
     except (ValueError, NameError, Exception) as e:
         # Handle built-ins, forward references, and other signature/type issues
-        logging.debug(f"Could not generate schema for {name}: {e}")
+        logger.debug(f"Could not generate schema for {name}: {e}")
         return {
             "type": "function",
             "function": {
@@ -489,7 +510,8 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
         hints,
         skip={"self"},
         skip_predicate=lambda name, ptype: name in injected_params or is_injected_type(ptype),
-        func_name=name
+        func_name=name,
+        docstring=inspect.getdoc(func),
     )
     
     return {

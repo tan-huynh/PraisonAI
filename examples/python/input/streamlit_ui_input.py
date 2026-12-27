@@ -31,7 +31,7 @@ with st.sidebar:
     # Model selection
     model = st.selectbox(
         "Select Model",
-        ["gpt-4o-mini", "gpt-4o-mini", "gpt-3.5-turbo", "claude-3-opus"],
+        ["gpt-6-luna", "claude-3-opus"],
         index=0
     )
     
@@ -106,7 +106,7 @@ if st.button("🚀 Submit", type="primary", use_container_width=True):
                         goal=f"Answer: {user_query}",
                         backstory="Knowledgeable assistant with configurable capabilities",
                         tools=[duckduckgo] if use_tools else [],
-                        llm={
+                        model={
                             "model": model,
                             "temperature": temperature
                         }

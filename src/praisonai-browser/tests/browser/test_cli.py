@@ -5,6 +5,7 @@ They don't require external services (server, Chrome, etc).
 """
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 from unittest.mock import patch, Mock
 
@@ -33,7 +34,7 @@ class TestCLIHelp:
         """Test sessions command help."""
         result = runner.invoke(app, ["sessions", "--help"])
         assert result.exit_code == 0
-        assert "--limit" in result.output
+        assert "--limit" in Text.from_ansi(result.output).plain
     
     def test_history_help(self):
         """Test history command help."""
@@ -170,6 +171,22 @@ class TestCLIDoctorExtension:
         mock_get.side_effect = side_effect
         result = runner.invoke(app, ["doctor", "extension"])
         assert result.exit_code == 1
+
+    @pytest.mark.parametrize("state, code", [
+        ("none", 1), ("incompatible", 1), ("unverified", 0), ("compatible", 0),
+    ])
+    @patch("requests.get")
+    def test_doctor_extension_shows_each_state(self, mock_get, state, code):
+        """Only a compatible or unverified extension passes the check."""
+        found = [] if state == "none" else [{"version": "1", "protocol": 1, "compatibility": state}]
+        health = {"connections": 1, "extension_connections": len(found), "extensions": found}
+        mock_get.side_effect = lambda url, *a, **k: Mock(
+            json=Mock(return_value=health if "/health" in url else [])
+        )
+        result = runner.invoke(app, ["doctor", "extension"])
+        assert result.exit_code == code
+        assert f"Extension state: {state}" in result.output
+        assert ("--engine cdp" in " ".join(result.output.split())) is (state == "incompatible")
 
 
 class TestCLIMessageParsing:
@@ -321,6 +338,24 @@ class TestRequireBridge:
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
         return resp
+
+    def test_require_bridge_shows_state_and_refuses_incompatible(self, capsys):
+        """An incompatible extension exits with code 2 before the goal is sent."""
+        import json
+        import typer
+        from praisonai_browser.cli.commands.browser import _require_bridge
+
+        def check(state):
+            body = json.dumps({"extension_connections": 1, "extensions": [{"compatibility": state}]})
+            with patch("urllib.request.urlopen", return_value=self._bridge_resp(body)):
+                _require_bridge(port=8765)
+
+        check("compatible")
+        assert "Extension state: compatible" in capsys.readouterr().out
+        with pytest.raises(typer.Exit) as exc:
+            check("incompatible")
+        assert exc.value.exit_code == 2
+        assert "not compatible" in " ".join(capsys.readouterr().out.split())
 
     def test_require_bridge_malformed_json(self):
         """Invalid JSON from the bridge is treated as an infra failure (exit 2)."""

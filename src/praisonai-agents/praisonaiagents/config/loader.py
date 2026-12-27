@@ -304,21 +304,30 @@ def _discover_config_files() -> List[Path]:
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    """Recursively merge ``override`` onto ``base`` (dicts recurse, else replace).
+    """Merge ``override`` onto ``base`` at every depth (dicts merge, else replace).
 
     Nested mappings are merged key-by-key so a higher-precedence layer can set a
     single nested key without discarding sibling keys from lower layers. Any
     non-dict value (including lists) at a given key replaces the base value.
 
+    Two mappings that meet again (YAML aliases, or a mapping that contains
+    itself) are merged once and share the result.
+
     Returns a new dict; inputs are not mutated.
     """
     result = dict(base)
-    for key, value in override.items():
-        existing = result.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            result[key] = _deep_merge(existing, value)
-        else:
-            result[key] = value
+    merged = {(id(base), id(override)): result}
+    todo = [(override, result)]
+    for layer, target in todo:  # grows while it is read
+        for key, value in layer.items():
+            existing = target.get(key)
+            if isinstance(existing, dict) and isinstance(value, dict):
+                pair = (id(existing), id(value))
+                if pair not in merged:
+                    merged[pair] = dict(existing)
+                    todo.append((value, merged[pair]))
+                value = merged[pair]
+            target[key] = value
     return result
 
 
@@ -345,7 +354,7 @@ def _parse_toml(path: Path) -> Dict[str, Any]:
         except ImportError:
             # No TOML parser available - return empty config
             import logging
-            logging.debug(
+            logging.getLogger(__name__).debug(
                 "TOML parser not available. Install tomli for Python < 3.11: "
                 "pip install tomli"
             )
@@ -362,7 +371,7 @@ def _parse_yaml(path: Path) -> Dict[str, Any]:
         import yaml
     except ImportError:
         import logging
-        logging.debug(
+        logging.getLogger(__name__).debug(
             "PyYAML not available; cannot read YAML config. Install pyyaml to "
             "use .praisonai/config.yaml."
         )
@@ -380,7 +389,7 @@ def _parse_config_file(config_path: Path) -> Dict[str, Any]:
         return _parse_toml(config_path)
     except Exception as e:
         import logging
-        logging.warning(f"Failed to load config from {config_path}: {e}")
+        logging.getLogger(__name__).warning(f"Failed to load config from {config_path}: {e}")
         return {}
 
 
@@ -399,13 +408,15 @@ def _load_config() -> Dict[str, Any]:
     if not config_paths:
         return {}
 
+    from .trust import drop_project_trust_keys  # project files cannot grant trust (SECURITY.md)
+
     # Fast path: a single file needs no merge and matches prior behaviour.
     if len(config_paths) == 1:
-        return _parse_config_file(config_paths[0])
+        return drop_project_trust_keys(_parse_config_file(config_paths[0]), config_paths[0])
 
     merged: Dict[str, Any] = {}
     for config_path in config_paths:
-        merged = _deep_merge(merged, _parse_config_file(config_path))
+        merged = _deep_merge(merged, drop_project_trust_keys(_parse_config_file(config_path), config_path))
     return merged
 
 
@@ -708,12 +719,17 @@ def _config_write_target() -> Path:
 
 def _dump_config_file(path: Path, data: Dict[str, Any]) -> None:
     """Write ``data`` to ``path`` as YAML or TOML based on its suffix."""
+    from ..utils.atomic_io import atomic_write_text
+
+    # Write through a symlinked config so the shared target gets the update,
+    # and keep an existing file's mode (the atomic temp file is owner-only).
+    path = path.resolve()
+    mode = path.stat().st_mode & 0o7777 if path.exists() else None
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix.lower() in (".yaml", ".yml"):
         import yaml
 
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, sort_keys=False, default_flow_style=False)
+        text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
     else:
         try:
             import tomli_w
@@ -727,8 +743,10 @@ def _dump_config_file(path: Path, data: Dict[str, Any]) -> None:
                 "Install tomli-w (pip install tomli-w), or convert the config "
                 "to .praisonai/config.yaml."
             ) from None
-        with open(path, "wb") as f:
-            tomli_w.dump(data, f)
+        text = tomli_w.dumps(data)
+    atomic_write_text(str(path), text)
+    if mode is not None:
+        os.chmod(path, mode)
 
 
 def set_plugin_enabled(name: str, enabled: bool) -> Path:
@@ -950,7 +968,8 @@ def _validate_feature_config(feature: str, config: Dict[str, Any]) -> List[str]:
         "guardrails": {"enabled", "max_retries", "validator"},
         "web": {"enabled", "search", "fetch", "provider"},
         "output": {"enabled", "verbose", "markdown", "stream", "metrics", "preset"},
-        "execution": {"enabled", "max_iter", "max_rpm", "max_execution_time", "preset"},
+        "execution": {"enabled", "max_iter", "max_rpm", "max_execution_time", "preset",
+                      "max_budget", "on_budget_exceeded", "durable", "journal_path", "resume_run_id"},
         "caching": {"enabled", "prompt_caching", "ttl"},
         "autonomy": {"enabled", "max_steps", "approval_required"},
         "context": {"enabled", "max_tokens", "strategy"},

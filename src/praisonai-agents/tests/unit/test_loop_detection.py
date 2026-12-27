@@ -7,6 +7,8 @@ Port of OpenClaw's tool-loop-detection.ts patterns to Python.
 
 import hashlib
 import json
+import sys
+
 import pytest
 from unittest.mock import patch
 
@@ -113,6 +115,43 @@ class TestDetectToolLoop:
         result = self.detect(history, "search", {"q": "x"}, cfg)
         assert result["stuck"] is False
 
+    @pytest.mark.parametrize(("calls", "level"), [
+        ("ABA", None), ("ABAB", "warning"), ("ABABA", "critical"),
+        ("ABABB", None), ("ABABC", None),
+    ])
+    def test_ping_pong_counts_the_already_recorded_call_once(self, calls, level):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=5)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": calls[-1]}, cfg)
+        if level is None:
+            assert not result["stuck"]
+        else:
+            assert result["detector"] == "ping_pong"
+            assert result["level"] == level
+            assert result["count"] == len(calls)
+
+    @pytest.mark.parametrize("calls", ["AAAACABABA", "AAAACBABABA"])
+    def test_repeat_critical_outranks_ping_pong_warning(self, calls):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=7)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": "A"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "generic_repeat", 7)
+
+    def test_ping_pong_critical_outranks_poll_warning(self):
+        from praisonaiagents.agent.loop_detection import record_tool_outcome
+        cfg = self.Config(enabled=True, warn_threshold=2, critical_threshold=6)
+        history = []
+        for arg in "ABABA":
+            self.record(history, "job_status", {"id": arg}, cfg)
+            record_tool_outcome(history, "job_status", {"id": arg}, "pending", cfg)
+        self.record(history, "job_status", {"id": "B"}, cfg)
+        result = self.detect(history, "job_status", {"id": "B"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "ping_pong", 6)
+
     # --- generic_repeat ---
 
     def test_below_warn_threshold_not_stuck(self):
@@ -210,6 +249,21 @@ class TestRecordToolOutcome:
 class TestLoopDetectionPlugin:
     """Tests for the plugin interface (hooks integration)."""
 
+    @pytest.fixture(autouse=True)
+    def _own_registry(self, monkeypatch):
+        """Importing the plugin adds a global hook, which must not reach the tests that run later."""
+        from praisonaiagents import plugins
+        from praisonaiagents.hooks import registry
+
+        monkeypatch.setattr(registry, "_default_registry", registry.HookRegistry())
+        # Set, then remove: a removal alone would leave the first import behind,
+        # and a later test would find the plugin loaded but without its hook.
+        name = "praisonaiagents.plugins.loop_detection_plugin"
+        monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(plugins, "loop_detection_plugin", None, raising=False)
+        monkeypatch.delattr(plugins, "loop_detection_plugin")
+
     def test_plugin_importable(self):
         from praisonaiagents.plugins import loop_detection_plugin  # noqa
         assert loop_detection_plugin is not None
@@ -221,3 +275,82 @@ class TestLoopDetectionPlugin:
         import praisonaiagents.plugins.loop_detection_plugin  # noqa ensure imported
         hooks = get_default_registry().get_hooks(HookEvent.BEFORE_TOOL)
         assert len(hooks) >= 1
+
+
+    def test_shell_poll_without_outcomes_still_warns_and_blocks(self, tmp_path, monkeypatch):
+        from praisonaiagents.agent.loop_detection import LoopDetectionConfig
+        from praisonaiagents.hooks.events import BeforeToolInput
+        from praisonaiagents.hooks.registry import get_default_registry
+        from praisonaiagents.hooks.types import HookEvent
+        from praisonaiagents.plugins import loop_detection_plugin as plugin
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+        history = []
+        monkeypatch.setattr(plugin, "_get_history", lambda: history)
+        monkeypatch.setattr(plugin, "DEFAULT_CONFIG", LoopDetectionConfig(
+            enabled=True, warn_threshold=2, critical_threshold=3,
+        ))
+        hook = next(
+            hook for hook in get_default_registry().get_hooks(HookEvent.BEFORE_TOOL)
+            if hook.id == plugin._hook_id
+        )
+        event = BeforeToolInput(
+            session_id="test", cwd=str(tmp_path), event_name="before_tool", timestamp="",
+            tool_name="get_command_output", tool_input={"process_id": "cmd_1"},
+        )
+        assert hook.func(event).decision == "allow"
+        assert hook.func(event).decision == "allow"
+        warning = hook.func(event)
+        assert warning.decision == "allow"
+        assert warning.reason and "called 2 times with identical args" in warning.reason
+        assert hook.func(event).decision == "block"
+
+    def test_plugin_blocks_the_twentieth_alternating_call(self, tmp_path, monkeypatch):
+        from praisonaiagents.hooks.events import BeforeToolInput
+        from praisonaiagents.plugins import loop_detection_plugin as plugin
+
+        history = []
+        monkeypatch.setattr(plugin, "_get_history", lambda: history)
+        results = [
+            plugin._loop_detection_hook(BeforeToolInput(
+                session_id="test", cwd=str(tmp_path), event_name="before_tool", timestamp="",
+                tool_name="search", tool_input={"q": "AB"[i % 2]},
+            ))
+            for i in range(20)
+        ]
+        assert [r.decision for r in results] == ["allow"] * 19 + ["block"]
+        assert "10 calls" in results[9].reason
+        assert "20 alternating calls" in results[19].reason
+
+
+@pytest.mark.parametrize(
+    "tool_name,changing,detector",
+    [
+        ("get_command_output", True, None),
+        ("get_command_output", False, "poll_no_progress"),
+        ("write_command_output", True, "generic_repeat"),
+    ],
+)
+def test_shell_output_poll_distinguishes_progress(tool_name, changing, detector, tmp_path, monkeypatch):
+    from praisonaiagents.agent.loop_detection import (
+        LoopDetectionConfig,
+        detect_tool_loop,
+        record_tool_call,
+        record_tool_outcome,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    args = {"process_id": "cmd_1", "wait": 2}
+    config = LoopDetectionConfig(enabled=True, warn_threshold=3, critical_threshold=5)
+    history = []
+    for step in range(4):
+        record_tool_call(history, tool_name, args, config)
+        output = f"line {step}" if changing else "still running"
+        record_tool_outcome(history, tool_name, args, {"status": "running", "output": output}, config)
+
+    result = detect_tool_loop(history, tool_name, args, config)
+    assert result["stuck"] is (detector is not None)
+    if detector:
+        assert result["detector"] == detector

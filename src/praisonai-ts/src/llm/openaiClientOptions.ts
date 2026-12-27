@@ -35,6 +35,50 @@ export function getEnv(name: string): string | undefined {
 }
 
 /**
+ * The key and the address in `options`, under any name they go by: `apiKey` or
+ * Python's `api_key`; `baseURL`, `baseUrl`, `apiBase` or Python's `base_url` and
+ * `api_base`. One that was missed would send key and prompts to OpenAI instead.
+ */
+export function connectionOf(options: object): { apiKey?: string; baseURL?: string } {
+  const { apiKey, api_key, baseURL, baseUrl, base_url, apiBase, api_base } = options as Record<string, string | undefined>;
+  return { apiKey: apiKey ?? api_key, baseURL: baseURL ?? baseUrl ?? base_url ?? apiBase ?? api_base };
+}
+
+/** Whether `baseURL` is OpenAI's own API, regional addresses included. */
+export function isOpenAIHost(baseURL: string | undefined): boolean {
+  return /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i.test(baseURL ?? '');
+}
+
+/** Key sent to a custom base URL when none is configured (same as Python). */
+const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
+
+/**
+ * Preserve configured credentials. For a custom HTTP endpoint with no key,
+ * use a placeholder to satisfy the OpenAI SDK constructor.
+ * Pass the same base URL given to the SDK, where `undefined` selects the environment.
+ * @example
+ * const baseURL = 'http://127.0.0.1:11434/v1';
+ * const client = new OpenAI({ baseURL, apiKey: resolveOpenAIApiKey(undefined, baseURL) });
+ */
+export function resolveOpenAIApiKey(apiKey?: string, baseURL?: string): string | undefined {
+  if (apiKey != null) return apiKey;
+  const key = getEnv('OPENAI_API_KEY');
+  if (key) return key;
+
+  const endpoint = baseURL ?? getEnv('OPENAI_BASE_URL');
+  if (!endpoint) return undefined;
+  try {
+    const { protocol, hostname } = new URL(endpoint);
+    if ((protocol === 'http:' || protocol === 'https:') && hostname.replace(/\.$/, '') !== 'api.openai.com') {
+      return LOCAL_SERVER_API_KEY_PLACEHOLDER;
+    }
+  } catch {
+    // Let the SDK handle invalid endpoint configuration.
+  }
+  return undefined;
+}
+
+/**
  * Detect whether we are running in a browser-like runtime: a real browser,
  * an embedded webview / Electron renderer, or React Native.
  *

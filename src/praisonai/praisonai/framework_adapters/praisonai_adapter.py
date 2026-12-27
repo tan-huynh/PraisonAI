@@ -9,7 +9,9 @@ and direct integration with PraisonAI's features.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 from .base import BaseFrameworkAdapter
@@ -158,7 +160,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     SUPPORTS_WORKFLOW = True
     SUPPORTS_RUNTIME_FEATURES = True
     SUPPORTS_SESSION_CONTINUITY = True
+    SUPPORTS_DECLARED_SESSION = True
     SUPPORTS_STREAM_BRIDGE = True
+    SUPPORTS_CORE_TOOL_TIMEOUT = True
 
     @property
     def name(self) -> str:
@@ -200,7 +204,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         Priority:
         1. Agent-specific llm/model field (string or dict with 'model' key)
         2. Default model from llm_config
-        3. Fallback to gpt-4o-mini
+        3. Fallback to gpt-6-luna
         """
         # Check for agent-specific model (could be 'llm' or 'model' key)
         llm_spec = details.get('llm') or details.get('model')
@@ -210,7 +214,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             return llm_spec['model']
         
         # Use default or fallback
-        return default_model or "gpt-4o-mini"
+        return default_model or "gpt-6-luna"
     
     def _resolve_agent_runtime(self, details: Dict, config: Dict) -> Optional[str]:
         """
@@ -278,35 +282,65 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         # id into the runtime registry, which fails closed on unknown ids.
         return None
     
-    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any]):
+    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any],
+                                chosen_by_user: bool = False):
         """
         Resolve approval configuration for an agent.
         
         Precedence:
         1. Agent-level approval config
-        2. Global permissions config from YAML
+        2. Agent-level permissions, then global permissions config from YAML
         3. None (fallback to environment or defaults)
+
+        The agent's ``approval.permissions`` come before its ``permissions``.
+        With ``chosen_by_user`` the ``approval`` block holds the user's options,
+        which the file's rules do not answer for.
         """
         from praisonaiagents.approval.protocols import ApprovalConfig
         from praisonai.cli.approval_backend import InteractiveCLIApprovalBackend
         
+        from .._approval_spec import permission_rules
+        own = {} if chosen_by_user else permission_rules(details.get('permissions'), 'permissions')
+
         # Check for agent-level approval
         if 'approval' in details:
             approval_config = details['approval']
             if isinstance(approval_config, dict):
                 # Check if permissions are specified inline
-                permissions = approval_config.get('permissions')
+                inline = permission_rules(approval_config.get('permissions'), 'approval.permissions')
+                permissions = {**inline, **own, **inline}
+                mode = approval_config.get('permission_mode')
+                if mode and (permissions or config.get('permissions')):
+                    from praisonaiagents.permissions import PermissionMode
+                    if PermissionMode.resolve(mode) == PermissionMode.BYPASS:
+                        # As ``--approval bypass``: the ``deny`` rules of the file hold.
+                        from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+                        return ApprovalConfig(
+                            backend=resolve_approval_backend('bypass', permissions_config=permissions),
+                            permissions=permissions or None,
+                        )
                 if permissions:
-                    # Create backend with permissions
-                    backend = InteractiveCLIApprovalBackend(
-                        permissions_config=permissions
+                    from praisonai_code.cli.features._approval_bridge import resolve_approval_config
+
+                    # Use the same backend/mode precedence as direct CLI runs.
+                    approval = resolve_approval_config(
+                        approval_config.get('backend') or 'console',
+                        all_tools=approval_config.get('all_tools', approval_config.get('approve_all_tools', False)),
+                        timeout=(
+                            'none'
+                            if 'timeout' in approval_config and approval_config['timeout'] is None
+                            else approval_config.get('timeout')
+                        ),
+                        permissions_config=permissions,
                     )
-                    return ApprovalConfig(
-                        backend=backend,
-                        all_tools=approval_config.get('all_tools', False),
-                        timeout=approval_config.get('timeout', 0),
-                        permissions=permissions,
-                    )
+                    if approval is None:  # ``backend: none``; the rules are attached to the agent
+                        return ApprovalConfig(permission_mode=mode) if mode else None
+                    if not approval_config.get('backend'):
+                        approval.backend.ready_answers_only = True
+                        approval.backend.implied_by_rules = chosen_by_user
+                    if mode:
+                        approval = dataclasses.replace(approval, permission_mode=mode)
+                    return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys
                 # (enabled, approve_all_tools, approve_level, guardrails,
@@ -329,18 +363,18 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 return ApprovalConfig(**core_kwargs)
             return approval_config
         
-        # Check for global permissions in config
-        if 'permissions' in config:
-            permissions = config['permissions']
-            if permissions:
-                # Create backend with global permissions
-                backend = InteractiveCLIApprovalBackend(
-                    permissions_config=permissions
-                )
-                return ApprovalConfig(
-                    backend=backend,
-                    permissions=permissions,
-                )
+        # Check for permissions of the agent, then global ones in config
+        permissions = {**own, **permission_rules(config.get('permissions'), 'permissions'), **own}
+        if permissions:
+            backend = InteractiveCLIApprovalBackend(
+                permissions_config=permissions
+            )
+            backend.ready_answers_only = True
+            backend.implied_by_rules = not config.get('permissions')
+            return ApprovalConfig(
+                backend=backend,
+                permissions=permissions,
+            )
         
         return None
 
@@ -371,6 +405,133 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             except ImportError:
                 return None
         return None
+
+    @staticmethod
+    def _translate_tool_planning_web(details, agent_kwargs, tools_dict, role_name):
+        """Map ``tool_retry_policy``/``planning_tools``/``web_fetch`` onto core.
+
+        These fields are schema-valid and stamped by CLI flags, but core
+        ``Agent`` only accepts them via ``tool_config``/``planning``/``web``
+        config objects. Without this translation they were silently dropped.
+        """
+        retry = details.get('tool_retry_policy')
+        if retry is not None:
+            from praisonaiagents.config.feature_configs import ToolConfig
+            from praisonaiagents.tools.retry import RetryPolicy
+            if not isinstance(retry, RetryPolicy):
+                get = retry.get if isinstance(retry, dict) else (
+                    lambda k, d=None: getattr(retry, k, d)
+                )
+                initial_ms = int(float(get('delay', 1.0) or 0) * 1000)
+                max_delay = get('max_delay', None)
+                max_ms = int(float(60.0 if max_delay is None else max_delay) * 1000)
+                attempts = int(get('max_attempts', None) or 0)
+                execution = agent_kwargs.get('execution')
+                if not attempts and execution is not None:
+                    # A policy that does not name the attempts keeps the agent's
+                    # own limit, which counts retries and not runs.
+                    from praisonaiagents.config.feature_configs import ExecutionConfig
+                    from praisonaiagents.config.param_resolver import resolve_execution
+                    execution = resolve_execution(execution, ExecutionConfig)
+                    attempts = getattr(execution, 'max_retry_limit', 2) + 1
+                attempts = attempts or 3
+                extra = {}
+                if get('retry_on', None) is not None:  # an empty list is a choice too
+                    extra['retry_on'] = set(get('retry_on'))
+                retry = RetryPolicy(
+                    max_attempts=attempts,
+                    initial_delay_ms=initial_ms,
+                    backoff_factor=float(get('backoff_factor', 2.0) or 2.0),
+                    # RetryPolicy requires max >= initial; an omitted or
+                    # smaller cap must not reject a schema-valid delay.
+                    max_delay_ms=max(max_ms, initial_ms),
+                    **extra,
+                )
+            agent_kwargs['tool_config'] = ToolConfig(retry_policy=retry)
+
+        planning_tools = details.get('planning_tools')
+        if planning_tools:
+            planning = agent_kwargs.get('planning')
+            if not planning:
+                logger.warning(
+                    "Agent %r sets planning_tools but planning is disabled; "
+                    "ignoring planning_tools (set planning: true).", role_name,
+                )
+            else:
+                resolved, missing = [], []
+                for name in planning_tools:
+                    tool = (tools_dict or {}).get(name) if isinstance(name, str) else name
+                    (resolved if tool is not None else missing).append(tool or name)
+                if missing:
+                    logger.warning(
+                        "Agent %r: planning_tools %s could not be resolved.",
+                        role_name, missing,
+                    )
+                from praisonaiagents.config.feature_configs import PlanningConfig
+                # Merge into the existing planning setting; never discard
+                # llm/auto_approve/reasoning the user already configured.
+                if isinstance(planning, PlanningConfig):
+                    planning.tools = resolved
+                elif isinstance(planning, dict):
+                    agent_kwargs['planning'] = {**planning, 'tools': resolved}
+                else:
+                    agent_kwargs['planning'] = PlanningConfig(
+                        llm=planning if isinstance(planning, str) else None,
+                        tools=resolved,
+                    )
+
+        web_fetch = details.get('web_fetch')
+        if web_fetch is not None:
+            from praisonaiagents.config.feature_configs import WebConfig
+            web = agent_kwargs.get('web')
+            if isinstance(web, WebConfig):
+                web.fetch = bool(web_fetch)
+            elif isinstance(web, dict):
+                agent_kwargs['web'] = {**web, 'fetch': bool(web_fetch)}
+            elif (web is None or isinstance(web, bool)) and (web or web_fetch):
+                agent_kwargs['web'] = WebConfig(search=bool(web), fetch=bool(web_fetch))
+
+    _EXECUTION_LIMIT_FIELDS = (
+        'max_execution_time', 'max_iter', 'max_rpm', 'max_retry_limit',
+    )
+
+    @staticmethod
+    def _translate_execution(details, agent_kwargs):
+        """Forward YAML execution limits to core via ``execution=``.
+
+        Core Agent takes max_execution_time/max_iter/max_rpm/max_retry_limit
+        only through ``ExecutionConfig``; as top-level YAML keys they were
+        silently dropped. Merge them over any ``execution`` value given
+        (mapping, preset name or config); unset fields keep core defaults.
+        """
+        execution = details.get('execution')
+        limits = {
+            k: details[k]
+            for k in PraisonAIAdapter._EXECUTION_LIMIT_FIELDS
+            if details.get(k) is not None
+        }
+        if not limits:
+            if execution is not None:
+                agent_kwargs['execution'] = execution
+            return
+
+        import dataclasses
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+
+        if execution is None:
+            base = ExecutionConfig()
+        elif isinstance(execution, str):
+            # Like core Agent: unknown preset names fall back to defaults.
+            from praisonaiagents.config.parse_utils import canonical_preset_key
+            from praisonaiagents.config.presets import EXECUTION_PRESETS
+            base = ExecutionConfig(
+                **EXECUTION_PRESETS.get(canonical_preset_key(execution), {})
+            )
+        else:
+            # Config, mapping, [preset, overrides] list, bool: core's resolver.
+            from praisonaiagents.config.param_resolver import resolve_execution
+            base = resolve_execution(execution, ExecutionConfig)
+        agent_kwargs['execution'] = dataclasses.replace(base, **limits)
 
     @staticmethod
     def _normalize_autonomy(value):
@@ -462,7 +623,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """Extract model name from llm_config."""
         if llm_config and llm_config[0].get('model'):
             return llm_config[0]['model']
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
     def _build_agents_and_tasks(
         self,
@@ -477,6 +638,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     ):
         """Build agents and tasks from configuration."""
         from praisonaiagents import Agent as PraisonAgent, Task as PraisonTask
+        from .._approval_spec import apply_file_approval, attach_file_permissions, cli_approval
         from ._config_builder import build_agent_specs
 
         agents = {}
@@ -521,7 +683,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             agent_runtime = self._resolve_agent_runtime(details, config)
             
             # Resolve approval configuration
-            agent_approval = self._resolve_agent_approval(details, config)
+            agent_approval = self._resolve_agent_approval(
+                details, config, chosen_by_user=bool(cli_approval(cli_config or {}))
+            )
             
             # Preserve the complete YAML LLM mapping (endpoint, credentials,
             # sampling, retries, and provider-specific options) while adding
@@ -550,7 +714,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # resolve to an instance here in the wrapper layer.
             cli_backend_config = details.get('cli_backend')
             if cli_backend_config is not None:
-                from praisonai.agents_generator import _resolve_yaml_cli_backend
+                from praisonai.agents_generator import _cli_backend_name, _resolve_yaml_cli_backend
                 resolved_backend = _resolve_yaml_cli_backend(
                     cli_backend_config, logger
                 )
@@ -560,7 +724,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     # LLM path (different tools, credentials, and billing).
                     raise ValueError(
                         f"Agent {role_filled!r} requests cli_backend="
-                        f"{cli_backend_config!r} but it could not be "
+                        f"{_cli_backend_name(cli_backend_config)!r} but it could not be "
                         "resolved. Install praisonai-code and use an id from "
                         "'praisonai backends', or remove the cli_backend field."
                     )
@@ -593,15 +757,71 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             if autonomy_value is not None:
                 agent_kwargs['autonomy'] = autonomy_value
 
+            # tool_retry_policy / planning_tools / web_fetch are schema-valid
+            # and CLI-stamped, but core only accepts them via config objects.
+            # The retry policy reads the agent's execution limits: translate those first.
+            self._translate_execution(details, agent_kwargs)
+            self._translate_tool_planning_web(
+                details, agent_kwargs, tools_dict, role_filled
+            )
+
             # Add approval config if present
             if agent_approval:
                 agent_kwargs['approval'] = agent_approval
-            
-            agent = PraisonAgent(**agent_kwargs)
-            
+
+            # Forward the resolved per-agent tool_timeout to core so native
+            # tools are enforced by core's own per-tool timeout (#5650) instead
+            # of a duplicate wrapper-side executor. The generator exposes the
+            # resolved budget only on the native framework; framework tool
+            # objects keep wrapper-side wrapping. A user-supplied tool_config in
+            # YAML (details['llm'] etc.) is not overridden here — this only
+            # fills the timeout the wrapper would otherwise have enforced.
+            native_timeout_resolver = (cli_config or {}).get(
+                "_native_tool_timeout_resolver"
+            )
+            existing_tool_config = agent_kwargs.get('tool_config')
+            budget = (
+                native_timeout_resolver(role)
+                if callable(native_timeout_resolver)
+                and getattr(existing_tool_config, 'timeout', None) is None
+                else None
+            )
+            if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+                if existing_tool_config is not None:
+                    # tool_config built from tool_retry_policy above: keep the
+                    # retry policy and add the resolved timeout to it.
+                    existing_tool_config.timeout = budget
+                else:
+                    try:
+                        from praisonaiagents.config.feature_configs import ToolConfig
+                        # Preserve the resolved budget as-is (float seconds).
+                        # Core consumes ToolConfig.timeout directly as seconds in
+                        # both the sync (future.result(timeout=...)) and async
+                        # (asyncio.wait_for(timeout=...)) paths, so fractional
+                        # budgets survive. Rounding to int would collapse a
+                        # subsecond budget (e.g. 0.4 -> 0), and core treats a
+                        # non-positive timeout as "no timeout" — silently dropping
+                        # enforcement for native callables that are now unwrapped.
+                        agent_kwargs['tool_config'] = ToolConfig(timeout=budget)
+                    except Exception as _tc_err:
+                        logger.warning(
+                            "Could not set core tool_config timeout for agent %r: %s",
+                            role_filled, _tc_err,
+                        )
+
             if agent_callback:
-                agent.step_callback = agent_callback
-                
+                # Core calls ``on_step`` after each model call. It is wired up
+                # while the Agent is built, so setting ``agent.step_callback``
+                # afterwards would never run the callback.
+                from praisonaiagents.config.feature_configs import HooksConfig
+                agent_kwargs['hooks'] = HooksConfig(on_step=agent_callback)
+
+            agent = PraisonAgent(**agent_kwargs)
+            # With options of the user, ``approval`` holds their rules and not the file's.
+            by_file = {**details, 'approval': None} if cli_approval(cli_config or {}) else details
+            attach_file_permissions(agent, by_file, config)
+            if getattr(agent, "_approval_backend", True) is None:  # e.g. ``--approval bypass``
+                apply_file_approval(agent, cli_approval(cli_config or {}), chosen_by_user=True)
             agents[role] = agent
             
             # Create tasks for the agent (already normalized by the builder)
@@ -627,6 +847,10 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     # consistently with the CrewAI adapter.
                     if task_spec.tools:
                         task_kwargs['tools'] = task_spec.tools
+                    output_file = task_spec.extras.get('output_file')
+                    if output_file:
+                        task_kwargs['output_file'] = output_file
+                        task_kwargs['create_directory'] = bool(os.path.dirname(output_file))
                     task = PraisonTask(**task_kwargs)
                     
                     if task_callback:
@@ -765,32 +989,75 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """Inject previously captured chat history back into team agents.
 
         Runs after ``restore_session_state`` has merged the saved team state.
-        Only appends messages the agent does not already have so a fork/resume
-        never duplicates history.
+        Messages are compared by position, not by content: a repeated run asks
+        the same question again, and each turn has to stay. Only a start that
+        the agent already has is skipped, so nothing is injected twice.
         """
         history_map = team.get_state(cls._SESSION_CHAT_HISTORY_KEY)
         if not isinstance(history_map, dict) or not history_map:
             return
+        fields = ("role", "content", "tool_calls", "tool_call_id")
         for agent in getattr(team, "agents", []) or []:
             key = getattr(agent, "display_name", None) or getattr(agent, "name", None)
-            saved = history_map.get(key)
-            if not saved:
-                continue
+            saved = [m for m in history_map.get(key) or [] if isinstance(m, dict)]
             current = getattr(agent, "chat_history", None)
-            if current is None:
+            if not saved or current is None:
                 continue
-            existing = {
-                (m.get("role"), m.get("content"))
-                for m in current
-                if isinstance(m, dict)
-            }
-            for msg in saved:
-                if not isinstance(msg, dict):
-                    continue
-                marker = (msg.get("role"), msg.get("content"))
-                if marker not in existing:
-                    current.append(msg)
-                    existing.add(marker)
+            present = 0
+            for have, want in zip(current, saved):
+                if not isinstance(have, dict) or any(
+                    have.get(field) != want.get(field) for field in fields
+                ):
+                    break
+                present += 1
+            current.extend(dict(message) for message in saved[present:])
+
+    @staticmethod
+    def _restore_declared_session(team, session_id) -> bool:
+        """Restore a session named by the YAML file, leaving its due tasks to run.
+
+        Each run of the file reuses the session. After a finished run all tasks
+        are due again; after a stopped run, the first unfinished one and those
+        behind it. The saved run is only changed in memory: the save at the end
+        of this run replaces it, so a run that never gets there loses nothing.
+        """
+        from praisonaiagents.session.store import get_default_session_store
+
+        saved = None
+        try:
+            store = get_default_session_store()
+            if store.session_exists(session_id):
+                metadata = store.get_session(session_id).metadata or {}
+                saved = metadata.get("team_session_state")
+        except Exception as exc:
+            # The team restore reads the same record, so it skips nothing either.
+            logger.debug("Reading session %s failed", session_id, exc_info=exc)
+        saved = saved if isinstance(saved, dict) else {}
+        progress = saved.get("tasks")
+        if not isinstance(progress, dict) or not isinstance(saved.get("state"), dict):
+            return team.restore_session_state(session_id)
+
+        done = set()
+        for task_id, task in progress.items():
+            if not isinstance(task, dict) or task.get("status") != "completed":
+                break
+            done.add(str(task_id))
+        if len(done) in (0, len(progress)):
+            # No task is restored, so an edited task list is not a mismatch.
+            team.update_state(saved["state"])
+            return True
+
+        fields = ("status", "result", "retry_count", "variables")
+        due = [
+            (task, {name: getattr(task, name) for name in fields if hasattr(task, name)})
+            for task_id, task in team.tasks.items()
+            if str(task_id) not in done
+        ]
+        restored = team.restore_session_state(session_id)
+        for task, fresh in due:
+            for name, value in fresh.items():
+                setattr(task, name, value)
+        return restored
 
     def _build_team(self, config, agents, tasks, model_name, *, session_active=False):
         """Build AgentTeam from agents and tasks.
@@ -943,7 +1210,11 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # Rehydrate prior team state before kickoff so a resumed/forked YAML
             # run continues where it left off, using the existing core API.
             if resume_session:
-                if team.restore_session_state(resume_session):
+                if (cli_config or {}).get('declared_session'):
+                    restored = self._restore_declared_session(team, resume_session)
+                else:
+                    restored = team.restore_session_state(resume_session)
+                if restored:
                     # Core restore only merges team._state; re-inject the
                     # per-agent chat history we stashed there so the LLM
                     # actually continues the prior exchange (parity with the
@@ -953,12 +1224,25 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 else:
                     logger.info(f"No prior state for session: {resume_session}")
 
+            # ``praisonai replay rerun``: restore recorded tasks before NODE and
+            # reset the rest (no-op unless a re-run is in progress).
+            from praisonai.replay._hook import apply_rerun_seed
+            apply_rerun_seed(team)
+
             # Bridge the team's aggregate per-step events onto the CLI
             # structured output stream so `--output stream-json` on a YAML/team
             # run emits the same per-agent NDJSON events as a single-agent run.
             # Best-effort and a no-op outside stream-json (the bridge guards on
             # its own `active`), so serve/jobs and non-CLI callers are unaffected.
             bridge, _ = self._attach_stream_bridge(team)
+            cli = cli_config or {}
+            want_metrics = cli.get('metrics') or cli.get('metrics_json')
+            metrics = None
+            if want_metrics:
+                from . import _run_metrics
+                metrics = _run_metrics.RunMetrics(team)
+            # Only --trust runs check output_file writes; skip the read-back otherwise.
+            written = self._track_output_files(team) if cli.get('trust') else set()
             try:
                 # Use native async path
                 response = await team.astart()
@@ -975,9 +1259,15 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 raise
             finally:
                 self._detach_stream_bridge(team, bridge)
+                if metrics is not None:
+                    metrics.close()
             result = f"### PraisonAI Output ###\n{response}" if response else "### PraisonAI Output ###\nTask completed."
+            failure = self._run_failure(response, tasks, written, check_files=cli.get('trust'))
             if bridge is not None:
-                bridge.emit_run_result(response, ok=True)
+                if failure:
+                    bridge.emit_run_error(failure)
+                else:
+                    bridge.emit_run_result(response, ok=True)
 
             # Persist team state after kickoff so the run can be resumed later
             # (respects --no-save, which leaves auto_save unset).
@@ -992,6 +1282,23 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 except Exception as e:  # never fail a completed run on save
                     logger.warning(f"Failed to save session state '{auto_save}': {e}")
 
+            if metrics is not None:
+                report = metrics.report(model_name)
+                if cli.get('metrics'):
+                    _run_metrics.print_table(report)
+                if cli.get('metrics_json'):
+                    _run_metrics.print_json(report)
+
+            if failure:
+                # Keep the aggregate error for CLI callers. An unambiguous
+                # task failure also retains its cause for API callers.
+                failed_tasks = [task for task in tasks if task.status == "failed"]
+                if len(failed_tasks) == 1:
+                    cause = getattr(failed_tasks[0], "_last_agent_error", None)
+                    if isinstance(cause, Exception):
+                        raise RuntimeError(failure) from cause
+                raise RuntimeError(failure)
+
             logger.info("PraisonAI async execution completed")
             return result
         finally:
@@ -1003,6 +1310,61 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 except Exception as e:
                     logger.error(f"Error stopping InteractiveRuntime: {e}")
     
+    @staticmethod
+    def _track_output_files(team) -> set:
+        """Record the ``output_file`` paths core actually wrote during this run.
+
+        Core's ``save_output_to_file`` only logs write errors, so wrap it on the
+        instance and verify the file now holds this run's output. A stale file
+        from an earlier run therefore never passes as written.
+        """
+        written: set = set()
+        original = team.save_output_to_file
+
+        def save_output_to_file(task, task_output):
+            original(task, task_output)
+            path = getattr(task, 'output_file', None)
+            if not path:
+                return
+            # Read without newline translation: core writes in text mode, so
+            # only os.linesep translation may differ from str(task_output).
+            expected = str(task_output)
+            try:
+                with open(path, newline='') as f:
+                    if f.read() in (expected, expected.replace('\n', os.linesep)):
+                        written.add(path)
+            except OSError:
+                pass
+
+        team.save_output_to_file = save_output_to_file
+        return written
+
+    @staticmethod
+    def _run_failure(response, tasks, written, *, check_files=False) -> Optional[str]:
+        """Return an error message when the team run failed, else ``None``.
+
+        A task counts as failed when its final status is ``failed`` — this
+        holds even when ``AgentTeam.astart`` returns a later task's text rather
+        than its status dict. With ``check_files`` (headless ``--trust`` runs)
+        a declared ``output_file`` not written this run also counts, since core
+        only logs that write error.
+        """
+        statuses = [getattr(t, 'status', None) for t in tasks]
+        if isinstance(response, dict):
+            statuses = list((response.get('task_status') or {}).values()) or statuses
+        failed = statuses.count('failed')
+        if failed:
+            return f"{failed} of {len(statuses)} task(s) failed"
+        if check_files:
+            # Only completed tasks: skipped workflow branches never write.
+            missing = [
+                t.output_file for t in tasks
+                if t.output_file and t.status == 'completed' and t.output_file not in written
+            ]
+            if missing:
+                return f"output_file not written: {', '.join(missing)}"
+        return None
+
     @staticmethod
     def _attach_stream_bridge(team):
         """Attach the CLI stream-json bridge to a team's aggregate emitter.

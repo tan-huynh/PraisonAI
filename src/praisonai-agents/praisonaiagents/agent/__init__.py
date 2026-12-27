@@ -8,6 +8,8 @@ The Agent class has been decomposed into focused modules for better maintainabil
 Backward compatibility is maintained via mixins in the main Agent class.
 """
 
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
+
 # Lazy loading cache
 _lazy_cache = {}
 
@@ -167,7 +169,8 @@ def __getattr__(name):
     # Protocols - lightweight
     _protocol_names = {
         'AgentProtocol', 'RunnableAgentProtocol', 'ToolAwareAgentProtocol',
-        'MemoryAwareAgentProtocol', 'FullAgentProtocol', 'ContextEngineerProtocol'
+        'MemoryAwareAgentProtocol', 'FullAgentProtocol', 'ContextEngineerProtocol',
+        'RealtimeSessionProtocol',
     }
     if name in _protocol_names:
         from . import protocols as _protocols_module
@@ -291,6 +294,7 @@ __all__ = [
     'MemoryAwareAgentProtocol',
     'FullAgentProtocol',
     'ContextEngineerProtocol',
+    'RealtimeSessionProtocol',
     # Message Steering
     'MessageSteeringProtocol',
     'AgentSteeringProtocol',

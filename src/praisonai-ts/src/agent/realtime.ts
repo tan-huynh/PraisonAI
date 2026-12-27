@@ -21,6 +21,12 @@
  *      pretends to have connected.
  */
 
+import { base64Bytes, toBase64 } from '../utils/base64';
+import { timerDelay } from '../utils/timers';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+import { Logger } from '../utils/logger';
+
 // ============================================================================
 // WebSocket transport abstraction
 // ============================================================================
@@ -110,7 +116,7 @@ export async function resolveWebSocketImplementation(
   try {
     const mod: any = wsLoader
       ? await wsLoader()
-      : await import(/* webpackIgnore: true */ specifier);
+      : await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ specifier);
     const ctor = mod?.WebSocket ?? mod?.default?.WebSocket ?? mod?.default ?? mod;
     if (typeof ctor === 'function') {
       cachedWebSocket = {
@@ -148,8 +154,17 @@ export async function resolveWebSocketImplementation(
  * Configuration for Realtime settings.
  */
 export interface RealtimeConfig {
-  /** Voice to use for responses */
-  voice?: 'alloy' | 'echo' | 'fable' | 'onyx' | 'nova' | 'shimmer';
+  /**
+   * Voice to use for responses (default: `alloy`; OpenAI recommends `marin` and `cedar`).
+   * `fable`, `nova` and `onyx` are speech voices that OpenAI's realtime models
+   * do not have: they are replaced by `alloy`, with a warning.
+   */
+  voice?: 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'sage' | 'shimmer' | 'verse' | 'marin' | 'cedar'
+    | 'fable' | 'onyx' | 'nova' | (string & {});
+  /** `['text']` for answers in writing only. With `audio`, the default, `onMessage()` gets what is said. */
+  modalities?: Array<'text' | 'audio'>;
+  /** Most tokens in one answer (default: no limit) */
+  maxResponseOutputTokens?: number | 'inf';
   /** Audio input format */
   inputFormat?: 'pcm16' | 'g711_ulaw' | 'g711_alaw';
   /** Audio output format */
@@ -160,7 +175,7 @@ export interface RealtimeConfig {
   vadEnabled?: boolean;
   /** VAD threshold */
   vadThreshold?: number;
-  /** Timeout in seconds */
+  /** Seconds after which the session is closed, with an error to `onError()` (default: never) */
   timeout?: number;
 }
 
@@ -179,8 +194,14 @@ export type KnownRealtimeEventType =
   | 'response.done'
   | 'response.audio.delta'
   | 'response.audio.done'
+  | 'response.output_audio.delta'
+  | 'response.output_audio.done'
   | 'response.text.delta'
   | 'response.text.done'
+  | 'response.output_text.delta'
+  | 'response.output_text.done'
+  | 'response.output_audio_transcript.delta'
+  | 'response.output_audio_transcript.done'
   | 'error';
 
 /**
@@ -209,6 +230,8 @@ export interface RealtimeAgentConfig {
   name?: string;
   /** Model to use */
   llm?: string;
+  /** The same as `llm` */
+  model?: string;
   /** Realtime configuration */
   realtime?: boolean | RealtimeConfig;
   /** System instructions */
@@ -235,54 +258,43 @@ export interface RealtimeAgentConfig {
 // Default Configuration
 // ============================================================================
 
-const DEFAULT_REALTIME_CONFIG: Required<RealtimeConfig> = {
+export type ResolvedRealtimeConfig = Required<Omit<RealtimeConfig, 'timeout' | 'maxResponseOutputTokens'>> & RealtimeConfig;
+
+const DEFAULT_REALTIME_CONFIG: ResolvedRealtimeConfig = {
   voice: 'alloy',
+  modalities: ['text', 'audio'],
   inputFormat: 'pcm16',
   outputFormat: 'pcm16',
   sampleRate: 24000,
   vadEnabled: true,
   vadThreshold: 0.5,
-  timeout: 300,
 };
+
+/** Voices of OpenAI's speech models that its realtime models refuse, together with the rest of the settings. */
+const SPEECH_ONLY_VOICES = ['fable', 'nova', 'onyx'];
+
+/** What `onMessage()` gets: written answers, and the words of spoken ones. */
+const TEXT_DELTAS = new Set([
+  'response.output_text.delta', 'response.text.delta',
+  'response.output_audio_transcript.delta', 'response.audio_transcript.delta',
+]);
 
 const DEFAULT_ENDPOINT = 'wss://api.openai.com/v1/realtime';
 const DEFAULT_CONNECT_TIMEOUT_MS = 30000;
 
+const GA_AUDIO_FORMATS: Record<string, Record<string, any>> = {
+  pcm16: { type: 'audio/pcm', rate: 24000 },
+  g711_ulaw: { type: 'audio/pcmu' },
+  g711_alaw: { type: 'audio/pcma' },
+};
+
+function gaAudioFormat(format: string): Record<string, any> {
+  return { ...(GA_AUDIO_FORMATS[format] ?? { type: format }) };
+}
+
 // ============================================================================
 // Helpers
 // ============================================================================
-
-/** Encode bytes as base64 without depending on any Node builtin import. */
-function toBase64(bytes: Uint8Array): string {
-  const globalObj = globalThis as any;
-  if (typeof globalObj.btoa === 'function') {
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-    }
-    return globalObj.btoa(binary);
-  }
-  if (typeof globalObj.Buffer !== 'undefined') {
-    return globalObj.Buffer.from(bytes).toString('base64');
-  }
-  throw new Error('No base64 encoder available in this runtime (no btoa, no Buffer)');
-}
-
-/** Decode base64 to bytes without depending on any Node builtin import. */
-function fromBase64(value: string): Uint8Array {
-  const globalObj = globalThis as any;
-  if (typeof globalObj.atob === 'function') {
-    const binary = globalObj.atob(value);
-    const out = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-    return out;
-  }
-  if (typeof globalObj.Buffer !== 'undefined') {
-    return new Uint8Array(globalObj.Buffer.from(value, 'base64'));
-  }
-  throw new Error('No base64 decoder available in this runtime (no atob, no Buffer)');
-}
 
 function toUint8Array(data: ArrayBuffer | Uint8Array | ArrayBufferView): Uint8Array {
   if (data instanceof Uint8Array) return data;
@@ -338,12 +350,12 @@ function describeFailure(event: any): string {
  *
  * const agent = new RealtimeAgent({
  *   instructions: 'You are a helpful voice assistant',
- *   realtime: { voice: 'nova' }
+ *   realtime: { voice: 'marin' }
  * });
  *
- * // Listen for what the server actually sends
- * agent.on('response.audio.delta', (event) => {
- *   playAudio(event.data);
+ * // Listen for audio chunks from the server (`response.output_audio.delta`)
+ * agent.onAudio((audio) => {
+ *   playAudio(audio);
  * });
  *
  * await agent.connect();   // rejects if the handshake fails
@@ -352,27 +364,28 @@ function describeFailure(event: any): string {
  * ```
  */
 export class RealtimeAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o-realtime-preview';
+  static readonly DEFAULT_MODEL = 'gpt-realtime-2.1';
 
   readonly name: string;
   readonly llm: string;
   private readonly instructions?: string;
   private readonly verbose: boolean;
-  private readonly realtimeConfig: Required<RealtimeConfig>;
-  private readonly apiKey?: string;
+  private readonly realtimeConfig: ResolvedRealtimeConfig;
+  private readonly apiKey!: string | undefined;
   private readonly urlOverride?: string;
-  private readonly extraHeaders: Record<string, string>;
+  private readonly extraHeaders!: Record<string, string>;
   private readonly webSocketImpl?: WebSocketConstructorLike;
   private readonly connectTimeoutMs: number;
 
   private connected: boolean = false;
-  private ws: WebSocketLike | null = null;
+  private ws!: WebSocketLike | null;
   /** In-flight connect(), so concurrent callers share one handshake. */
   private connecting: Promise<void> | null = null;
   /** The socket being opened by the in-flight connect(), for cancellation. */
-  private connectingSocket: WebSocketLike | null = null;
+  private connectingSocket!: WebSocketLike | null;
   /** Bumped on every teardown/disconnect so a stale handshake can abort. */
   private connectGeneration: number = 0;
+  private sessionTimer?: ReturnType<typeof setTimeout>;
   private eventHandlers: Map<RealtimeEventType, Array<(event: RealtimeEvent) => void>> = new Map();
   private messageCallbacks: Array<(text: string) => void> = [];
   private audioCallbacks: Array<(audio: Uint8Array) => void> = [];
@@ -380,12 +393,17 @@ export class RealtimeAgent {
 
   constructor(config: RealtimeAgentConfig) {
     this.name = config.name || 'RealtimeAgent';
-    this.llm = config.llm || process.env.OPENAI_REALTIME_MODEL || RealtimeAgent.DEFAULT_MODEL;
+    this.llm = config.llm || config.model || process.env.OPENAI_REALTIME_MODEL || RealtimeAgent.DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
-    this.apiKey = config.apiKey || process.env.OPENAI_API_KEY;
+    // A Node socket keeps the headers of its handshake.
+    setHidden(this, {
+      apiKey: connectionOf(config).apiKey || process.env.OPENAI_API_KEY,
+      extraHeaders: { ...(config.headers ?? {}) },
+      ws: null,
+      connectingSocket: null,
+    });
     this.urlOverride = config.url;
-    this.extraHeaders = { ...(config.headers ?? {}) };
     this.webSocketImpl = config.webSocket;
     this.connectTimeoutMs = config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 
@@ -394,6 +412,11 @@ export class RealtimeAgent {
       this.realtimeConfig = { ...DEFAULT_REALTIME_CONFIG };
     } else {
       this.realtimeConfig = { ...DEFAULT_REALTIME_CONFIG, ...config.realtime };
+    }
+    const { voice } = this.realtimeConfig;
+    if (!this.urlOverride && SPEECH_ONLY_VOICES.includes(voice)) {
+      Logger.warn(`RealtimeAgent: OpenAI's realtime models do not have the voice '${voice}'. Using 'alloy'; 'marin' and 'cedar' sound best.`);
+      this.realtimeConfig.voice = 'alloy';
     }
   }
 
@@ -409,15 +432,45 @@ export class RealtimeAgent {
     return `${DEFAULT_ENDPOINT}?model=${encodeURIComponent(this.llm)}`;
   }
 
+  /** True when the configured model uses the legacy Realtime beta protocol. */
+  private isBetaProtocol(): boolean {
+    return /preview/i.test(this.llm);
+  }
+
   /** The `session.update` payload derived from the local config. */
   private sessionPayload(): Record<string, any> {
+    const turnDetection = this.realtimeConfig.vadEnabled
+      ? { type: 'server_vad', threshold: this.realtimeConfig.vadThreshold }
+      : null;
+    const { modalities, maxResponseOutputTokens } = this.realtimeConfig;
+    const speaks = modalities.includes('audio');
+    if (this.isBetaProtocol()) {
+      const payload: Record<string, any> = {
+        ...(speaks ? {} : { modalities: ['text'] }),
+        ...(maxResponseOutputTokens === undefined ? {} : { max_response_output_tokens: maxResponseOutputTokens }),
+        voice: this.realtimeConfig.voice,
+        input_audio_format: this.realtimeConfig.inputFormat,
+        output_audio_format: this.realtimeConfig.outputFormat,
+        turn_detection: turnDetection,
+      };
+      if (this.instructions) payload.instructions = this.instructions;
+      return payload;
+    }
     const payload: Record<string, any> = {
-      voice: this.realtimeConfig.voice,
-      input_audio_format: this.realtimeConfig.inputFormat,
-      output_audio_format: this.realtimeConfig.outputFormat,
-      turn_detection: this.realtimeConfig.vadEnabled
-        ? { type: 'server_vad', threshold: this.realtimeConfig.vadThreshold }
-        : null,
+      type: 'realtime',
+      // One or the other: with audio, the text comes as a transcript.
+      output_modalities: [speaks ? 'audio' : 'text'],
+      ...(maxResponseOutputTokens === undefined ? {} : { max_output_tokens: maxResponseOutputTokens }),
+      audio: {
+        input: {
+          format: gaAudioFormat(this.realtimeConfig.inputFormat),
+          turn_detection: turnDetection,
+        },
+        output: {
+          format: gaAudioFormat(this.realtimeConfig.outputFormat),
+          voice: this.realtimeConfig.voice,
+        },
+      },
     };
     if (this.instructions) payload.instructions = this.instructions;
     return payload;
@@ -480,7 +533,9 @@ export class RealtimeAgent {
         const headers: Record<string, string> = { ...this.extraHeaders };
         if (this.apiKey) {
           headers['Authorization'] = `Bearer ${this.apiKey}`;
-          headers['OpenAI-Beta'] = 'realtime=v1';
+          if (this.isBetaProtocol()) {
+            headers['OpenAI-Beta'] = 'realtime=v1';
+          }
         }
         socket = new impl.ctor(url, { headers });
       } else {
@@ -489,7 +544,9 @@ export class RealtimeAgent {
         // the API key in the page; use an ephemeral key.
         const protocols = ['realtime'];
         if (this.apiKey) protocols.push(`openai-insecure-api-key.${this.apiKey}`);
-        protocols.push('openai-beta.realtime-v1');
+        if (this.isBetaProtocol()) {
+          protocols.push('openai-beta.realtime-v1');
+        }
         Object.keys(this.extraHeaders).length > 0 &&
           this.log(
             `Note: ${impl.source} cannot send custom headers; ` +
@@ -532,7 +589,7 @@ export class RealtimeAgent {
             /* already gone */
           }
           reject(new Error(`Timed out after ${this.connectTimeoutMs}ms connecting to ${url}`));
-        }, this.connectTimeoutMs);
+        }, timerDelay(this.connectTimeoutMs));
         if (typeof (timer as any).unref === 'function') (timer as any).unref();
 
         const settle = (error?: Error) => {
@@ -606,6 +663,15 @@ export class RealtimeAgent {
     // Mirror the Python agent: push the session configuration immediately.
     await this.sendEvent({ type: 'session.update', session: this.sessionPayload() });
 
+    const { timeout } = this.realtimeConfig;
+    if (timeout) {
+      this.sessionTimer = setTimeout(() => {
+        this.reportError(new Error(`Realtime session closed after ${timeout} s (realtime.timeout)`));
+        void this.disconnect();
+      }, timerDelay(timeout * 1000));
+      (this.sessionTimer as any).unref?.();
+    }
+
     this.log(`Connected to realtime session with model ${this.llm}`);
   }
 
@@ -675,6 +741,7 @@ export class RealtimeAgent {
    */
   private teardown(): void {
     this.connectGeneration++;
+    clearTimeout(this.sessionTimer);
     this.ws = null;
     this.connected = false;
     this.connectingSocket = null;
@@ -779,16 +846,16 @@ export class RealtimeAgent {
 
     const type: string = parsed.type;
 
-    // Python-parity convenience callbacks.
-    if (type === 'response.text.delta') {
+    // Python-parity convenience callbacks (supports both GA and beta event names).
+    if (TEXT_DELTAS.has(type)) {
       const delta = typeof parsed.delta === 'string' ? parsed.delta : '';
       this.invokeCallbacks(this.messageCallbacks, delta);
-    } else if (type === 'response.audio.delta') {
+    } else if (type === 'response.output_audio.delta' || type === 'response.audio.delta') {
       const delta = typeof parsed.delta === 'string' ? parsed.delta : '';
       if (delta) {
         let bytes: Uint8Array | null = null;
         try {
-          bytes = fromBase64(delta);
+          bytes = base64Bytes(delta);
         } catch {
           bytes = null;
         }
@@ -799,6 +866,9 @@ export class RealtimeAgent {
         parsed.error?.message ?? `Realtime API error: ${JSON.stringify(parsed.error ?? parsed)}`
       );
       this.reportError(error);
+    } else if (type === 'response.done' && parsed.response?.status === 'failed') {
+      const why = parsed.response.status_details?.error;
+      this.reportError(new Error(`Realtime response failed: ${why?.message ?? why?.code ?? 'no reason given'}`));
     }
 
     this.emit({ type, data: parsed, timestamp: Date.now() });
@@ -809,6 +879,10 @@ export class RealtimeAgent {
     this.teardown();
     if (wasConnected) {
       this.log(`Realtime session closed: ${describeFailure(event)}`);
+      // 1000 and 1001 are goodbyes. Anything else is a lost connection.
+      if (event?.code !== 1000 && event?.code !== 1001) {
+        this.reportError(new Error(`Realtime session lost: ${describeFailure(event)}`));
+      }
     }
   }
 
@@ -858,7 +932,7 @@ export class RealtimeAgent {
     }
   }
 
-  /** Register a callback for text deltas (Python `on_message` parity). */
+  /** Register a callback for text as it arrives, or in audio mode for the words that are spoken (Python `on_message`). */
   onMessage(callback: (text: string) => void): void {
     this.messageCallbacks.push(callback);
   }
@@ -893,7 +967,7 @@ export class RealtimeAgent {
   /**
    * Get the current configuration.
    */
-  getConfig(): Required<RealtimeConfig> {
+  getConfig(): ResolvedRealtimeConfig {
     return { ...this.realtimeConfig };
   }
 

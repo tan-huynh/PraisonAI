@@ -11,11 +11,16 @@ Unified Handoff System:
 """
 
 from typing import Optional, Any, Callable, Dict, List, Union, TYPE_CHECKING, Literal, TypeVar, Type, Generic
+import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
+import copy
 import inspect
-from contextlib import contextmanager, asynccontextmanager
+import re
+import sys
+from contextlib import ExitStack, contextmanager, asynccontextmanager, nullcontext
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 import asyncio
 import contextvars
 import threading
@@ -60,7 +65,11 @@ class HandoffToolPolicy:
     
     Attributes:
         mode: Tool filtering mode
-            - "intersect": Target gets intersection of source and target tools (DEFAULT - secure)
+            - "intersect": Target gets intersection of source and target tools (DEFAULT - secure).
+              A tool the source is configured not to use (permissions rule, named
+              preset, plan / dont_ask mode) is not shared. Rules are matched by tool
+              name: argument rules such as ``bash:rm *`` stay on the source, so give
+              the target its own rule where it needs one.
             - "passthrough": Target keeps its full tool set (legacy behavior - opt-in)
         blocked_tools: List of tool names to always strip, regardless of intersection
     """
@@ -161,8 +170,29 @@ from ..errors import (
     HandoffCycleError, 
     HandoffDepthError, 
     HandoffTimeoutError,
-    HandoffValidationError
+    HandoffValidationError,
+    PraisonAIConfigError,
 )
+
+_UNSAFE_TOOL_NAME = re.compile(r"[^a-z0-9_-]+")
+_MAX_TOOL_NAME_LENGTH = 64
+
+
+def _default_tool_name(prefix: str, agent_name: str) -> str:
+    """Preserve valid defaults and suffix names that would lose information."""
+    normalized = agent_name.lower().replace(" ", "_")
+    room = _MAX_TOOL_NAME_LENGTH - len(prefix)
+    if len(normalized) <= room and not _UNSAFE_TOOL_NAME.search(normalized):
+        return f"{prefix}{normalized}"
+
+    # FNV-1a over UTF-8. The TypeScript SDK uses the same digest.
+    digest = 0x811C9DC5
+    for byte in normalized.encode("utf-8"):
+        digest = ((digest ^ byte) * 0x01000193) & 0xFFFFFFFF
+    stem = _UNSAFE_TOOL_NAME.sub("_", normalized)[:room - 10].strip("_")
+    # Uppercase H distinguishes a generated suffix from a valid lowercased name.
+    return f"{prefix}{stem + '_' if stem else ''}H{digest:08x}"
+
 
 # Per-task/per-thread storage for tracking handoff chains.
 #
@@ -178,6 +208,17 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
     "handoff_chain", default=None
 )
 
+# ``(source, target)`` of each running handoff, one for each name in the chain (None if not given).
+# The approval backend of the source answers for a target that has none of its own.
+_handoff_sources_var: "contextvars.ContextVar[tuple[tuple, ...]]" = contextvars.ContextVar(
+    "handoff_sources", default=()
+)
+
+# Targets (by id) already running a sync handoff in this context.
+_handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
+    "handoff_targets", default={}
+)
+
 def _get_handoff_chain() -> List[str]:
     """Get current handoff chain for this task/thread."""
     chain = _handoff_chain_var.get()
@@ -186,12 +227,59 @@ def _get_handoff_chain() -> List[str]:
         _handoff_chain_var.set(chain)
     return chain
 
+def _with_the_conversation(source: 'Agent') -> 'Agent':
+    """``source``, or the fork of it whose turn calls the handoff now: that one has the messages."""
+    from .tool_execution import _active_turn_cancel
+
+    turn = _active_turn_cancel.get()
+    return turn[0] if turn and getattr(turn[0], "_fork_of", None) is source else source
+
+
 def _get_handoff_depth() -> int:
     """Get current handoff depth."""
     return len(_get_handoff_chain())
 
-def _push_handoff(agent_name: str) -> None:
-    """Push agent to handoff chain.
+def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
+    """Return the last ``n`` messages without splitting tool_calls/tool pairs.
+
+    A count-based slice can cut between an assistant ``tool_calls`` message and
+    its ``tool`` responses; providers reject the resulting orphans. Drop tool
+    results whose call was cut off, and assistant tool_calls whose responses
+    are incomplete (together with their partial responses).
+    """
+    if n <= 0:
+        return []
+    tail = list(messages[-n:])
+
+    def _call_ids(msg: Any) -> set:
+        calls = msg.get('tool_calls') if isinstance(msg, dict) else None
+        return {c.get('id') if isinstance(c, dict) else getattr(c, 'id', None) for c in calls or ()}
+
+    def _is_tool(msg: Any) -> bool:
+        return isinstance(msg, dict) and msg.get('role') == 'tool'
+
+    kept = []
+    pending = []
+    missing_ids: set = set()
+    for msg in tail:
+        if _is_tool(msg):
+            call_id = msg.get('tool_call_id')
+            if call_id in missing_ids:
+                missing_ids.remove(call_id)
+                pending.append(msg)
+                if not missing_ids:
+                    kept.extend(pending)
+            continue
+        # A new turn ends the previous exchange, even if a later call reuses its ID.
+        missing_ids = _call_ids(msg)
+        if missing_ids:
+            pending = [msg]
+        else:
+            kept.append(msg)
+    return kept
+
+def _push_handoff(agent_name: str, source: Optional['Agent'] = None, target: Optional['Agent'] = None) -> None:
+    """Push agent to handoff chain, and ``source``, the agent itself, with its ``target`` to the sources.
 
     Uses copy-on-write so a push made inside a child task does not leak back
     into the parent task's chain once the child completes.
@@ -199,17 +287,20 @@ def _push_handoff(agent_name: str) -> None:
     chain = list(_get_handoff_chain())
     chain.append(agent_name)
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set((*_handoff_sources_var.get(), (source, target)))
 
 def _pop_handoff() -> Optional[str]:
     """Pop agent from handoff chain."""
     chain = list(_get_handoff_chain())
     popped = chain.pop() if chain else None
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set(_handoff_sources_var.get()[:-1])
     return popped
 
 def _clear_handoff_chain() -> None:
     """Clear the handoff chain."""
     _handoff_chain_var.set([])
+    _handoff_sources_var.set(())
 
 
 # Serializes lazy creation of each target agent's ``_handoff_seed_lock`` so two
@@ -245,8 +336,124 @@ def _get_handoff_seed_lock(agent: 'Agent') -> 'DualLock':
                     # Target can't hold the attribute (e.g. __slots__). Return a
                     # transient lock; correctness for that exotic case is no
                     # worse than before, and the common path is fully guarded.
-                    pass
+                    logger.debug(
+                        "Could not store handoff seed lock on %s; using a transient lock",
+                        type(agent).__name__, exc_info=True,
+                    )
     return lock
+
+
+def _handoff_tool_name(tool: Any) -> str:
+    """Name a tool is matched by, for callables, tool objects and schema dicts."""
+    if isinstance(tool, dict):
+        function = tool.get('function')
+        name = (function if isinstance(function, dict) else tool).get('name')
+        return name if isinstance(name, str) and name else str(tool)
+    return getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
+
+
+def _handoff_mcp_member(tool: Any, advertised: str) -> Any:
+    """A prefixed MCP tool to share without its handle; the model still sees the prefix.
+
+    ``name`` stays the server's own, so the target's rules apply as they do
+    for the whole handle. A stdio tool is a function that carries the prefix itself.
+    """
+    if not hasattr(tool, 'to_openai_tool'):
+        return tool
+
+    def to_openai_tool():
+        schema = tool.to_openai_tool()
+        return {**schema, 'function': {**schema['function'], 'name': advertised}}
+
+    member = copy.copy(tool)
+    member.to_openai_tool = to_openai_tool
+    return member
+
+
+def _handoff_tool_members(tool: Any) -> List[tuple]:
+    """``(names, tool)`` for each tool behind ``tool``: MCP handles and lists expand.
+
+    ``names`` is the name the model sees, the name the tool's own calls are
+    checked under, and the MCP server's name for it. They differ only under a
+    server prefix. ``blocked_tools`` may use any of them, permission rules the
+    first two.
+    """
+    def original(t, name):
+        return getattr(t, '__original_name__', name)
+
+    from .tool_execution import _loaded_mcp_class
+    mcp_class = _loaded_mcp_class()
+    if mcp_class is not None and isinstance(tool, mcp_class):
+        members = []
+        for member in tool:
+            own = _handoff_tool_name(member)
+            members.append(((getattr(member, '__name__', own), own, original(member, own)), member))
+        return members
+    flat = [(_handoff_tool_name(t), t) for t in (tool if isinstance(tool, list) else [tool])]
+    return [((name, name, original(t, name)), t) for name, t in flat]
+
+
+def _handoff_tool_list(agent: Any) -> List[Any]:
+    """``agent.tools`` as a list; a lone MCP handle counts as one entry."""
+    tools = getattr(agent, 'tools', None) or []
+    return list(tools) if isinstance(tools, (list, tuple, set)) else [tools]
+
+
+def _filter_handoff_tools(tools: List[Any], allowed: Callable[[tuple], bool]) -> List[Any]:
+    """Keep the tools whose names are ``allowed``.
+
+    An MCP handle or nested list stays whole when all its members are allowed;
+    otherwise only the allowed members are kept.
+    """
+    kept: List[Any] = []
+    for tool in tools:
+        members = _handoff_tool_members(tool)
+        allowed_members = [(names, m) for names, m in members if allowed(names)]
+        if len(allowed_members) == len(members):
+            kept.append(tool)
+        else:
+            kept.extend(
+                m if names[0] == names[-1] else _handoff_mcp_member(m, names[0])
+                for names, m in allowed_members
+            )
+    return kept
+
+
+class _SharedTools(list):
+    """The tools that a handoff gives the target, with the agents whose rules come with them."""
+
+    shared_by: tuple = ()
+
+
+def _source_permits_tool(agent: 'Agent', tool_name: str, own_name: Optional[str] = None) -> bool:
+    """Whether the source agent's own rules let it use ``tool_name`` (#7944).
+
+    A tool offered with the prefix of its MCP server also has the server's
+    ``own_name``. A preset counts for both names; the rules look it up themselves.
+
+    Counts what was configured on the source: ``permissions`` rules, a named
+    preset (``approval="read_only"``) and ``PermissionMode`` PLAN / DONT_ASK.
+    The process-wide default deny set (``PRAISONAI_TOOL_SAFETY``) does not
+    count: every agent, the target included, already applies it for itself, so
+    a target that was approved for such a tool keeps it.
+    """
+    # Duck-typed sources (and mocks) carry no permission rules to read.
+    from .agent import Agent as AgentCls
+    if not isinstance(agent, AgentCls):
+        return True
+    for name in {tool_name, own_name or tool_name} & agent._perm_deny:
+        if isinstance(agent._approval_config, str) or name not in agent._resolve_default_deny_set():
+            return False
+    if agent._perm_allow is not None and tool_name not in agent._perm_allow:
+        return False
+    manager = agent._permission_manager
+    # Nothing runs here, so a one-time approval or denial must not be used up.
+    with manager.preview() if manager is not None else nullcontext():
+        if (not agent._is_bypass_mode()
+                and agent._check_permission_manager_deny(tool_name) is not None):
+            return False
+        decision = agent._resolve_permission_mode_decision(tool_name)
+    return decision is None or bool(decision.approved)
 
 
 @dataclass
@@ -333,6 +540,77 @@ class HandoffResult:
         )
     
     
+class _HandoffDeadlineExpired(asyncio.TimeoutError):
+    """The handoff's own wait expired."""
+
+
+async def _wait_for_handoff(run, timeout: float) -> Any:
+    """Keep the timeout of the wait distinct from a timeout raised by the target."""
+    if not timeout > 0:
+        return await run
+
+    # wait_for runs a positive-timeout coroutine in the caller's task on 3.12+.
+    if sys.version_info >= (3, 12):
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                return await run
+        except asyncio.TimeoutError as err:
+            if deadline.expired():
+                raise _HandoffDeadlineExpired from err
+            raise
+
+    # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
+    from ..hooks.middleware import _keep_changes
+    before, after = contextvars.copy_context(), []
+
+    async def keep_context():
+        try:
+            return await run
+        finally:
+            after.append(contextvars.copy_context())
+
+    task = asyncio.ensure_future(keep_context())
+    try:
+        try:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
+            raise
+        if task in done:
+            return task.result()
+
+        task.cancel()
+        await asyncio.wait((task,))
+        if task.cancelled():
+            raise _HandoffDeadlineExpired
+        try:
+            return task.result()
+        except asyncio.TimeoutError as err:
+            raise _HandoffDeadlineExpired from err
+    finally:
+        if after:
+            _keep_changes(after[0], before)
+
+
+def _remaining(deadline: Optional[float]) -> Optional[float]:
+    """Seconds until ``deadline`` (``time.monotonic()``), or None without one."""
+    if deadline is None:
+        return None
+    return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+
+
+def _context_until(deadline: Optional[float]) -> contextvars.Context:
+    """A copy of this context for a target's thread: once abandoned, it sends no request and starts no tool."""
+    from ..utils.turn_limit import run_deadline
+    ctx = contextvars.copy_context()
+    if deadline is not None:
+        outer = run_deadline.get()
+        ctx.run(run_deadline.set, deadline if outer is None else min(deadline, outer))
+    return ctx
+
+
 class Handoff:
     """
     Represents a handoff configuration for delegating tasks to another agent.
@@ -384,7 +662,15 @@ class Handoff:
         self.on_handoff = on_handoff
         self.input_type = input_type
         self.input_filter = input_filter
-        self.config = config or HandoffConfig()
+        # Own a copy so a HandoffConfig shared by several handoffs stays a template.
+        if config is None:
+            self.config = HandoffConfig()
+        else:
+            policy = config.tool_policy
+            self.config = dataclasses.replace(
+                config,
+                tool_policy=dataclasses.replace(policy, blocked_tools=list(policy.blocked_tools)),
+            )
 
         # Instance-level concurrency control. Each Handoff enforces its own
         # max_concurrent instead of sharing one process-wide semaphore, so
@@ -394,10 +680,26 @@ class Handoff:
         # running loop on first use.
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
-        
-        # Override config callback if on_handoff provided directly
-        if on_handoff and not self.config.on_handoff:
-            self.config.on_handoff = on_handoff
+        # Same limit for the sync paths (handoff_to() and the handoff tool).
+        self._sync_semaphore: Optional[threading.Semaphore] = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        for name in ("_sync_semaphore", "_semaphore", "_semaphore_loop"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._semaphore = None
+        self._semaphore_loop = None
+        self._sync_semaphore = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
 
     def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
         """Return this handoff's async semaphore, bound to the current loop.
@@ -436,9 +738,7 @@ class Handoff:
         
     def default_tool_name(self) -> str:
         """Generate default tool name based on agent name."""
-        # Convert agent name to snake_case for tool name
-        agent_name = self.agent.name.lower().replace(' ', '_')
-        return f"transfer_to_{agent_name}"
+        return _default_tool_name("transfer_to_", self.agent.name)
         
     def default_tool_description(self) -> str:
         """Generate default tool description based on agent role and goal."""
@@ -463,34 +763,35 @@ class Handoff:
         """
         policy = self.config.tool_policy
         
+        target_tools = _handoff_tool_list(self.agent)
+
+        def blocked(names):
+            return any(name in policy.blocked_tools for name in names)
+
         if policy.mode == "passthrough":
             # Legacy behavior - target keeps its full tool set, minus blocked tools
             if not policy.blocked_tools:
                 # No restrictions - return None so chat() uses the agent's configured tools
                 return None
-            else:
-                # Filter out blocked tools
-                target_tools = getattr(self.agent, 'tools', None) or []
-                effective_tools = [
-                    tool for tool in target_tools
-                    if getattr(tool, 'name', getattr(tool, '__name__', str(tool))) not in policy.blocked_tools
-                ]
-                return effective_tools
+            # Filter out blocked tools
+            return _filter_handoff_tools(target_tools, lambda names: not blocked(names))
         else:  # intersect mode (default)
             # Security by default - intersection of source and target tools
-            source_tools = getattr(source_agent, 'tools', None) or []
             source_tool_names = {
-                getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                for tool in source_tools
+                names[0]
+                for tool in _handoff_tool_list(source_agent)
+                for names, _ in _handoff_tool_members(tool)
+                if _source_permits_tool(source_agent, *names[:2])
             }
-            
-            target_tools = getattr(self.agent, 'tools', None) or []
-            effective_tools = []
-            for tool in target_tools:
-                tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                if (tool_name in source_tool_names and 
-                    tool_name not in policy.blocked_tools):
-                    effective_tools.append(tool)
+            effective_tools = _SharedTools(_filter_handoff_tools(
+                target_tools,
+                lambda names: names[0] in source_tool_names and not blocked(names),
+            ))
+            # An ``ask`` or a rule on arguments is decided at each call of the target.
+            from .agent import Agent as AgentCls
+            if isinstance(source_agent, AgentCls):
+                from .tool_execution import _tools_shared_with
+                effective_tools.shared_by = (*_tools_shared_with(source_agent), source_agent)
             
             # In intersect mode, empty list means no tools allowed - this is the security boundary
             return effective_tools
@@ -506,7 +807,7 @@ class Handoff:
                 value = getattr(llm, attr, None)
                 if isinstance(value, str) and value:
                     return value
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     def _apply_seed(self, prior_messages: Optional[List[Any]]):
         """Prepend ``prior_messages`` to the target's ``chat_history``.
@@ -516,17 +817,21 @@ class Handoff:
         the per-agent seed lock around this + the chat call + ``_restore_seed``.
         """
         existing = getattr(self.agent, 'chat_history', None)
-        if not prior_messages or not isinstance(existing, list):
+        if not isinstance(existing, list):
             return False, None
         try:
-            prior = list(prior_messages)
+            prior = list(prior_messages or [])
         except TypeError:
-            return False, None
-        original = existing
-        # Avoid re-seeding if the context is already at the head.
-        if existing[:len(prior)] != prior:
+            prior = []
+        # Always run the call on a copy and restore the original on exit, even
+        # with nothing to seed (ContextPolicy.NONE / ``as_tool()``): otherwise
+        # each caller's turn was appended to the target's persistent history
+        # and replayed to the next, unrelated caller (#6353).
+        if prior and existing[:len(prior)] != prior:
             self.agent.chat_history = prior + existing
-        return True, original
+        else:
+            self.agent.chat_history = list(existing)
+        return True, existing
 
     def _restore_seed(self, seeded: bool, original: Optional[List[Any]]) -> None:
         """Restore the target's original ``chat_history`` after a seeded call."""
@@ -534,7 +839,9 @@ class Handoff:
             self.agent.chat_history = original
 
     @contextmanager
-    def _seed_target_history(self, prior_messages: Optional[List[Any]]):
+    def _seed_target_history(
+        self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
+    ):
         """Temporarily seed the filtered handoff context onto the target agent.
 
         The configured ``context_policy``/``input_filter`` produce the messages the
@@ -554,7 +861,7 @@ class Handoff:
         seeded turn stays atomic. This is the synchronous variant.
         """
         lock = _get_handoff_seed_lock(self.agent)
-        with lock.sync():
+        with lock.sync(timeout=lock_timeout):
             seeded, original = self._apply_seed(prior_messages)
             try:
                 yield
@@ -602,9 +909,154 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        with self._seed_target_history(prior_messages):
-            return self.agent.chat(prompt, tools=effective_tools)
-    
+        from .chat_mixin import _chat_or_raise_if_cut
+
+        def _call():
+            return self._raise_if_target_failed(
+                _chat_or_raise_if_cut(self.agent, prompt, tools=effective_tools))
+
+        return self._run_with_limits(source_agent, _call, prior_messages)
+
+    def _call_with_history(
+        self,
+        call: Callable[[], Any],
+        prior_messages: Optional[List[Any]],
+        deadline: Optional[float],
+        started: threading.Event,
+        expired: Callable[[], BaseException],
+        abandoned: Callable[[], bool] = lambda: False,
+    ) -> Any:
+        """Run ``call`` with the seeded history, whose lock this thread keeps until it returns.
+
+        If the wait for the lock outlasts ``deadline``, or the caller has gone, ``call`` is
+        not started and ``expired()`` is raised.
+        """
+        from .async_safety import _LockAcquireTimeout
+        from .turn_lock import reports_begin
+
+        token = _handoff_targets_var.set({**_handoff_targets_var.get(), id(self.agent): deadline})
+        try:
+            lock_timeout = _remaining(deadline)
+            if lock_timeout == 0.0:
+                raise expired()
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(
+                        self._seed_target_history(prior_messages, lock_timeout=lock_timeout)
+                    )
+                except _LockAcquireTimeout as exc:
+                    raise expired() from exc
+                with reports_begin(started, self.agent):
+                    # Look after the report: a caller that leaves now sees one or the other.
+                    if _remaining(deadline) == 0.0 or abandoned():
+                        started.clear()
+                        raise expired()
+                    return call()
+        finally:
+            _handoff_targets_var.reset(token)
+
+    def _run_with_limits(
+        self,
+        source_agent: 'Agent',
+        call: Callable[[], Any],
+        prior_messages: Optional[List[Any]],
+    ) -> Any:
+        """Apply a shared deadline to admission, history locking and execution."""
+        timeout = self.config.timeout_seconds
+        if timeout != timeout:  # NaN must not silently disable the deadline.
+            raise PraisonAIConfigError("Handoff timeout_seconds cannot be NaN")
+        deadline = None
+        if timeout and timeout > 0:
+            deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX)
+
+        started = threading.Event()  # the target's turn has begun
+
+        def timeout_error():
+            source_name = getattr(source_agent, "name", "unknown")
+            return HandoffTimeoutError(
+                f"Handoff to {self.agent.name} timed out after {timeout}s",
+                timeout_seconds=timeout,
+                target_started=started.is_set(),
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+            )
+
+        # A copied context can name a target locked by another worker.
+        # Reentry is only safe on the thread that owns the target history.
+        targets = _handoff_targets_var.get()
+        target = id(self.agent)
+        if target in targets and _get_handoff_seed_lock(self.agent)._is_owned_by_current_thread():
+            outer_deadline = targets[target]
+            if deadline is not None and (outer_deadline is None or deadline < outer_deadline):
+                raise PraisonAIConfigError(
+                    "A reentrant sync handoff cannot set an earlier deadline than its outer handoff"
+                )
+            if outer_deadline is not None and time.monotonic() >= outer_deadline:
+                raise timeout_error()
+            with self._seed_target_history(prior_messages):
+                return call()
+
+        semaphore = self._sync_semaphore
+        # Reject expired waits before allocating a worker thread.
+        if semaphore is not None and not semaphore.acquire(timeout=_remaining(deadline)):
+            raise timeout_error()
+
+        def _limited():
+            try:
+                return self._call_with_history(call, prior_messages, deadline, started, timeout_error)
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+
+        if deadline is None:
+            return _limited()
+
+        outcome: Dict[str, Any] = {}
+
+        def _worker():
+            try:
+                outcome["response"] = ctx.run(_limited)
+            except BaseException as e:  # re-raised on the caller's thread
+                # A stop at the deadline is the deadline; an earlier one is the target's own.
+                expired = isinstance(e, InterruptedError) and _remaining(deadline) == 0.0
+                outcome["error"] = timeout_error() if expired else e
+
+        try:
+            ctx = _context_until(deadline)
+            worker = threading.Thread(
+                target=_worker, name=f"handoff-{self.agent.name}", daemon=True
+            )
+            worker.start()
+        except Exception:
+            if semaphore is not None:
+                semaphore.release()
+            raise
+
+        # A running target cannot be killed. It keeps its slot and history
+        # lock until it exits; only queued work is prevented from starting.
+        worker.join(_remaining(deadline))
+        # An answer or an error that is there counts, even if this thread woke up late.
+        if not outcome:
+            raise timeout_error()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["response"]
+
+    def _raise_if_target_failed(self, response: Any) -> Any:
+        """Re-raise the target's failed turn so every caller reports failure.
+
+        ``chat()``/``achat()`` return None and keep the cause on
+        ``agent._last_error`` when the LLM call fails; treating that as a
+        successful handoff hid the failure from the source agent.
+        """
+        if response is not None:
+            return response
+        err = getattr(self.agent, '_last_error', None)
+        if isinstance(err, BaseException):
+            raise err
+        raise RuntimeError("The target turn produced no response")
+
     async def _execute_with_runtime_resolution_async(
         self, 
         source_agent: 'Agent', 
@@ -612,8 +1064,13 @@ class Handoff:
         effective_tools: Optional[List[Any]], 
         context: Dict[str, Any],
         prior_messages: Optional[List[Any]] = None,
+        started: Optional[threading.Event] = None,
     ) -> str:
-        """Execute handoff through the target agent's full async chat pipeline."""
+        """Execute handoff through the target agent's full async chat pipeline.
+
+        ``started`` is set when the target's turn begins, after the wait for its history.
+        A target without an async ``achat`` runs on a thread, see :meth:`_run_chat_on_thread`.
+        """
         target_model_ref = self._extract_model_ref(self.agent)
         logger.debug(
             "Async handoff to %s via agent chat (model=%s, depth=%s)",
@@ -621,15 +1078,75 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
+        from .chat_mixin import _achat_or_raise_if_cut
+        from .turn_lock import reports_begin
+
+        started = started or threading.Event()
+        async_chat = getattr(self.agent, 'achat', None)
+        if not (callable(async_chat) and inspect.iscoroutinefunction(async_chat)):
+            return await self._run_chat_on_thread(prompt, effective_tools, prior_messages, started)
         async with self._seed_target_history_async(prior_messages):
-            async_chat = getattr(self.agent, 'achat', None)
-            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                return await async_chat(prompt, tools=effective_tools)
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                None, lambda: self.agent.chat(prompt, tools=effective_tools)
-            )
-    
+            with reports_begin(started, self.agent):
+                response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
+            return self._raise_if_target_failed(response)
+
+    async def _run_chat_on_thread(
+        self,
+        prompt: str,
+        effective_tools: Optional[List[Any]],
+        prior_messages: Optional[List[Any]],
+        started: threading.Event,
+    ) -> Any:
+        """Await ``agent.chat()`` on a worker thread, for a target without an async ``achat``.
+
+        A cancel does not reach that thread. So the thread, not this task, holds the
+        seeded history and its lock, and gives them back when the target really ends.
+        """
+        from .chat_mixin import _chat_or_raise_if_cut, _stop_scope
+
+        timeout = self.config.timeout_seconds
+        deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX) if timeout > 0 else None
+
+        def _call():
+            return self._raise_if_target_failed(
+                _chat_or_raise_if_cut(self.agent, prompt, tools=effective_tools))
+
+        def _worker():
+            try:
+                return self._call_with_history(
+                    _call, prior_messages, deadline, started, _HandoffDeadlineExpired, stop.is_set)
+            except InterruptedError as err:
+                if _remaining(deadline) == 0.0:  # stopped by the handoff's own limit
+                    raise _HandoffDeadlineExpired from err
+                raise
+
+        # Handoffs of this loop queue here first, so that they do not fill the thread pool.
+        async with _get_handoff_seed_lock(self.agent)._get_async_lock():
+            with _stop_scope() as stop:  # set once nobody waits for the thread any more
+                return await asyncio.get_running_loop().run_in_executor(
+                    None, _context_until(deadline).run, _worker)
+
+    def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
+        """Record the hand-off on the replay trace (no-op when tracing is off)."""
+        from ..trace.context_events import get_context_emitter
+        emitter = get_context_emitter()
+        if not emitter._enabled:
+            return
+        context = dict(context or {})
+        if reason is None:
+            reason = context.get("reason") or context.get("task") or context.get("prompt")
+        policy = getattr(self.config, "context_policy", None)
+        emitter.agent_handoff(
+            getattr(source_agent, "name", None) or "agent",
+            getattr(self.agent, "name", None),
+            reason=emitter._preview(reason) if reason is not None else None,
+            context_passed={
+                "context_policy": getattr(policy, "value", policy),
+                "args": context,
+            },
+            kind="handoff",
+        )
+
     def _check_safety(self, source_agent: 'Agent') -> None:
         """
         Check safety constraints before handoff.
@@ -681,22 +1198,22 @@ class Handoff:
         # Apply context policy
         if self.config.context_policy == ContextPolicy.NONE:
             filtered_messages = []
-        elif self.config.context_policy == ContextPolicy.LAST_N:
-            n = self.config.max_context_messages
+        elif self.config.context_policy in (ContextPolicy.LAST_N, ContextPolicy.SUMMARY):
             if self.config.preserve_system:
                 system_msgs = [m for m in messages if isinstance(m, dict) and m.get('role') == 'system']
-                other_msgs = [m for m in messages if not (isinstance(m, dict) and m.get('role') == 'system')]
-                filtered_messages = system_msgs + other_msgs[-n:]
+                base = [m for m in messages if not (isinstance(m, dict) and m.get('role') == 'system')]
             else:
-                filtered_messages = messages[-n:]
-        elif self.config.context_policy == ContextPolicy.SUMMARY:
-            # For summary, keep system + last few messages
-            if self.config.preserve_system:
-                system_msgs = [m for m in messages if isinstance(m, dict) and m.get('role') == 'system']
-                other_msgs = [m for m in messages if not (isinstance(m, dict) and m.get('role') == 'system')]
-                filtered_messages = system_msgs + other_msgs[-3:]  # Last 3 non-system
+                system_msgs, base = [], list(messages)
+            if self.config.context_policy == ContextPolicy.LAST_N:
+                tail = _tool_pair_safe_tail(base, self.config.max_context_messages)
             else:
-                filtered_messages = messages[-3:]
+                # SUMMARY: the first user message (the task goal) + last few
+                # messages. An LLM summary stays opt-in via ``input_filter``.
+                tail = _tool_pair_safe_tail(base, 3)
+                goal = next((m for m in base if isinstance(m, dict) and m.get('role') == 'user'), None)
+                if goal is not None and not any(m is goal for m in tail):
+                    tail = [goal] + tail
+            filtered_messages = system_msgs + tail
         else:  # FULL
             filtered_messages = messages[:]
         
@@ -776,8 +1293,9 @@ class Handoff:
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
+            self._trace_handoff(source_agent, kwargs, reason=prompt)
             
             # Execute on_handoff callback
             self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
@@ -877,6 +1395,7 @@ class Handoff:
         """
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -886,8 +1405,9 @@ class Handoff:
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
+                self._trace_handoff(source_agent, kwargs, reason=prompt)
                 
                 # Execute callback
                 self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
@@ -910,7 +1430,7 @@ class Handoff:
                 # Resolve runtime at turn-time for async execution
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, effective_tools, kwargs,
-                    prior_messages=handoff_data.messages,
+                    prior_messages=handoff_data.messages, started=started,
                 )
                 
                 result = HandoffResult(
@@ -944,26 +1464,14 @@ class Handoff:
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
             
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as err:
             result = HandoffResult(
                 success=False,
                 target_agent=self.agent.name,
@@ -976,6 +1484,7 @@ class Handoff:
             raise HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name if hasattr(source_agent, "name") else "unknown",
                 target_agent=self.agent.name,
                 agent_id=source_agent.name if hasattr(source_agent, "name") else "unknown"
@@ -1014,14 +1523,15 @@ class Handoff:
                 self._check_safety(source_agent)
                 
                 # Track handoff chain
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
+                self._trace_handoff(source_agent, kwargs, reason=None)
                 
                 # Execute on_handoff callback
                 self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
                 
                 # Prepare handoff data with context policy
-                handoff_data = self._prepare_context(source_agent, kwargs)
+                handoff_data = self._prepare_context(_with_the_conversation(source_agent), kwargs)
                 
                 # Get the last user message or context to pass to target agent.
                 # Track the index of the message chosen for ``prompt`` so exactly
@@ -1115,11 +1625,13 @@ class Handoff:
                     
             except HandoffCycleError as e:
                 logger.error(f"Handoff cycle detected: {e}")
-                return f"Error: Handoff cycle detected - {e}"
+                return {"error": f"Handoff cycle detected - {e}", "handoff_failed": True}
             except HandoffDepthError as e:
                 logger.error(f"Handoff depth exceeded: {e}")
-                return f"Error: Maximum handoff depth exceeded - {e}"
+                return {"error": f"Maximum handoff depth exceeded - {e}", "handoff_failed": True}
             except Exception as e:
+                from .tool_execution import _stopped_inside
+
                 logger.error(f"Error during handoff to {self.agent.name}: {str(e)}")
                 result = HandoffResult(
                     success=False,
@@ -1129,7 +1641,12 @@ class Handoff:
                     error=str(e),
                 )
                 self._execute_callback(self.config.on_error, source_agent, kwargs, result)
-                return f"Error during handoff to {self.agent.name}: {str(e)}"
+                # Structured error so tool-failure handling (telemetry, hooks,
+                # run status) sees a failed call rather than a success string
+                failed = {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
+                if _stopped_inside(e):
+                    failed["interrupted"] = True  # its tools may have run: never retried
+                return failed
             finally:
                 if pushed:
                     _pop_handoff()
@@ -1239,9 +1756,9 @@ def handoff(
         )
         ```
     """
-    # Build config from kwargs if not provided
-    if config is None:
-        config = HandoffConfig()
+    # Build config from kwargs; copy a passed-in config so shorthand kwargs
+    # never leak into other handoffs that share it.
+    config = dataclasses.replace(config) if config is not None else HandoffConfig()
     
     # Apply convenience kwargs to config
     if context_policy is not None:
@@ -1292,9 +1809,9 @@ class handoff_filters:
     
     @staticmethod
     def keep_last_n_messages(n: int) -> Callable[[HandoffInputData], HandoffInputData]:
-        """Keep only the last n messages in the history."""
+        """Keep up to the last n messages, dropping incomplete tool exchanges."""
         def filter_func(data: HandoffInputData) -> HandoffInputData:
-            data.messages = data.messages[-n:]
+            data.messages = _tool_pair_safe_tail(data.messages, n)
             return data
         return filter_func
     
@@ -1424,7 +1941,8 @@ async def parallel_handoffs(
             return await _do_handoff()
     
     # Execute all handoffs concurrently
-    tasks = [_run_one(agent, prompt) for agent, prompt in targets]
+    from .turn_lock import awaited
+    tasks = [awaited(_run_one(agent, prompt), batch=True) for agent, prompt in targets]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     
     # Convert any exceptions to failed results
@@ -1628,8 +2146,9 @@ class TypedHandoff(Handoff, Generic[T]):
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent, self.agent)
             pushed = True
+            self._trace_handoff(source_agent, kwargs, reason=None)
             
             # Execute on_handoff callback
             self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
@@ -1662,9 +2181,12 @@ class TypedHandoff(Handoff, Generic[T]):
             
             logger.info(f"Typed handoff to {self.agent.name} with validated payload")
             
-            # Execute with timeout if sync
-            with self._seed_target_history(handoff_data.messages):
-                response = self.agent.chat(full_prompt)
+            # Same path as Handoff: applies the tool policy and surfaces a
+            # failed target turn as an error instead of success.
+            response = self._execute_with_runtime_resolution(
+                source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                kwargs, prior_messages=handoff_data.messages,
+            )
             
             result = HandoffResult(
                 success=True,
@@ -1734,6 +2256,7 @@ class TypedHandoff(Handoff, Generic[T]):
         
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -1743,8 +2266,9 @@ class TypedHandoff(Handoff, Generic[T]):
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent, self.agent)
                 pushed = True
+                self._trace_handoff(source_agent, kwargs, reason=None)
                 
                 # Execute callback
                 self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
@@ -1776,14 +2300,10 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 logger.info(f"Async typed handoff to {self.agent.name}")
                 
-                # Execute - check for async chat method
-                with self._seed_target_history(handoff_data.messages):
-                    if hasattr(self.agent, 'achat'):
-                        response = await self.agent.achat(full_prompt)
-                    else:
-                        # Run sync chat in executor
-                        loop = asyncio.get_event_loop()
-                        response = await loop.run_in_executor(None, self.agent.chat, full_prompt)
+                response = await self._execute_with_runtime_resolution_async(
+                    source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                    kwargs, prior_messages=handoff_data.messages, started=started,
+                )
                 
                 return HandoffResult(
                     success=True,
@@ -1800,21 +2320,9 @@ class TypedHandoff(Handoff, Generic[T]):
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
@@ -1832,6 +2340,7 @@ class TypedHandoff(Handoff, Generic[T]):
             raise HandoffTimeoutError(
                 f"Typed handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name,
                 target_agent=self.agent.name,
                 agent_id=source_agent.name

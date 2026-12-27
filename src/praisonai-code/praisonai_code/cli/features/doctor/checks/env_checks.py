@@ -291,6 +291,19 @@ def check_os_info(config: DoctorConfig) -> CheckResult:
     )
 
 
+def _interpreter_in_virtualenv() -> bool:
+    """Return True when this process is a venv, even if it was not activated.
+
+    ``VIRTUAL_ENV`` is set by ``activate``, but console scripts such as
+    ``venv/bin/praisonai`` run isolated without that variable. CPython reports
+    isolation via ``sys.prefix != sys.base_prefix`` (and ``sys.real_prefix`` on
+    older virtualenv).
+    """
+    if getattr(sys, "real_prefix", None) is not None:
+        return True
+    return getattr(sys, "base_prefix", sys.prefix) != sys.prefix
+
+
 @register_check(
     id="virtual_env",
     title="Virtual Environment",
@@ -302,15 +315,18 @@ def check_virtual_env(config: DoctorConfig) -> CheckResult:
     """Check if running in a virtual environment."""
     venv = os.environ.get("VIRTUAL_ENV")
     conda_env = os.environ.get("CONDA_DEFAULT_ENV")
-    
-    if venv:
+    if venv or (not conda_env and _interpreter_in_virtualenv()):
+        venv_path = venv or sys.prefix
         return CheckResult(
             id="virtual_env",
             title="Virtual Environment",
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.PASS,
-            message=f"Running in venv: {os.path.basename(venv)}",
-            metadata={"venv_path": venv},
+            message=f"Running in venv: {os.path.basename(venv_path)}",
+            metadata={
+                "venv_path": venv_path,
+                "detected_by": "environment" if venv else "sys.prefix",
+            },
         )
     elif conda_env:
         return CheckResult(
@@ -394,14 +410,23 @@ def check_docker_available(config: DoctorConfig) -> CheckResult:
     if docker_path:
         import subprocess
         try:
+            # Unlike `docker --version`, this asks the service and fails without it.
             result = subprocess.run(
-                ["docker", "--version"],
+                ["docker", "version"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                # Give up before the engine reports a timeout as an error.
+                timeout=min(5, config.timeout * 0.8),
             )
             if result.returncode == 0:
-                version = result.stdout.strip()
+                version = next(
+                    (
+                        line.split(":", 1)[1].strip()
+                        for line in result.stdout.splitlines()
+                        if line.strip().startswith("Version:")
+                    ),
+                    "unknown version",
+                )
                 return CheckResult(
                     id="docker_available",
                     title="Docker",
@@ -429,6 +454,74 @@ def check_docker_available(config: DoctorConfig) -> CheckResult:
             status=CheckStatus.SKIP,
             message="Docker not found (optional)",
         )
+
+
+@register_check(
+    id="sandbox_backends",
+    title="Sandbox Backends",
+    description="Check which sandbox backends are available",
+    category=CheckCategory.ENVIRONMENT,
+    severity=CheckSeverity.LOW,
+)
+def check_sandbox_backends(config: DoctorConfig) -> CheckResult:
+    """Count the available sandbox backends. They are optional, so never fail.
+
+    The probe asks Docker and imports the installed SDKs. It runs on a daemon
+    thread (see ``check_optional_deps``) and stops waiting before the engine
+    would report a timeout as an error.
+    """
+    import threading
+
+    def result(status: CheckStatus, message: str, **extra) -> CheckResult:
+        return CheckResult(
+            id="sandbox_backends",
+            title="Sandbox Backends",
+            category=CheckCategory.ENVIRONMENT,
+            status=status,
+            message=message,
+            severity=CheckSeverity.LOW,
+            **extra,
+        )
+
+    outcome: dict = {}
+
+    def probe() -> None:
+        try:
+            from praisonaiagents.sandbox import SandboxManager
+            from praisonaiagents.sandbox._sandbox_bridge import sandbox_package_available
+
+            if sandbox_package_available():
+                outcome["types"] = SandboxManager().get_available_types()
+            else:
+                outcome["skip"] = "praisonai-sandbox not installed (optional)"
+        except Exception as e:
+            outcome["skip"] = f"Sandbox backends not checked: {type(e).__name__}"
+
+    worker = threading.Thread(target=probe, name="doctor-sandbox", daemon=True)
+    worker.start()
+    worker.join(timeout=config.timeout * 0.8)
+
+    types = outcome.get("types")
+    if types is None:
+        return result(
+            CheckStatus.SKIP,
+            outcome.get("skip", "Sandbox backends not checked: no answer in time"),
+        )
+
+    available = sorted(name for name, info in types.items() if info["available"])
+    return result(
+        CheckStatus.PASS,
+        f"Sandbox backends: {len(available)}/{len(types)} available",
+        metadata={
+            "available": available,
+            "unavailable": sorted(set(types) - set(available)),
+            "hints": {
+                name: "; ".join(info["requires"])
+                for name, info in sorted(types.items())
+                if info["requires"]
+            },
+        },
+    )
 
 
 @register_check(
@@ -736,6 +829,6 @@ def check_model_env_vars(config: DoctorConfig) -> CheckResult:
             title="Model Configuration",
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.PASS,
-            message="Using default model configuration (gpt-4o-mini)",
-            metadata={"default_model": "gpt-4o-mini"},
+            message="Using default model configuration (gpt-6-luna)",
+            metadata={"default_model": "gpt-6-luna"},
         )

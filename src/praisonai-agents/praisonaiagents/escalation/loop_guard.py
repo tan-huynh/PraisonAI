@@ -8,6 +8,7 @@ standard agent.chat() path, extending the existing DoomLoopDetector infrastructu
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Set
 from enum import Enum
+import threading
 import time
 
 from .doom_loop import DoomLoopDetector, DoomLoopConfig
@@ -107,7 +108,8 @@ class LoopGuardConfig:
     mutating_halt_threshold: int = 7
     
     # Time-based limits
-    max_time_per_turn: float = 120.0  # Max seconds per chat turn
+    # Max seconds per chat turn; ExecutionConfig.max_execution_time overrides (0 = no limit there).
+    max_time_per_turn: float = 600.0
     
     # No-progress detection
     no_progress_warn: int = 4
@@ -167,11 +169,25 @@ class LoopGuard:
         self._tool_counts: Dict[str, int] = {}
         self._last_progress_count = 0
         self._last_progress_action_index = 0
+        # Parallel calls share this guard: an allowed check reserves its call until record().
+        self._lock = threading.RLock()
+        self._in_flight: Dict[str, int] = {}
+        self._in_flight_writes: Dict[tuple[str, str], int] = {}
+
+    def __getstate__(self):  # deepcopy/pickle (Agent clone): locks can't be copied
+        return {k: v for k, v in self.__dict__.items() if k != "_lock"}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+        self._in_flight_writes = state.get("_in_flight_writes", {})
         
     def reset_turn(self) -> None:
         """Reset tracking for a new chat turn."""
         self._turn_start_time = time.time()
         self._tool_counts.clear()
+        self._in_flight.clear()
+        self._in_flight_writes.clear()
         # Reset the underlying DoomLoopDetector to clear cross-turn state
         self.detector.start_session()
         self._last_progress_count = 0
@@ -194,7 +210,10 @@ class LoopGuard:
         """
         if not self.config.enabled:
             return
-            
+        with self._lock:
+            self._record(tool_name, args, success, result)
+
+    def _record(self, tool_name: str, args: Dict[str, Any], success: bool, result: Any) -> None:
         # Initialize turn tracking if needed
         if self._turn_start_time is None:
             self.reset_turn()
@@ -220,8 +239,41 @@ class LoopGuard:
         
         # Track per-turn counts
         self._tool_counts[tool_name] = self._tool_counts.get(tool_name, 0) + 1
+        reserved = self._in_flight.get(tool_name, 0)
+        if reserved and not self._is_idempotent_tool(tool_name):
+            key = (tool_name, self.detector._actions[-1].args_hash)
+            matching = self._in_flight_writes.get(key, 0)
+            if not matching:
+                return
+            if matching == 1:
+                del self._in_flight_writes[key]
+            else:
+                self._in_flight_writes[key] = matching - 1
+        if reserved:
+            self._in_flight[tool_name] = reserved - 1
         
     def check(self, tool_name: str, args: Dict[str, Any], is_pre_execution: bool = True) -> LoopGuardDecision:
+        """Check a call; an allowed pre-execution check reserves it (see ``__init__``)."""
+        with self._lock:
+            can_reserve = is_pre_execution and self.config.enabled
+            write_args_hash = None
+            if can_reserve and not self._is_idempotent_tool(tool_name):
+                write_args_hash = self.detector._hash_dict(args)
+            decision = self._check(tool_name, args, is_pre_execution, write_args_hash)
+            if can_reserve and not decision.should_block():
+                self._in_flight[tool_name] = self._in_flight.get(tool_name, 0) + 1
+                if write_args_hash is not None:
+                    key = (tool_name, write_args_hash)
+                    self._in_flight_writes[key] = self._in_flight_writes.get(key, 0) + 1
+            return decision
+
+    def _check(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        is_pre_execution: bool,
+        write_args_hash: Optional[str],
+    ) -> LoopGuardDecision:
         """
         Check if tool execution should be allowed, warned, blocked, or halted.
         
@@ -229,6 +281,7 @@ class LoopGuard:
             tool_name: Name of the tool to execute
             args: Arguments for the tool
             is_pre_execution: True for pre-execution checks, False for post-execution
+            write_args_hash: Arguments fingerprint for a proposed write
             
         Returns:
             LoopGuardDecision with action and message
@@ -255,14 +308,24 @@ class LoopGuard:
             )
             
         # Get current count for this tool
-        current_count = self._tool_counts.get(tool_name, 0)
+        current_count = self._tool_counts.get(tool_name, 0) + self._in_flight.get(tool_name, 0)
         
         # For pre-execution checks, account for the pending execution
         if is_pre_execution:
             current_count += 1
         
         # Check for no-progress patterns first
-        no_progress_decision = self._check_no_progress()
+        # In-flight calls to the tool on a stuck streak will extend it: count them.
+        actions = self.detector._actions
+        pending = 0
+        if is_pre_execution and actions and actions[-1].action_type == tool_name:
+            last = actions[-1]
+            if last.success and write_args_hash is not None:
+                if last.args_hash == write_args_hash:
+                    pending = self._in_flight_writes.get((tool_name, write_args_hash), 0)
+            else:
+                pending = self._in_flight.get(tool_name, 0)
+        no_progress_decision = self._check_no_progress(pending)
         if no_progress_decision and no_progress_decision.action != GuardAction.ALLOW:
             return no_progress_decision
 
@@ -378,7 +441,7 @@ class LoopGuard:
                 message="Tool execution allowed"
             )
             
-    def _check_no_progress(self) -> Optional[LoopGuardDecision]:
+    def _check_no_progress(self, pending: int = 0) -> Optional[LoopGuardDecision]:
         """Check for no-progress patterns.
 
         "No progress" means the agent keeps producing the *same* tool results
@@ -390,6 +453,8 @@ class LoopGuard:
         explicit progress marker, resets the streak.
         """
         stuck_run = self._trailing_identical_result_run()
+        if stuck_run:
+            stuck_run += pending
 
         if stuck_run >= self.config.no_progress_halt:
             return LoopGuardDecision(
@@ -426,12 +491,18 @@ class LoopGuard:
         if last.result_hash is None:
             return 0
 
+        # Successful writes can return the same acknowledgement for different
+        # inputs. Failed writes and read tools still match on repeated results.
+        compare_args = last.success and not self._is_idempotent_tool(last.action_type)
+
         run = 0
         for idx in range(len(actions) - 1, limit - 1, -1):
             action = actions[idx]
             if (
                 action.result_hash == last.result_hash
                 and action.action_type == last.action_type
+                and action.success == last.success
+                and (not compare_args or action.args_hash == last.args_hash)
             ):
                 run += 1
             else:

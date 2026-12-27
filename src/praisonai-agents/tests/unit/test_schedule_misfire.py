@@ -16,6 +16,7 @@ Tests:
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -23,6 +24,9 @@ from praisonaiagents.scheduler.models import Schedule, ScheduleJob
 from praisonaiagents.scheduler.store import FileScheduleStore
 from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
 from praisonaiagents.scheduler.due import scheduled_instant, is_misfire
+
+
+_AFTER_CRON_GRACE = datetime(2026, 1, 5, 12, tzinfo=timezone.utc).timestamp()
 
 
 def _interval_job(name="job", every=60, grace=None, last_run_at=None):
@@ -176,10 +180,11 @@ class TestClaimMisfire:
                 schedule=Schedule(kind="cron", cron_expr="0 7 * * *", tz="UTC"),
                 message="brief",
                 misfire_grace_seconds=600,  # 10 min grace
+                created_at=_AFTER_CRON_GRACE - 4 * 86400,
+                last_run_at=_AFTER_CRON_GRACE - 3 * 86400,
             )
-            job.last_run_at = time.time() - 3 * 86400
             store.add(job)
-            claimed = store.claim_due(time.time(), owner_id="A")
+            claimed = store.claim_due(_AFTER_CRON_GRACE, owner_id="A")
             assert claimed == []
             history = store.get_history(job_id=job.id)
             assert len(history) == 1
@@ -202,10 +207,10 @@ class TestClaimMisfire:
                 misfire_grace_seconds=600,
                 # created far in the past so the first 07:00 slot is already
                 # due; last_run_at left None → never run.
-                created_at=time.time() - 3 * 86400,
+                created_at=_AFTER_CRON_GRACE - 3 * 86400,
             )
             store.add(job)
-            claimed = store.claim_due(time.time(), owner_id="A")
+            claimed = store.claim_due(_AFTER_CRON_GRACE, owner_id="A")
             assert len(claimed) == 1
             # No missed record for a first run.
             assert store.get_history(job_id=job.id) == []
@@ -248,3 +253,40 @@ class TestConfigYamlMisfire:
             reloaded = reopened.get(job.id)
             assert reloaded is not None
             assert reloaded.misfire_grace_seconds == 120
+
+
+@pytest.mark.parametrize("poll_offset", [0, 0.5])
+def test_on_time_cron_occurrence_is_claimed_with_grace(tmp_path, poll_offset):
+    tick = datetime(2026, 1, 5, 12, tzinfo=timezone.utc).timestamp()
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    job = ScheduleJob(
+        name="brief",
+        schedule=Schedule(kind="cron", cron_expr="0 7 * * *", tz="America/New_York"),
+        message="brief",
+        misfire_grace_seconds=60,
+        created_at=tick - 2 * 86400,
+        last_run_at=tick - 86400,
+    )
+    store.add(job)
+    assert scheduled_instant(job, tick + poll_offset) == tick
+    assert [claimed.id for claimed in store.claim_due(tick + poll_offset, owner_id="worker")] == [job.id]
+    assert store.get_history(job_id=job.id) == []
+
+
+def test_cron_poll_during_dst_fold_keeps_recent_slot(tmp_path):
+    tick = datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc).timestamp()
+    now = tick + 1800
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    job = ScheduleJob(
+        name="brief",
+        schedule=Schedule(kind="cron", cron_expr="30 1 * * *", tz="America/New_York"),
+        message="brief",
+        misfire_grace_seconds=3600,
+        created_at=tick - 2 * 86400,
+        last_run_at=tick - 86400,
+    )
+    store.add(job)
+
+    assert scheduled_instant(job, now) == tick
+    assert [claimed.id for claimed in store.claim_due(now, owner_id="worker")] == [job.id]
+    assert store.get_history(job_id=job.id) == []

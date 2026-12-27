@@ -4,6 +4,7 @@ Schedule models for PraisonAI Agents.
 Lightweight dataclasses — no heavy dependencies.
 """
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -23,8 +24,15 @@ def _coerce_optional_float(value: Any) -> Optional[float]:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _idle_threshold(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    seconds = _coerce_optional_float(value)
+    return seconds if seconds is not None and math.isfinite(seconds) and seconds >= 0 else None
 
 
 @dataclass
@@ -96,6 +104,7 @@ class DeliveryTarget:
     session_id: Optional[str] = None
     deliver: str = ""
     continuable: bool = True
+    account: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -108,6 +117,8 @@ class DeliveryTarget:
             d["session_id"] = self.session_id
         if self.deliver:
             d["deliver"] = self.deliver
+        if self.account:
+            d["account"] = self.account
         # Only persist when opting out — the default (True) is implied by
         # absence so existing serialised targets keep behaving unchanged.
         if not self.continuable:
@@ -123,6 +134,7 @@ class DeliveryTarget:
             session_id=d.get("session_id"),
             deliver=d.get("deliver", ""),
             continuable=d.get("continuable", True),
+            account=d.get("account"),
         )
 
     @classmethod
@@ -215,7 +227,7 @@ class RunRecord:
         job_id: ID of the job that was executed.
         job_name: Human-readable name of the job.
         status: Execution status. One of ``"succeeded"``, ``"failed"``,
-                ``"skipped"``, ``"no_change"``, or ``"missed"``. ``"no_change"``
+                ``"skipped"``, ``"no_change"``, ``"missed"`` or ``"abandoned"``. ``"no_change"``
                 is the stateful "monitor mode" outcome — a watched source was
                 unchanged since the last tick, so the model turn was suppressed
                 silently (no tokens, no delivery). It is distinct from
@@ -225,6 +237,8 @@ class RunRecord:
                 the process was down and fell outside the job's
                 ``misfire_grace_seconds`` — it was not run, but is recorded
                 (not silently dropped) so an operator can see the gap.
+                ``"abandoned"`` records a claimed run whose lease expired
+                without completing (crash or restart mid-run).
         result: Agent response text (truncated if very long).
         error: Error message if status is ``"failed"``.
         duration: Wall-clock seconds for execution.
@@ -234,7 +248,7 @@ class RunRecord:
 
     job_id: str
     job_name: str = ""
-    status: Literal["succeeded", "failed", "skipped", "no_change", "missed"] = "succeeded"
+    status: Literal["succeeded", "failed", "skipped", "no_change", "missed", "abandoned"] = "succeeded"
     result: Optional[str] = None
     error: Optional[str] = None
     duration: float = 0.0
@@ -279,6 +293,11 @@ class ScheduleJob:
         agent_id: Optional owning agent.
         session_target: ``"main"`` injects into running session;
                         ``"isolated"`` creates a fresh agent turn.
+        session_id: Optional conversation a ``"main"`` job continues,
+                    independent of ``delivery`` so a silent job can keep
+                    context without a notification channel. Ignored for
+                    ``"isolated"`` jobs; when unset a ``"main"`` job falls
+                    back to the legacy ``delivery.session_id``.
         enabled: Toggle without deleting.
         delete_after_run: Auto-remove after first execution (one-shot).
                           Sugar for ``max_runs=1``; either retires the job.
@@ -296,6 +315,11 @@ class ScheduleJob:
                   to a channel bot (e.g. Telegram chat).
         origin: Optional original delivery target where the job was created
                 (for "origin" token resolution).
+        failure_delivery: Optional separate target for operational notices
+                (failure summaries, recovery notes, quota holds). ``None``
+                (default) falls back to ``delivery``; a ``"none"`` target
+                suppresses them from every channel (run history still records
+                the failure).
         pre_run: Optional cheap, deterministic pre-run gate evaluated before
                  the (expensive) model turn — a shell/python command or a
                  registered gate name. When it reports "nothing to do" the
@@ -417,6 +441,14 @@ class ScheduleJob:
                  clears it on the first run that reaches the model (proof the
                  window reopened). ``None`` (default) keeps today's behaviour,
                  so jobs that never hit a quota wall are unchanged.
+        idle_only: When ``True`` the tick fires only if the target session
+                 (``delivery.session_id``) is idle; otherwise it is recorded
+                 as ``skipped`` with reason ``"session_active"`` (no tokens,
+                 no delivery). Skips consume one scheduled slot, including
+                 for bounded jobs. The executor's ``session_activity`` probe
+                 supplies the activity. Default ``False`` (unchanged).
+        idle_threshold_seconds: Minimum seconds since the last session
+                 activity for ``idle_only``. ``None`` means 60s.
     """
 
     name: str = ""
@@ -434,6 +466,7 @@ class ScheduleJob:
     last_run_at: Optional[float] = None
     delivery: Optional[DeliveryTarget] = None
     origin: Optional[DeliveryTarget] = None
+    failure_delivery: Optional[DeliveryTarget] = None
     pre_run: Optional[str] = None
     condition: Optional[str] = None
     principal: Optional[str] = None
@@ -450,6 +483,29 @@ class ScheduleJob:
     backend: Optional[str] = None
     backend_options: Dict[str, Any] = field(default_factory=dict)
     hold_until: Optional[float] = None
+    idle_only: bool = False
+    idle_threshold_seconds: Optional[float] = None
+    session_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.session_id is not None:
+            if not isinstance(self.session_id, str) or not self.session_id.strip():
+                raise ValueError("session_id must be a non-empty string")
+            self.session_id = self.session_id.strip()
+        if not isinstance(self.idle_only, bool):
+            raise ValueError("idle_only must be a boolean")
+        if self.idle_threshold_seconds is not None:
+            value = _idle_threshold(self.idle_threshold_seconds)
+            if value is None:
+                raise ValueError("idle_threshold_seconds must be finite and nonnegative")
+            self.idle_threshold_seconds = value
+
+    @property
+    def execution_session_id(self) -> Optional[str]:
+        """Conversation continued by a main-session job."""
+        if self.session_target != "main":
+            return None
+        return self.session_id or (self.delivery.session_id if self.delivery else None)
 
     # ── bounded-run retirement ───────────────────────────────────────
 
@@ -460,7 +516,7 @@ class ScheduleJob:
         every claim path so the retire decision is defined once. A job retires
         when it is:
 
-        * a one-shot (``delete_after_run``),
+        * a one-shot (``delete_after_run``) that has fired,
         * at or past its ``max_runs`` budget, or
         * past its ``until`` end instant (when ``now`` is supplied).
 
@@ -478,7 +534,8 @@ class ScheduleJob:
                 ``until`` check is skipped (callers that only ran a job and
                 want the run-count/one-shot decision).
         """
-        if self.delete_after_run:
+        # A one-shot that has not fired yet is waiting, not spent.
+        if self.delete_after_run and self.run_count > 0:
             return True
         if self.max_runs is not None and self.run_count >= self.max_runs:
             return True
@@ -515,6 +572,8 @@ class ScheduleJob:
             "created_at": self.created_at,
             "last_run_at": self.last_run_at,
         }
+        if self.session_id:
+            d["session_id"] = self.session_id
         # Bounded-run stop conditions. Only persist when configured / non-zero
         # so unbounded jobs stay byte-for-byte unchanged and fully backward
         # compatible; ``run_count`` is persisted only once it starts counting.
@@ -528,6 +587,8 @@ class ScheduleJob:
             d["delivery"] = self.delivery.to_dict()
         if self.origin is not None:
             d["origin"] = self.origin.to_dict()
+        if self.failure_delivery is not None:
+            d["failure_delivery"] = self.failure_delivery.to_dict()
         if self.pre_run is not None:
             d["pre_run"] = self.pre_run
         if self.condition is not None:
@@ -580,6 +641,11 @@ class ScheduleJob:
         # survive a restart so a benched job stays parked across processes.
         if self.hold_until is not None:
             d["hold_until"] = self.hold_until
+        # Idle-only gate. Persisted only when enabled so other jobs are unchanged.
+        if self.idle_only:
+            d["idle_only"] = True
+            if self.idle_threshold_seconds is not None:
+                d["idle_threshold_seconds"] = self.idle_threshold_seconds
         # Atomic-claim lease metadata (set dynamically by stores that support
         # ``claim_due``). Persisted so a lease is visible across processes and
         # survives a restart; omitted when no lease is held.
@@ -587,6 +653,11 @@ class ScheduleJob:
         if lease_until:
             d["lease_until"] = lease_until
             d["lease_owner"] = getattr(self, "_lease_owner", None)
+        # Spent job claimed for its final run: 1 = first attempt, 2 = the one
+        # retry after a crashed (abandoned) attempt. Omitted otherwise.
+        retiring = getattr(self, "_retiring", 0)
+        if retiring:
+            d["retiring"] = retiring
         return d
 
     @classmethod
@@ -594,6 +665,7 @@ class ScheduleJob:
         sched_data = d.get("schedule", {})
         delivery_data = d.get("delivery")
         origin_data = d.get("origin")
+        failure_data = d.get("failure_delivery")
         # Accept a bare string for a single upstream (YAML/CLI ergonomics) and
         # normalise to a list; drop empties. ``None`` stays ``None`` (stateless).
         context_from = d.get("context_from")
@@ -603,14 +675,19 @@ class ScheduleJob:
             context_from = [str(r).strip() for r in context_from if str(r).strip()]
             if not context_from:
                 context_from = None
+        session_target = d.get("session_target", "isolated")
+        saved_session_id = d.get("session_id")
+        session_id = saved_session_id.strip() if isinstance(saved_session_id, str) else None
+        invalid_binding = session_target == "main" and saved_session_id is not None and not session_id
         job = cls(
             id=d.get("id", uuid.uuid4().hex[:12]),
             name=d.get("name", ""),
             schedule=Schedule.from_dict(sched_data) if isinstance(sched_data, dict) else Schedule(),
             message=d.get("message", ""),
             agent_id=d.get("agent_id"),
-            session_target=d.get("session_target", "isolated"),
-            enabled=d.get("enabled", True),
+            session_target=session_target,
+            session_id=session_id or None,
+            enabled=False if invalid_binding else d.get("enabled", True),
             delete_after_run=d.get("delete_after_run", False),
             max_runs=d.get("max_runs"),
             run_count=d.get("run_count", 0),
@@ -619,6 +696,10 @@ class ScheduleJob:
             last_run_at=d.get("last_run_at"),
             delivery=DeliveryTarget.from_dict(delivery_data) if isinstance(delivery_data, dict) else None,
             origin=DeliveryTarget.from_dict(origin_data) if isinstance(origin_data, dict) else None,
+            failure_delivery=(
+                DeliveryTarget.from_dict(failure_data)
+                if isinstance(failure_data, dict) else None
+            ),
             pre_run=d.get("pre_run"),
             condition=d.get("condition"),
             principal=d.get("principal"),
@@ -641,8 +722,12 @@ class ScheduleJob:
                 else {}
             ),
             hold_until=d.get("hold_until"),
+            idle_only=str(d.get("idle_only", False)).strip().lower() == "true",
+            # Malformed stored values fall back to the default so other jobs still load.
+            idle_threshold_seconds=_idle_threshold(d.get("idle_threshold_seconds")),
         )
         # Restore atomic-claim lease metadata if present (see ``to_dict``).
         job._lease_until = d.get("lease_until", 0.0) or 0.0
         job._lease_owner = d.get("lease_owner")
+        job._retiring = d.get("retiring", 0) or 0
         return job

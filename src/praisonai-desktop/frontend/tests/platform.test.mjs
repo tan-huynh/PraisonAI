@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -27,7 +28,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 /** What each real webview reports: WKWebView, WebView2, WebKitGTK. */
@@ -66,7 +68,7 @@ async function boot(os, { engineState = 'ready', reason, tail } = {}) {
       w.fetch = async (url) => {
         const u = String(url);
         const body = u.includes('/settings')
-          ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+          ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
               approval_mode: 'ask', approval_timeout: 300 }
           : u.includes('/chats') ? { chats: [] }
           : u.includes('/update') ? { current: '0.1.0', checked: false, message: 'x' }
@@ -85,14 +87,12 @@ async function boot(os, { engineState = 'ready', reason, tail } = {}) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 80; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, engineState === 'ready' ? composerReady
+    : (doc) => doc.querySelector('.setup, .err'));
   return { window, doc: window.document, copied };
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 120));
+const settle = quiet;
 
 test('the page records which platform it is running on', async () => {
   for (const [os, expected] of [['mac', 'mac'], ['win', 'win'], ['linux', 'linux']]) {

@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 # Sub-agent transcripts live *inside* the parent session's own record, under
 # ``SessionData.metadata[AGENT_HISTORY_KEY][agent_key]``.
 AGENT_HISTORY_KEY = "agent_histories"
+# Session state saved by save_state(), on the session record (X-12).
+SESSION_STATE_KEY = "session_state"
 
 # Opt-in restore of sub-agent transcripts written by older versions as separate
 # top-level sessions named ``"{parent}_{name}:{role}"`` *without* parentage
@@ -99,6 +101,8 @@ class Session:
             if agent_url is None:
                 while self._get_session_dir().exists():
                     self.session_id = uuid.uuid4().hex[:16]
+        self._user_named = bool(user_id)
+        self._unowned_checked = set()  # memory types search_memory() looked through for a named user
         self.user_id = user_id or "default_user"
         self.agent_url = agent_url
         self.timeout = timeout
@@ -162,7 +166,12 @@ class Session:
             raise ValueError("Memory operations are not available for remote agent sessions")
         if self._memory is None:
             from ..memory.memory import Memory
-            self._memory = Memory(config=self.memory_config)
+            memory = Memory(config=self.memory_config)
+            if self._user_named:
+                # Direct writes and an agent's recall belong to the user search_memory() is scoped to.
+                # Not set in the config: it would move the store.
+                memory.owner_id = self.user_id
+            self._memory = memory
         return self._memory
 
     @property
@@ -227,6 +236,10 @@ class Session:
             agent_kwargs["knowledge"] = knowledge
 
         agent = AgentClass(**agent_kwargs)
+        # Only names the session to tools: the session saves the history itself.
+        agent._owner_session_id = self.session_id
+        if self._user_named:
+            agent.user_id, agent._user_named = self.user_id, True
         
         agent_key = f"{name}:{role}"
         
@@ -258,7 +271,14 @@ class Session:
             raise ValueError("State operations are not available for remote agent sessions")
             
         self._save_agent_chat_histories()
-        
+
+        # The state goes on the session record, like sub-agent histories: no
+        # embedding call to store a small dict, no dependence on memory tables.
+        update_meta = getattr(self._get_session_store(), "update_session_metadata", None)
+        if callable(update_meta) and update_meta(self.session_id, **{SESSION_STATE_KEY: dict(state_data)}):
+            return
+
+        # Stores without metadata support keep the original memory path.
         state_text = f"Session state: {state_data}"
         self.memory.store_short_term(
             text=state_text,
@@ -282,6 +302,17 @@ class Session:
         """
         if self.is_remote:
             raise ValueError("State operations are not available for remote agent sessions")
+        session_store = self._get_session_store()
+        try:
+            record = session_store.get_session(self.session_id) if hasattr(session_store, "get_session") else None
+            saved = (getattr(record, "metadata", None) or {}).get(SESSION_STATE_KEY)
+        except Exception:  # noqa: BLE001 - an unreadable record falls back to memory below
+            saved = None
+        if isinstance(saved, dict):
+            self._restore_agent_chat_histories()
+            return dict(saved)
+
+        # State saved by older versions lives in short-term memory.
         results = self.memory.search_short_term(
             query="Session state:",
             limit=10
@@ -333,7 +364,9 @@ class Session:
         histories = (getattr(data, "metadata", None) or {}).get(AGENT_HISTORY_KEY)
         if not isinstance(histories, dict):
             return {}
-        return {k: v for k, v in histories.items() if isinstance(v, list) and v}
+        # An empty list is an explicit clear, not a missing transcript. Keep
+        # it so current records override legacy and Memory fallback history.
+        return {k: v for k, v in histories.items() if isinstance(v, list)}
 
     def _merged_agent_histories(self, session_store) -> Dict[str, List[Dict[str, Any]]]:
         """All known sub-agent transcripts: legacy records under current ones.
@@ -478,6 +511,8 @@ class Session:
         # Current-format records win; legacy (tagged / opted-in) ones fill the
         # gaps so a partially-migrated parent still recovers every agent.
         for agent_key, messages in self._merged_agent_histories(session_store).items():
+            if (self._agents.get(agent_key) or {}).get("agent") is not None:
+                continue  # a live agent's history is newer than the stored copy
             self._agents[agent_key] = {"agent": None, "chat_history": messages}
 
         results = self.memory.search_short_term(
@@ -537,7 +572,7 @@ class Session:
             # read and write; if the persisted map matches what we wrote, we win.
             persisted = self._stored_agent_histories(session_store)
             if persisted.get(agent_key) == messages and all(
-                persisted.get(k) == v for k, v in current.items()
+                persisted.get(k) == v for k, v in current.items() if k != agent_key
             ):
                 return True
         logger.warning(
@@ -582,15 +617,10 @@ class Session:
                         for msg in chat_history
                         if isinstance(msg, dict)
                     ]
-                    if not messages:
-                        logging.debug(
-                            f"No chat history to persist for agent {agent_key} "
-                            f"in session {self.session_id}"
-                        )
-                    elif not self._store_agent_history(
+                    if not self._store_agent_history(
                         session_store, agent_key, messages
                     ):
-                        logging.warning(
+                        logger.warning(
                             f"Session store {type(session_store).__name__} cannot "
                             f"persist sub-agent history; chat history for "
                             f"{agent_key} in session {self.session_id} was lost."
@@ -656,9 +686,26 @@ class Session:
         Returns:
             List of memory results
         """
-        if memory_type == "short":
-            return self.memory.search_short_term(query, limit=limit)
-        return self.memory.search_long_term(query, limit=limit)
+        search = self.memory.search_short_term if memory_type == "short" else self.memory.search_long_term
+        found = search(query, limit=limit, user_id=self.user_id)
+        # For a named user the second search only feeds the warning: once per session is enough.
+        if len(found) >= limit or (self._user_named and memory_type in self._unowned_checked):
+            return found
+        # Direct writes of a session without a named user, and older ones, name nobody or
+        # the user in memory_config. Over-fetch: other users' records may rank ahead of them.
+        others = {None, ""}
+        if not self._user_named:
+            others |= {self.memory_config.get("user_id")} - {self.user_id}
+        unowned = [r for r in search(query, limit=limit * 10)
+                   if (r.get("metadata") or {}).get("user_id") in others]
+        if not self._user_named:
+            return (found + unowned)[:limit]
+        self._unowned_checked.add(memory_type)
+        if unowned:
+            logger.warning(
+                "Session %s: %d matching memories name no user, so they are not shown to user %r",
+                self.session_id, len(unowned), self.user_id)
+        return found
 
     def add_knowledge(self, source: str) -> None:
         """
@@ -680,7 +727,9 @@ class Session:
         Returns:
             List of knowledge results
         """
-        return self.knowledge.search(query, agent_id=self.session_id, limit=limit)
+        # Without a named user, the session id alone is the scope.
+        user = {"user_id": self.user_id} if self._user_named else {}
+        return self.knowledge.search(query, agent_id=self.session_id, limit=limit, **user)
 
     def clear_memory(self, memory_type: str = "all") -> None:
         """

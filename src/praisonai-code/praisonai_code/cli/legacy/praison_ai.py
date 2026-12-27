@@ -15,10 +15,12 @@ import shutil
 import subprocess
 import logging
 import importlib
+from functools import cached_property
 
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
 from praisonai_code._logging import configure_cli_logging
+from ..features.capabilities import CAPABILITY_HANDLERS, CapabilitiesHandler, run_capability, split_capability
 from .env_security import (
     _BLOCKED_ENV_KEYS,
     _BLOCKED_ENV_KEYS_UPPER,
@@ -261,8 +263,29 @@ def __getattr__(name):
         return value
     raise AttributeError(name)
 
+
+def _run_acp(acp_args):
+    """Run the ACP handler on ``acp_args`` and exit with its code.
+
+    The handler stays in the praisonai wrapper (its dependency
+    ``praisonai.acp.serve`` lives there), so it is reached through the wrapper
+    bridge, the same pattern the recipe command uses. A missing wrapper prints
+    the install hint and exits non-zero instead of raising.
+    """
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+    try:
+        _acp_mod = import_wrapper_module("praisonai.cli.features.acp")
+    except ImportError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(_acp_mod.run_acp_command(acp_args))
+
+
 class PraisonAI:
-    def __init__(self, agent_file="agents.yaml", framework="", auto=False, init=False, agent_yaml=None, tools=None):
+    def __init__(
+        self, agent_file="agents.yaml", framework="", auto=False, init=False,
+        agent_yaml=None, tools=None, *, _lazy_config_list=False,
+    ):
         """
         Initialize the PraisonAI object with default parameters.
         """
@@ -277,10 +300,9 @@ class PraisonAI:
             _ensure_telemetry_defaults()
         self.agent_yaml = agent_yaml
         self._interactive_mode = False  # Flag for interactive TUI mode
-        # Create config_list with AutoGen compatibility
-        # Resolve LLM endpoint configuration from environment variables
-        from praisonai_code.llm.config import build_config_list
-        self.config_list = build_config_list()
+        if not _lazy_config_list:
+            # Legacy callers get a snapshot of the constructor's environment.
+            _ = self.config_list
         self.agent_file = agent_file
         self.framework = framework
         
@@ -295,6 +317,13 @@ class PraisonAI:
         self.auto = auto
         self.init = init
         self.tools = tools or []  # Store tool class names as a list
+
+    @cached_property
+    def config_list(self):
+        """Resolve the AutoGen-style config used by framework and YAML runs."""
+        from praisonai_code.llm.config import build_config_list
+
+        return build_config_list()
 
     def run(self):
         """
@@ -351,14 +380,38 @@ class PraisonAI:
         initializes the necessary attributes, and then calls the appropriate methods based on the
         provided arguments.
         """
+        # A modern ``run`` in this process reads its rules before the .env counts.
+        if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+            _permissions = sys.modules.get("praisonaiagents.permissions.user_rules")
+            getattr(_permissions, "get_user_permissions", dict)()
+
         # Load environment variables from .env file
         _load_env_once()
+
+        # These verbs own --model, --output and the like. The parser below has
+        # options with the same names and would take them. A program that uses this
+        # class as a library has its own argv, which is never read as a command
+        # (see parse_args).
+        capability = split_capability(sys.argv[1:]) if "praisonai" in sys.argv[0] else None
+        if capability:
+            try:
+                sys.exit(run_capability(*capability))
+            except ImportError as e:
+                print(f"ERROR: {e}")
+                sys.exit(1)
 
         # Bind optional-dependency availability flags into module globals so the
         # bare-name references used throughout command handling resolve. This is
         # deferred to command execution to keep plain `import` cheap.
         _ensure_availability_flags()
 
+        # Without effect inside a command that applied the config plus its flags.
+        from ..features._approval_bridge import user_permissions_for_call
+        with user_permissions_for_call():
+            return self._main()
+
+    def _main(self):
+        """Parse the arguments and run the command; ``main`` prepares the process."""
         # Warning filters now installed via Typer callback for CLI-only usage
         
         # Telemetry defaults now handled in PraisonAI.__init__ with Langfuse awareness
@@ -377,7 +430,7 @@ class PraisonAI:
         
         # Preserve project session flags set by ``praison run`` before parse_args()
         if preserved_args and getattr(preserved_args, 'cli_project_sessions', False):
-            for attr in ('auto_save', 'resume_session', 'cli_project_sessions'):
+            for attr in ('auto_save', 'resume_session', 'declared_session', 'cli_project_sessions'):
                 if hasattr(preserved_args, attr):
                     setattr(args, attr, getattr(preserved_args, attr))
 
@@ -390,8 +443,10 @@ class PraisonAI:
         if preserved_args:
             for attr in (
                 'approval',
+                'approval_implied',
                 'approve_all_tools',
                 'approval_timeout',
+                'permissions_config',
                 'output',
                 'max_tokens',
                 '_max_tokens_explicit',
@@ -443,7 +498,10 @@ class PraisonAI:
             
             # Handle schedule command
             if args.command == "schedule":
-                from ..features.agent_scheduler import AgentSchedulerHandler
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                AgentSchedulerHandler = import_wrapper_module(
+                    'praisonai.cli.features.agent_scheduler'
+                ).AgentSchedulerHandler
                 # Check for subcommands (start, list, stop, logs, restart)
                 subcommand = unknown_args[0] if unknown_args and not unknown_args[0].startswith('-') else None
                 
@@ -663,7 +721,7 @@ class PraisonAI:
                 _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
             except ImportError:
                 print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                print('Install with: pip install "praisonai[ui]"')
+                print('Install with: pip install "praisonai\\[ui]"')
                 sys.exit(1)
             return
 
@@ -672,15 +730,21 @@ class PraisonAI:
             call_available = importlib.util.find_spec("praisonai.api.call") is not None
             if not call_available:
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 return
             _get_call_module().main(_build_call_args(args))
             return
 
         if args.command == 'train':
+            if 'init' in sys.argv:
+                # `train init` installs the training environment, so it must run
+                # before the dependency check that exists to point people at it.
+                _get_setup_conda_env_main()()
+                print("All packages installed")
+                return
             if not TRAIN_AVAILABLE:
                 print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                print("\npip install \"praisonai[train]\"")
+                print("\npip install \"praisonai\\[train]\"")
                 print("Or run: praisonai train init\n")
                 sys.exit(1)
             config_yaml_destination = os.path.join(os.getcwd(), 'config.yaml')
@@ -716,12 +780,11 @@ class PraisonAI:
                 config["huggingface_save"] = "true"
             if args.ollama:
                 config["ollama_save"] = "true"
-
-            if 'init' in sys.argv:
-                setup_conda_main = _get_setup_conda_env_main()
-                setup_conda_main()
-                print("All packages installed")
-                return
+            if args.hf or args.ollama:
+                # The trainer subprocess reads config.yaml, not this dict:
+                # publishing asked for on the command line must be in the file.
+                with open('config.yaml', 'w') as f:
+                    yaml.dump(config, f, default_flow_style=False, indent=2)
 
             # Check if conda is available and environment exists
             conda_available = True
@@ -888,29 +951,31 @@ class PraisonAI:
             except Exception:
                 pass  # Continue even if flow display fails
             
-            # Initialize trace variables for cleanup
-            trace_writer = None
-            trace_emitter = None
-            trace_emitter_token = None
-            
-            # Get save flag for replay trace
-            save_replay = getattr(args, 'save', False)
-            
-            # Initialize replay trace writer if --save flag is set
+            # Replay trace: --save, or ``save_replay: true`` in the YAML. Recording
+            # lives in the wrapper (praisonai.replay.record); reach it through the
+            # bridge so a standalone praisonai-code install still runs, untraced.
+            import contextlib
             import uuid
+            from praisonai_code._wrapper_bridge import optional_wrapper_attr
+
             run_id = f"run-{uuid.uuid4().hex[:12]}"
+            save_replay = getattr(args, 'save', False)
+            if not save_replay:
+                yaml_wants_replay = optional_wrapper_attr('praisonai.replay.yaml_run', 'yaml_wants_replay')
+                if yaml_wants_replay is not None:
+                    save_replay = yaml_wants_replay(self.agent_file, self.agent_yaml)
+
+            replay_stack = contextlib.ExitStack()
+            recording = None
             if save_replay:
                 try:
-                    from praisonai_code._wrapper_bridge import import_wrapper_module
-                    _mod = import_wrapper_module('praisonai.replay')
-                    ContextTraceWriter = getattr(_mod, 'ContextTraceWriter')
-                    from praisonaiagents.trace.context_events import ContextTraceEmitter, set_context_emitter
-                    
-                    trace_writer = ContextTraceWriter(session_id=run_id)
-                    trace_emitter = ContextTraceEmitter(sink=trace_writer, session_id=run_id)
-                    # Set as global emitter so agents can access it
-                    trace_emitter_token = set_context_emitter(trace_emitter)
-                    trace_emitter.session_start({"agents_file": self.agent_file, "run_id": run_id})
+                    record = optional_wrapper_attr('praisonai.replay', 'record')
+                    if record is None:
+                        raise ImportError("praisonai.replay is not installed")
+                    meta = {"agents_file": self.agent_file, "run_id": run_id}
+                    if self.agent_file and os.path.isfile(self.agent_file):
+                        meta["yaml_path"] = os.path.abspath(self.agent_file)
+                    recording = replay_stack.enter_context(record(run_id, meta=meta))
                     print(f"[cyan]📝 Replay trace enabled: {run_id}[/cyan]")
                 except ImportError as e:
                     import logging
@@ -918,8 +983,8 @@ class PraisonAI:
                 except Exception as e:
                     import logging
                     logging.warning(f"Failed to initialize trace writer: {e}")
-            
-            try:
+
+            with replay_stack:
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity 
                 cli_config = self._extract_cli_config_for_yaml()
@@ -933,29 +998,9 @@ class PraisonAI:
                 ) as agents_generator:
                     result = agents_generator.generate_crew_and_kickoff()
                 print(result)
-                
-                # Close trace writer on success
-                if trace_emitter:
-                    trace_emitter.session_end()
-                    print(f"[cyan]📝 Replay trace saved: {run_id}[/cyan]")
-                if trace_writer:
-                    trace_writer.close()
-                # Reset global emitter
-                if trace_emitter_token:
-                    from praisonaiagents.trace.context_events import reset_context_emitter
-                    reset_context_emitter(trace_emitter_token)
-                
-                return result
-            except Exception as e:
-                # Cleanup trace on error
-                if trace_emitter:
-                    trace_emitter.session_end()
-                if trace_writer:
-                    trace_writer.close()
-                if trace_emitter_token:
-                    from praisonaiagents.trace.context_events import reset_context_emitter
-                    reset_context_emitter(trace_emitter_token)
-                raise
+            if recording is not None:
+                print(f"[cyan]📝 Replay trace saved: {run_id}[/cyan]")
+            return result
 
     def parse_args(self):
         """
@@ -1007,6 +1052,17 @@ class PraisonAI:
             default_args.no_rules = False
             return default_args
         
+        # ACP parses its own flags, and two of them collide with legacy ones:
+        # `--model` would be consumed by this parser (the handler would start on
+        # its default model) and `--resume --last` is rejected outright because
+        # the legacy `--resume` requires a value. The documented invocation puts
+        # the verb first (`praisonai acp ...`, `praisonai-code acp ...`), so that
+        # shape is dispatched here with its arguments exactly as typed, before
+        # the parser runs. Any other shape keeps the legacy parse and reaches
+        # ACP below with the arguments the parser did not consume.
+        if not in_test_env and sys.argv[1:2] == ["acp"]:
+            _run_acp(sys.argv[2:])
+
         from praisonai_code._wrapper_bridge import import_wrapper_module
         _ab = import_wrapper_module("praisonai.cli.legacy.dispatch.argparse_builder")
         args, unknown_args, special_commands = _ab.build_argument_parser(in_test_env)
@@ -1038,11 +1094,12 @@ class PraisonAI:
             sys.exit(0)
 
         # Handle ACP command - Agent Client Protocol server for IDE integration
+        # The verb-first shape was dispatched before the parse; this catches the
+        # shapes it did not cover and forwards the arguments the legacy parser
+        # left unconsumed (the same tail the branch has always used).
         if args.command == 'acp':
-            from ..features.acp import run_acp_command
-            exit_code = run_acp_command(unknown_args)
-            sys.exit(exit_code)
-        
+            _run_acp(unknown_args)
+
         # Handle debug command - Debug and test interactive flows
         if args.command == 'debug':
             from ..features.debug import run_debug_command
@@ -1078,7 +1135,7 @@ class PraisonAI:
             import importlib.util
             if not importlib.util.find_spec("praisonai.api.call"):
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 sys.exit(1)
             
             call_args = _build_call_args(args)
@@ -1109,14 +1166,18 @@ class PraisonAI:
                     _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
                 except ImportError:
                     print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                    print('Install with: pip install "praisonai[ui]"')
+                    print('Install with: pip install "praisonai\\[ui]"')
                     sys.exit(1)
                 sys.exit(0)
 
             elif args.command == 'train':
+                if 'init' in sys.argv:
+                    _get_setup_conda_env_main()()
+                    print("All packages installed")
+                    sys.exit(0)
                 if not TRAIN_AVAILABLE:
                     print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                    print("\npip install \"praisonai[train]\"")
+                    print("\npip install \"praisonai\\[train]\"")
                     print("Or run: praisonai train init\n")
                     sys.exit(1)
                 package_root = os.path.dirname(os.path.abspath(__file__))
@@ -1159,7 +1220,7 @@ class PraisonAI:
                 if not research_query:
                     print("[red]ERROR: Research query is required[/red]")
                     print("Usage: praisonai research \"Your research query\"")
-                    print("       praisonai research --model deep-research-pro \"Your query\"")
+                    print("       praisonai research --model gpt-5.6-sol \"Your query\"")
                     sys.exit(1)
                 
                 research_model = getattr(args, 'model', None)
@@ -1334,8 +1395,9 @@ class PraisonAI:
             
             elif args.command == 'templates':
                 # Templates command - manage and run templates/recipes
-                from ..features.templates import handle_templates_command
-                exit_code = handle_templates_command(unknown_args)
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                _templates_mod = import_wrapper_module('praisonai.cli.features.templates')
+                exit_code = _templates_mod.handle_templates_command(unknown_args)
                 sys.exit(exit_code)
             
             elif args.command == 'recipe':
@@ -1405,26 +1467,11 @@ class PraisonAI:
                         or os.path.exists(first)
                     )
                 )
-                if is_yaml_target and os.environ.get("PRAISONAI_IN_MODERN_RUN"):
-                    # We are already *inside* a modern ``run`` invocation
-                    # (``commands/run.py`` delegated the YAML to this legacy
-                    # executor). Re-dispatching to ``run_app`` would re-enter the
-                    # same Typer app and recurse forever ("maximum recursion depth
-                    # exceeded", issue #5597). Execute the YAML directly instead:
-                    # set it as the agent file and fall through to the normal
-                    # legacy execution path below.
-                    #
-                    # Prefer the constructor-provided ``agent_file`` over the
-                    # relative ``sys.argv`` token: the modern runner resolves the
-                    # target to an absolute path *before* a ``--worktree`` chdir
-                    # and passes it here (``self.agent_file`` is still pristine at
-                    # this point), so an untracked/ignored YAML absent from the
-                    # fresh worktree still loads. Fall back to ``first`` only when
-                    # no explicit path was supplied (default ``agents.yaml``
-                    # sentinel from ``__init__``).
-                    if self.agent_file and self.agent_file != "agents.yaml":
-                        pass  # keep the resolved constructor path
-                    else:
+                if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+                    # The modern YAML runner already selected the agent file.
+                    # Its flags may precede the path in unknown_args, and the
+                    # original relative path may be absent in a Git worktree.
+                    if is_yaml_target and self.agent_file == "agents.yaml":
                         self.agent_file = first
                     args.command = None
                 elif is_yaml_target:
@@ -1557,47 +1604,19 @@ class PraisonAI:
                 sys.exit(0)
             
             # Capabilities CLI commands
-            elif args.command in ['audio', 'embed', 'embedding', 'images', 'moderate', 'files', 'batches', 
-                                  'vector-stores', 'rerank', 'ocr', 'assistants', 'fine-tuning',
-                                  'completions', 'messages', 'guardrails', 'rag', 'videos',
-                                  'a2a', 'containers', 'passthrough', 'responses', 'search',
-                                  'realtime-api']:
-                from ..features.capabilities import CapabilitiesHandler
-                
-                cmd_map = {
-                    'audio': CapabilitiesHandler.handle_audio,
-                    'embed': CapabilitiesHandler.handle_embed,
-                    'embedding': CapabilitiesHandler.handle_embed,  # Alias for embed
-                    'images': CapabilitiesHandler.handle_images,
-                    'moderate': CapabilitiesHandler.handle_moderate,
-                    'files': CapabilitiesHandler.handle_files,
-                    'batches': CapabilitiesHandler.handle_batches,
-                    'vector-stores': CapabilitiesHandler.handle_vector_stores,
-                    'rerank': CapabilitiesHandler.handle_rerank,
-                    'ocr': CapabilitiesHandler.handle_ocr,
-                    'assistants': CapabilitiesHandler.handle_assistants,
-                    'fine-tuning': CapabilitiesHandler.handle_fine_tuning,
-                    'completions': CapabilitiesHandler.handle_completions,
-                    'messages': CapabilitiesHandler.handle_messages,
-                    'guardrails': CapabilitiesHandler.handle_guardrails,
-                    'rag': CapabilitiesHandler.handle_rag,
-                    'videos': CapabilitiesHandler.handle_videos,
-                    'a2a': CapabilitiesHandler.handle_a2a,
-                    'containers': CapabilitiesHandler.handle_containers,
-                    'passthrough': CapabilitiesHandler.handle_passthrough,
-                    'responses': CapabilitiesHandler.handle_responses,
-                    'search': CapabilitiesHandler.handle_search,
-                    'realtime-api': CapabilitiesHandler.handle_realtime,
-                }
-                
-                handler = cmd_map.get(args.command)
-                if handler:
-                    try:
-                        exit_code = handler(args, unknown_args)
-                    except ImportError as e:
-                        print(f"ERROR: {e}")
-                        sys.exit(1)
-                    sys.exit(exit_code if exit_code else 0)
+            elif args.command in CAPABILITY_HANDLERS:
+                # Reached when --model stands before the command. The main parser took
+                # the value, so the command would silently use its default model. Put it
+                # back before the first option: ahead of a "--", and of a "-m", which wins.
+                if args.model and args.command in CapabilitiesHandler.MODEL_COMMANDS:
+                    at = next((i for i, arg in enumerate(unknown_args) if arg.startswith("-")),
+                              len(unknown_args))
+                    unknown_args = [*unknown_args[:at], f"--model={args.model}", *unknown_args[at:]]
+                try:
+                    sys.exit(run_capability(args.command, unknown_args))
+                except ImportError as e:
+                    print(f"ERROR: {e}")
+                    sys.exit(1)
             
             elif args.command == 'doctor':
                 # Doctor command - comprehensive health checks and diagnostics
@@ -1624,7 +1643,7 @@ class PraisonAI:
             
             
             elif args.command == 'claw':
-                # Claw command - 🦞 PraisonAI Dashboard (full UI)
+                # Deprecated alias of `praisonai dashboard` (prints a notice)
                 # Routes to Typer CLI for claw command (launches AIUI dashboard)
                 from ..app import app as typer_app, register_commands
                 register_commands()
@@ -1695,9 +1714,8 @@ class PraisonAI:
             
             elif args.command == 'wizard':
                 # Wizard command - interactive project setup
-                from ..features.wizard import handle_wizard_command
-                exit_code = handle_wizard_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.wizard import OnboardingWizard
+                sys.exit(0 if OnboardingWizard().run() else 1)
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats
@@ -1731,11 +1749,11 @@ class PraisonAI:
                 if not list_framework_choices():
                     print("[red]ERROR: No framework adapter is installed.[/red]")
                     print("\npip install praisonaiagents  # native PraisonAI")
-                    print("pip install \"praisonai-frameworks[crewai]\"  # CrewAI")
-                    print("pip install \"praisonai-frameworks[autogen]\"  # AutoGen")
-                    print("pip install \"praisonai-frameworks[openai-agents]\"  # OpenAI Agents SDK")
-                    print("pip install \"praisonai-frameworks[agno]\"  # Agno")
-                    print("pip install \"praisonai-frameworks[google-adk]\"  # Google ADK\n")
+                    print("pip install \"praisonai-frameworks\\[crewai]\"  # CrewAI")
+                    print("pip install \"praisonai-frameworks\\[autogen]\"  # AutoGen")
+                    print("pip install \"praisonai-frameworks\\[openai-agents]\"  # OpenAI Agents SDK")
+                    print("pip install \"praisonai-frameworks\\[agno]\"  # Agno")
+                    print("pip install \"praisonai-frameworks\\[google-adk]\"  # Google ADK\n")
                     sys.exit(1)
             except ImportError:
                 if not CREWAI_AVAILABLE and not AUTOGEN_AVAILABLE and not PRAISONAI_AVAILABLE:
@@ -1969,11 +1987,13 @@ class PraisonAI:
 
         When the budget is hit this prints a single-line actionable error
         message and exits with code 1 instead of leaking a raw traceback.
-        Any other exception is re-raised unchanged.
+        Any other exception is re-raised unchanged. A turn that a limit or a
+        cancel cut raises ``InterruptedError`` on every model route.
         """
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
         from praisonaiagents.errors import BudgetExceededError
         try:
-            return getattr(agent, method_name)(*args, **kwargs)
+            return chat_or_raise_if_cut(agent, *args, _method=method_name, **kwargs)
         except BudgetExceededError as e:
             from rich import print as rich_print
             rich_print(
@@ -1994,6 +2014,10 @@ class PraisonAI:
             return {}
             
         cli_config = {}
+
+        # Extract --model so it overrides a YAML top-level ``llm``
+        if getattr(self.args, 'model', None):
+            cli_config['model'] = self.args.model
         
         # Extract --trust flag
         if getattr(self.args, 'trust', False):
@@ -2003,23 +2027,27 @@ class PraisonAI:
         tool_timeout = getattr(self.args, 'tool_timeout', None)
         if tool_timeout is not None:
             cli_config['tool_timeout'] = tool_timeout
+            if getattr(self.args, '_tool_timeout_explicit', False):
+                cli_config['_tool_timeout_explicit'] = True
         
-        # Extract --tool-retry-* flags for retry policy
-        retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)
-        retry_delay = getattr(self.args, 'tool_retry_delay', 1000)
-        retry_backoff = getattr(self.args, 'tool_retry_backoff', 2.0)
-        retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
-        retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
-        
-        if retry_attempts > 1:  # Only create retry policy if retries are enabled
-            from praisonaiagents.tools.retry import RetryPolicy
-            cli_config['tool_retry_policy'] = RetryPolicy(
-                max_attempts=retry_attempts,
-                initial_delay_ms=retry_delay,
-                backoff_factor=retry_backoff,
-                retry_on=retry_on
-            )
-            
+        # Extract --tool-retry-* flags: only those the user passed, in the YAML
+        # spelling, so that a default never replaces an agent's own policy.
+        # Args without the parser's marker: a value other than the default counts.
+        explicit = getattr(self.args, '_tool_retry_explicit', None)
+        retry_policy = {}
+        for flag, field, default, convert in (
+            ('tool_retry_attempts', 'max_attempts', 3, lambda n: max(1, n)),
+            ('tool_retry_delay', 'delay', 1000, lambda ms: ms / 1000.0),
+            ('tool_retry_backoff', 'backoff_factor', 2.0, float),
+            ('tool_retry_on', 'retry_on', "timeout,rate_limit,connection_error",
+             lambda names: [name.strip() for name in names.split(',') if name.strip()]),
+        ):
+            value = getattr(self.args, flag, default)
+            if (value != default) if explicit is None else (flag in explicit):
+                retry_policy[field] = convert(value)
+        if retry_policy:
+            cli_config['tool_retry_policy'] = retry_policy
+
         # Extract --planning-tools flag
         planning_tools = getattr(self.args, 'planning_tools', None)
         if planning_tools:
@@ -2055,6 +2083,8 @@ class PraisonAI:
         approval = getattr(self.args, 'approval', None)
         if approval is not None:
             cli_config['approval'] = approval
+            if getattr(self.args, 'approval_implied', False) is True:
+                cli_config['approval_implied'] = True
             
         approve_all_tools = getattr(self.args, 'approve_all_tools', None)
         if approve_all_tools is not None:
@@ -2063,6 +2093,9 @@ class PraisonAI:
         approval_timeout = getattr(self.args, 'approval_timeout', None)
         if approval_timeout is not None:
             cli_config['approval_timeout'] = approval_timeout
+        permissions_config = getattr(self.args, 'permissions_config', None)
+        if permissions_config:
+            cli_config['permissions_config'] = permissions_config
             
         # Extract streaming configuration for YAML CLI parity
         stream = getattr(self.args, 'stream', False)
@@ -2071,6 +2104,12 @@ class PraisonAI:
             cli_config['stream'] = stream or stream_metrics
             if stream_metrics:
                 cli_config['stream_metrics'] = True
+
+        # Extract --metrics / --metrics-json so YAML team runs report usage
+        if getattr(self.args, 'metrics', False):
+            cli_config['metrics'] = True
+        if getattr(self.args, 'metrics_json', False):
+            cli_config['metrics_json'] = True
 
         output_mode = getattr(self.args, 'output', None)
         if output_mode is None:
@@ -2126,6 +2165,8 @@ class PraisonAI:
             # continuity as single-agent prompt runs.
             if resume_session:
                 cli_config['resume_session'] = resume_session
+                if getattr(self.args, 'declared_session', False):
+                    cli_config['declared_session'] = True
             if auto_save:
                 cli_config['auto_save'] = auto_save
             
@@ -2241,6 +2282,9 @@ class PraisonAI:
         """
         import yaml
         from praisonaiagents import Agent, AgentTeam
+        from ..features._approval_bridge import attach_file_permissions, mark_served_to_others
+
+        mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
         
         # Determine the YAML file path
         yaml_file = None
@@ -2267,7 +2311,8 @@ class PraisonAI:
         print(f"📄 Loading workflow from: {yaml_file}")
         
         # Load YAML file
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             config = yaml.safe_load(f)
         
         # Extract agents
@@ -2283,8 +2328,9 @@ class PraisonAI:
                     goal=agent_config.get('goal', ''),
                     backstory=agent_config.get('backstory', ''),
                     instructions=agent_config.get('instructions', ''),
-                    llm=agent_config.get('llm', 'gpt-4o-mini'), output="minimal"
+                    llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
+                attach_file_permissions(agent, agent_config, config)
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)
                 print(f"  ✓ Loaded agent: {agent.name}")
@@ -2445,6 +2491,8 @@ class PraisonAI:
         # directly rather than through main().
         _ensure_availability_flags()
         if GRADIO_AVAILABLE:
+            from ..features._approval_bridge import mark_served_to_others
+            mark_served_to_others()
             # Lazy import gradio only when needed
             gr = _get_gradio()
             
@@ -2504,7 +2552,7 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai[ui]\"' to use the agents dashboard.")
+            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module

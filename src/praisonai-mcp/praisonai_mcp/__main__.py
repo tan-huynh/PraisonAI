@@ -28,7 +28,17 @@ def main(argv: list[str] | None = None) -> None:
     if args[0] in _HOST_COMMANDS:
         from praisonai_mcp.mcp_server.cli import handle_mcp_command
 
+        if args[0] in ("serve", "serve-recipe"):  # these build agents
+            from praisonai_mcp._code_bridge import user_permissions
+
+            with user_permissions():
+                raise SystemExit(handle_mcp_command(args))
         raise SystemExit(handle_mcp_command(args))
+    if args[0] == "connect":
+        from praisonai_mcp.cli.commands.connect import app as connect_app
+
+        connect_app(args=args[1:], prog_name="praisonai-mcp connect")
+        return
     from praisonai_mcp.cli.app import app
 
     app(args=args, prog_name="praisonai-mcp")

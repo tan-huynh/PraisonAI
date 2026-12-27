@@ -20,8 +20,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_MODELS = [
-    {"id": "openai/sora-2", "label": "OpenAI Sora 2", "provider": "openai"},
-    {"id": "openai/sora-2-pro", "label": "OpenAI Sora 2 Pro", "provider": "openai"},
     {
         "id": "gemini/veo-3.1-generate-preview",
         "label": "Gemini Veo 3.1",
@@ -49,8 +47,6 @@ IMAGE_MODELS = [
         "label": "GPT-Image 2.5 Flare (alias)",
         "provider": "openai",
     },
-    {"id": "openai/dall-e-3", "label": "DALL·E 3", "provider": "openai"},
-    {"id": "openai/dall-e-2", "label": "DALL·E 2", "provider": "openai"},
 ]
 
 # Billing note shown in API + UI: frequent Flare calls burn through prepaid credit fast.
@@ -251,7 +247,7 @@ class StudioManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self._log = log_fn or (lambda _msg: None)
         self._lock = threading.Lock()
-        self._project_lock = threading.Lock()
+        self._project_lock = threading.RLock()
         self._jobs: Dict[str, StudioJob] = {}
         self._active = 0
 
@@ -270,7 +266,8 @@ class StudioManager:
         out: List[Dict[str, Any]] = []
         for path in sorted(self.root.glob("*/project.json")):
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                with self._project_lock:
+                    data = json.loads(path.read_text(encoding="utf-8"))
                 out.append(
                     {
                         "id": data["id"],
@@ -292,14 +289,16 @@ class StudioManager:
 
     def _load_project(self, project_id: str) -> Dict[str, Any]:
         path = self._project_dir(project_id) / "project.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+        with self._project_lock:
+            return json.loads(path.read_text(encoding="utf-8"))
 
     def _save_project(self, project: Dict[str, Any]) -> None:
         project["updated_at"] = _now()
         path = self._project_dir(project["id"]) / "project.json"
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_text(json.dumps(project, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        with self._project_lock:
+            tmp.write_text(json.dumps(project, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
 
     def _append_assets(
         self,
@@ -630,10 +629,8 @@ def credential_hints() -> Dict[str, Any]:
         "openai": {
             "env": ["OPENAI_API_KEY"],
             "models": [
-                "openai/sora-2",
-                "openai/sora-2-pro",
                 DEFAULT_IMAGE_MODEL,
-                "openai/dall-e-3",
+                "openai/gpt-image-2.5-flare",
             ],
             "url": "https://platform.openai.com/api-keys",
             "billing_note": IMAGE_COST_NOTICE,

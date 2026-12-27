@@ -15,8 +15,10 @@ from pathlib import Path
 
 from .._logging import get_logger
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
+from ..utils.text_file import read_text
 
 logger = get_logger(__name__)
 
@@ -75,6 +77,8 @@ class YAMLWorkflowParser:
         self.tool_registry = tool_registry or {}
         self._agents: Dict[str, Agent] = {}
         self._callbacks: Dict[str, Callable] = {}
+        self._mcp_server_specs: Dict[str, Dict[str, Any]] = {}
+        self._mcp_clients: Dict[str, Any] = {}
     
     def parse_file(self, file_path: Union[str, Path], extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -91,10 +95,7 @@ class YAMLWorkflowParser:
         if not file_path.exists():
             raise FileNotFoundError(f"Workflow file not found: {file_path}")
         
-        with open(file_path, 'r') as f:
-            yaml_content = f.read()
-        
-        return self.parse_string(yaml_content, extra_vars=extra_vars)
+        return self.parse_string(read_text(file_path), extra_vars=extra_vars)
     
     def parse_string(self, yaml_content: str, extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -222,7 +223,7 @@ class YAMLWorkflowParser:
                     for field in ['expected_output', 'context', 'output_file', 
                                   'output_json', 'create_directory', 'callback',
                                   'async_execution', 'guardrail', 'max_retries',
-                                  'skip_on_failure', 'retry_delay']:
+                                  'skip_on_failure', 'retry_delay', 'on_error']:
                         if field in task_config:
                             step[field] = task_config[field]
                     
@@ -240,6 +241,9 @@ class YAMLWorkflowParser:
         Returns:
             Workflow object
         """
+        from ..config.trust import check_file_model_addresses
+        check_file_model_addresses(data)
+
         # Extract workflow metadata
         name = data.get('name', 'Unnamed Workflow')
         description = data.get('description', '')
@@ -281,12 +285,23 @@ class YAMLWorkflowParser:
                 topic_value = substitute_variables(str(topic_value), variables)
             variables['topic'] = topic_value
         
+        # Parse top-level MCP server specs (``mcp_servers:`` or ``mcp:`` alias)
+        # before building agents so agent ``tools:`` lists can reference them.
+        self._mcp_server_specs = self._parse_mcp_servers(data)
+        self._mcp_clients = {}
+
         # Parse agents - support both 'agents' and 'roles' keys for backward compatibility
         agents_data = data.get('agents', {})
         if not agents_data and 'roles' in data:
             # Convert roles format to agents format
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
+        from ..permissions.manager import attach_file_permissions, combine_file_permissions
+        including = getattr(self, "_including_permissions", None)
+        if including:  # rules of the file that includes this one
+            data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
+        for agent_id, agent in self._agents.items():
+            attach_file_permissions(agent, agents_data[agent_id], {'permissions': data.get('permissions')})
         
         # Parse callbacks
         callbacks_data = data.get('callbacks', {})
@@ -342,6 +357,8 @@ class YAMLWorkflowParser:
             try:
                 from ..context.models import ContextConfig
                 context_value = ContextConfig(**normalized_config)
+            except ValueError:
+                raise
             except Exception:
                 # Fallback: just enable with True if ContextConfig fails
                 context_value = True
@@ -407,6 +424,12 @@ class YAMLWorkflowParser:
         
         # Store approved tools for auto-approval during workflow execution
         workflow.approve_tools = approve_tools
+        # Rules for the agents that action-only steps build while running
+        workflow._file_permissions = data.get('permissions')
+        # ``approval`` blocks for the host, which resolves the backends they name
+        workflow._file_approvals = [
+            (agent, agents_data[agent_id].get('approval')) for agent_id, agent in self._agents.items()
+        ]
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided
@@ -454,7 +477,7 @@ class YAMLWorkflowParser:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model', DEFAULT_MODEL)
                 else:
                     agent['llm'] = llm_config
             
@@ -473,7 +496,16 @@ class YAMLWorkflowParser:
             
             if 'reasoning' in role_config:
                 agent['reasoning'] = role_config['reasoning']
-            
+
+            if isinstance(role_config.get('execution'), dict):
+                agent['execution'] = role_config['execution']
+
+            for key in ('approval', 'permissions'):
+                if key in role_config:
+                    agent[key] = role_config[key]
+            if 'tool_timeout' in role_config:
+                agent['tool_timeout'] = role_config['tool_timeout']
+
             agents[role_id] = agent
         
         return agents
@@ -591,13 +623,25 @@ class YAMLWorkflowParser:
             # so we don't override the Agent's own caching default.
             if cache is False:
                 agent_kwargs['caching'] = False
-            _execution: Dict[str, Any] = {}
+            # An agent-level `execution:` mapping passes straight through to
+            # ExecutionConfig (e.g. max_budget, on_budget_exceeded, durable,
+            # journal_path, resume_run_id); flat max_iter/max_execution_time win.
+            _yaml_execution = config.get('execution')
+            _execution: Dict[str, Any] = dict(_yaml_execution) if isinstance(_yaml_execution, dict) else {}
             if max_iter is not None:
                 _execution['max_iter'] = max_iter
             if max_execution_time is not None:
                 _execution['max_execution_time'] = max_execution_time
             if _execution:
                 agent_kwargs['execution'] = _execution
+            # Seconds allowed for one tool call; 0 means no limit.
+            tool_timeout = config.get('tool_timeout')
+            if (
+                isinstance(tool_timeout, (int, float))
+                and not isinstance(tool_timeout, bool)
+                and tool_timeout > 0
+            ):
+                agent_kwargs['tool_config'] = {'timeout': tool_timeout}
             _reflection: Dict[str, Any] = {}
             if reflect_llm is not None:
                 _reflection['llm'] = reflect_llm
@@ -649,7 +693,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/tts-1, openai/whisper-1)
+            llm: LLM model (e.g., openai/gpt-audio-1.5, openai/gpt-transcribe)
             config: Full agent configuration
             
         Returns:
@@ -674,7 +718,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/sora-2)
+            llm: LLM model (e.g., vertex_ai/veo-3.1-fast-generate-001)
             config: Full agent configuration
             
         Returns:
@@ -707,7 +751,7 @@ class YAMLWorkflowParser:
         from ..agent import ImageAgent
         
         # ImageAgent accepts: llm, style, and other image config
-        style = config.get('style', 'natural')
+        style = config.get('style')
         
         agent = ImageAgent(
             llm=llm,
@@ -746,7 +790,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., o3-deep-research)
+            llm: LLM model (e.g., gpt-5.6-sol)
             config: Full agent configuration
             
         Returns:
@@ -759,11 +803,40 @@ class YAMLWorkflowParser:
         
         agent = DeepResearchAgent(
             name=name,
-            model=llm or 'o3-deep-research',
+            model=llm or DeepResearchAgent.DEFAULT_OPENAI_MODEL,
             instructions=instructions,
         )
         return agent
     
+    def _parse_mcp_servers(self, data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Parse top-level ``mcp_servers:`` (or ``mcp:`` alias) using the shared loader."""
+        raw = data.get("mcp_servers") if data.get("mcp_servers") is not None else data.get("mcp")
+        if not raw:
+            return {}
+        from ..mcp.loader import parse_mcp_servers
+        return parse_mcp_servers(raw)
+
+    def _get_mcp_server(self, name: str) -> Any:
+        """Build (and cache per parse) the MCP client for a declared server name."""
+        if name in self._mcp_clients:
+            return self._mcp_clients[name]
+        spec = self._mcp_server_specs.get(name)
+        if not spec or spec.get("enabled") is False:
+            return None
+        try:
+            from ..mcp import MCP
+            from ..mcp.loader import build_mcp
+
+            # Keep expand_env=False (default): workflow YAML must not expand ${VAR}.
+            client = build_mcp(spec, name=name, cls=MCP)
+            if len(self._mcp_server_specs) > 1 and hasattr(client, "with_tool_prefix"):
+                client = client.with_tool_prefix(name)
+        except Exception as exc:
+            logger.warning("Failed to start MCP server '%s': %s", name, exc)
+            return None
+        self._mcp_clients[name] = client
+        return client
+
     def _resolve_tools(self, tools_config: List[str]) -> List[Callable]:
         """
         Resolve tool names to callable functions.
@@ -778,14 +851,17 @@ class YAMLWorkflowParser:
         for tool_name in tools_config:
             if tool_name in self.tool_registry:
                 tools.append(self.tool_registry[tool_name])
+            elif isinstance(tool_name, str) and tool_name in self._mcp_server_specs:
+                mcp_client = self._get_mcp_server(tool_name)
+                if mcp_client is not None:
+                    tools.append(mcp_client)
             else:
                 # Fallback: try to import from praisonaiagents.tools
                 try:
-                    from praisonaiagents import tools as builtin_tools
-                    if hasattr(builtin_tools, tool_name):
-                        tool_func = getattr(builtin_tools, tool_name)
-                        if callable(tool_func):
-                            tools.append(tool_func)
+                    from ..tools.resolver import get_builtin_tool
+                    tool_func = get_builtin_tool(tool_name)
+                    if callable(tool_func):
+                        tools.append(tool_func)
                 except (ImportError, AttributeError):
                     pass
         return tools
@@ -852,15 +928,18 @@ class YAMLWorkflowParser:
             List of workflow steps (Agent, Task, or pattern objects)
         """
         steps = []
-        
+        step_names = {step["name"] for step in steps_data if step.get("name")}
+
         for step_data in steps_data:
-            step = self._parse_single_step(step_data)
+            step = self._parse_single_step(step_data, len(steps), step_names)
             if step is not None:
                 steps.append(step)
         
         return steps
     
-    def _parse_single_step(self, step_data: Dict) -> Any:
+    def _parse_single_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+    ) -> Any:
         """
         Parse a single step definition.
         
@@ -870,6 +949,8 @@ class YAMLWorkflowParser:
         Returns:
             Step object (Agent, Task, or pattern)
         """
+        self._warn_unused_on_error(step_data)
+
         # Check for pattern types
         if 'route' in step_data:
             return self._parse_route_step(step_data)
@@ -884,106 +965,117 @@ class YAMLWorkflowParser:
         elif 'if' in step_data:
             return self._parse_if_step(step_data)
         elif 'agent' in step_data:
-            return self._parse_agent_step(step_data)
+            return self._parse_agent_step(step_data, index, step_names)
         else:
             # Generic step
             return self._parse_generic_step(step_data)
     
-    def _parse_agent_step(self, step_data: Dict) -> Agent:
+    @staticmethod
+    def _read_on_error(step_data: Dict) -> Optional[str]:
+        """Return the step's ``on_error`` as ``Task`` expects it, or None for the default.
+
+        The engine continues past a failure for every value but ``"stop"``, so a
+        value it does not know is dropped here rather than passed on.
         """
-        Parse an agent step.
-        
-        Args:
-            step_data: Step definition with 'agent' key
-            
-        Returns:
-            Agent object
+        value = step_data.get("on_error")
+        if value is None:
+            return None
+        step_name = step_data.get("name") or step_data.get("agent") or "step"
+        policy = value.strip().lower() if isinstance(value, str) else None
+        if policy not in ("stop", "continue", "retry"):
+            logger.warning(
+                "Ignoring on_error=%r on step '%s': expected 'stop', 'continue' or 'retry'. "
+                "The default, 'stop', applies.", value, step_name,
+            )
+            return None
+        if policy == "retry":
+            logger.warning(
+                "on_error='retry' on step '%s' adds no attempts ('max_retries' sets those, with "
+                "any on_error): if the step still fails, the workflow continues, as with 'continue'.",
+                step_name,
+            )
+        return policy
+
+    # Where ``on_error`` belongs when a step only holds other steps.
+    _ON_ERROR_ADVICE = {
+        "route": "a route lists agent names, which take no step settings, and stops when one "
+                 "fails. To choose per agent, use an 'if' step and set it on the agent steps inside",
+        "parallel": "set it on the agent steps inside it",
+        "loop": "set it on the agent steps inside it",
+        "if": "set it on the agent steps under 'then' and 'else'",
+        "include": "set it on the steps of the included recipe",
+    }
+
+    def _warn_unused_on_error(self, step_data: Dict) -> None:
+        """Say so when ``on_error`` sits on a step that only holds other steps."""
+        if step_data.get("on_error") is None:
+            return
+        # Same order as the dispatch in _parse_single_step.
+        forms = ("route", "parallel", "loop", "repeat", "include", "if")
+        form = next((key for key in forms if key in step_data), None)
+        if form == "loop":
+            loop_config = step_data["loop"]
+            in_loop = loop_config if isinstance(loop_config, dict) else {}
+            if not (step_data.get("steps") or in_loop.get("steps")):
+                # A single-step loop passes the key on, unless that step is an include.
+                runs_agent = "agent" in step_data or "step" in step_data or "step" in in_loop
+                form = "include" if "include" in step_data and not runs_agent else None
+        if form in self._ON_ERROR_ADVICE:
+            logger.warning(
+                "'on_error' on a '%s' step has no effect: %s.", form, self._ON_ERROR_ADVICE[form]
+            )
+
+    def _parse_agent_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+        position: Optional[int] = None,
+    ) -> Union[Agent, Task]:
+        """Bind step settings to a Task while retaining the configured agent.
+
+        ``position`` picks the default prompt when it differs from ``index``
+        (a parallel branch's prompt must not depend on its branch number).
         """
-        agent_id = step_data['agent']
-        
-        if agent_id in self._agents:
-            agent = self._agents[agent_id]
-            
-            # Store step name if provided
-            step_name = step_data.get('name')
-            if step_name:
-                agent._yaml_step_name = step_name
-            
-            # If there's an action, we need to handle it
-            action = step_data.get('action')
-            if action:
-                # Store action as task for the agent
-                agent._yaml_action = action
-            
-            # Handle guardrail
-            guardrail = step_data.get('guardrail')
-            if guardrail:
-                agent._yaml_guardrail = guardrail
-            
-            # Handle max_retries
-            max_retries = step_data.get('max_retries')
-            if max_retries:
-                agent._yaml_max_retries = max_retries
-            
-            # Handle expected_output (feature parity with agents.yaml tasks)
-            expected_output = step_data.get('expected_output')
-            if expected_output:
-                agent._yaml_expected_output = expected_output
-            
-            # Handle context/dependencies (feature parity with agents.yaml tasks)
-            context = step_data.get('context')
-            if context:
-                agent._yaml_context = context
-            
-            # Handle output_file
-            output_file = step_data.get('output_file')
-            if output_file:
-                agent._yaml_output_file = output_file
-            
-            # Handle output_json (structured output)
-            output_json = step_data.get('output_json')
-            if output_json:
-                agent._yaml_output_json = output_json
-            
-            # Handle output_pydantic
-            output_pydantic = step_data.get('output_pydantic')
-            if output_pydantic:
-                agent._yaml_output_pydantic = output_pydantic
-            
-            # Handle create_directory
-            create_directory = step_data.get('create_directory')
-            if create_directory is not None:
-                agent._yaml_create_directory = create_directory
-            
-            # Handle callback
-            callback = step_data.get('callback')
-            if callback:
-                agent._yaml_callback = callback
-            
-            # Handle async_execution
-            async_execution = step_data.get('async_execution')
-            if async_execution is not None:
-                agent._yaml_async_execution = async_execution
-            
-            # Handle output_variable (store output in named variable for loop iteration)
-            output_variable = step_data.get('output_variable')
-            if output_variable:
-                agent._yaml_output_variable = output_variable
-            
-            # Handle skip_on_failure (robustness: allow workflow to continue if step fails)
-            skip_on_failure = step_data.get('skip_on_failure')
-            if skip_on_failure is not None:
-                agent._yaml_skip_on_failure = skip_on_failure
-            
-            # Handle retry_delay (robustness: seconds between retries)
-            retry_delay = step_data.get('retry_delay')
-            if retry_delay is not None:
-                agent._yaml_retry_delay = retry_delay
-            
-            return agent
-        else:
+        agent_id = step_data["agent"]
+        if agent_id not in self._agents:
             raise ValueError(f"Agent '{agent_id}' not defined in agents section")
-    
+        agent = self._agents[agent_id]
+        fields = (
+            "context", "expected_output", "max_retries", "output_file", "output_json",
+            "output_pydantic", "create_directory", "callback", "async_execution",
+            "output_variable", "skip_on_failure", "retry_delay",
+        )
+        options = {key: step_data[key] for key in fields if step_data.get(key) is not None}
+        on_error = self._read_on_error(step_data)
+        if on_error is not None:
+            options["on_error"] = on_error
+        if step_data.get("guardrail") is not None:
+            options["guardrails"] = step_data["guardrail"]
+        name = step_data.get("name")
+        default_name = getattr(agent, "name", f"agent_{index + 1}")
+        if not name and step_names is not None:
+            if default_name in step_names:
+                suffix = index + 1
+                while f"{default_name}_{suffix}" in step_names:
+                    suffix += 1
+                name = f"{default_name}_{suffix}"
+            step_names.add(name or default_name)
+        action = step_data.get("action")
+        if not (name or action or options):
+            return agent
+
+        default_action = "{{previous_output}}" if (index if position is None else position) > 0 else "{{input}}"
+        task = Task(
+            name=name or default_name,
+            agent=agent,
+            tools=getattr(agent, "tools", None),
+            action=action or default_action,
+            **options,
+        )
+        if action:
+            task._yaml_has_action = True
+        else:
+            task._yaml_default_action = True
+        return task
+
     def _parse_include_step(self, step_data: Dict) -> Include:
         """
         Parse an include pattern step.
@@ -1040,22 +1132,9 @@ class YAMLWorkflowParser:
         
         condition = if_config.get('condition', '')
         
-        # Parse then steps
-        then_steps = []
-        then_config = if_config.get('then', [])
-        for step in then_config:
-            parsed = self._parse_single_step(step)
-            if parsed:
-                then_steps.append(parsed)
-        
-        # Parse else steps (optional)
-        else_steps = []
-        else_config = if_config.get('else', [])
-        for step in else_config:
-            parsed = self._parse_single_step(step)
-            if parsed:
-                else_steps.append(parsed)
-        
+        then_steps = self._parse_steps(if_config.get('then', []))
+        else_steps = self._parse_steps(if_config.get('else', []))
+
         return If(
             condition=condition,
             then_steps=then_steps,
@@ -1077,11 +1156,15 @@ class YAMLWorkflowParser:
         # Build routes dictionary with resolved agents
         routes = {}
         for route_key, agent_ids in route_config.items():
-            if isinstance(agent_ids, list):
-                routes[route_key] = [self._agents[aid] for aid in agent_ids if aid in self._agents]
-            else:
-                if agent_ids in self._agents:
-                    routes[route_key] = [self._agents[agent_ids]]
+            if not isinstance(agent_ids, list):
+                agent_ids = [agent_ids]
+            try:
+                routes[route_key] = [self._agents[aid] for aid in agent_ids]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Agent '{exc.args[0]}' in route '{route_key}' "
+                    "not defined in agents section"
+                ) from exc
         
         return route(routes)
     
@@ -1100,16 +1183,17 @@ class YAMLWorkflowParser:
         # Build list of parallel steps
         parallel_steps = []
         for item in parallel_config:
-            if 'agent' in item:
-                agent_id = item['agent']
-                if agent_id in self._agents:
-                    agent = self._agents[agent_id]
-                    # Store action if present
-                    if 'action' in item:
-                        agent._yaml_action = item['action']
-                    parallel_steps.append(agent)
-        
-        return parallel(parallel_steps)
+            if isinstance(item, dict) and item.get('agent') in self._agents:
+                # position 0: only the run knows whether earlier output exists, so
+                # a specialized agent's default prompt is settled there.
+                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=0))
+
+        # Forward optional fan-out controls so YAML has parity with the Python
+        # API. context defaults to "full" (exact pass-through, no data loss);
+        # opt into token savings with context: truncate|summarize.
+        context_mode = step_data.get('context', 'full')
+        on_failure = step_data.get('on_failure', 'partial_ok')
+        return parallel(parallel_steps, on_failure=on_failure, context=context_mode)
     
     def _parse_loop_step(self, step_data: Dict):
         """
@@ -1122,10 +1206,12 @@ class YAMLWorkflowParser:
             Loop pattern object
             
         Supports multiple syntax forms:
-            # Simple form with agent at step level
+            # Simple form with agent at step level (on_error: continue keeps
+            # looping past an item whose agent failed)
             - loop:
                 over: items
               agent: processor
+              on_error: continue
               
             # Nested step form
             - loop:
@@ -1165,6 +1251,9 @@ class YAMLWorkflowParser:
         from_file = loop_config.get('from_file')
         var_name = loop_config.get('var_name', 'item')
         parallel_flag = loop_config.get('parallel', False)
+        # context defaults to "full" (exact pass-through); opt into lossy token
+        # savings for parallel iterations with context: truncate.
+        context_mode = loop_config.get('context', 'full')
         max_workers_raw = loop_config.get('max_workers')
         # Ensure max_workers is int (YAML may parse as string or contain template)
         max_workers = None
@@ -1178,13 +1267,8 @@ class YAMLWorkflowParser:
         # Check for multi-step form (NEW) - steps: at step_data level or inside loop config
         nested_steps = step_data.get('steps') or loop_config.get('steps')
         if nested_steps and isinstance(nested_steps, list) and len(nested_steps) > 0:
-            # Parse each nested step
-            parsed_steps = []
-            for nested_step_data in nested_steps:
-                parsed_step = self._parse_single_step(nested_step_data)
-                if parsed_step is not None:
-                    parsed_steps.append(parsed_step)
-            
+            parsed_steps = self._parse_steps(nested_steps)
+
             if parsed_steps:
                 # Extract output_variable from step level
                 output_variable = step_data.get('output_variable')
@@ -1197,7 +1281,8 @@ class YAMLWorkflowParser:
                     var_name=var_name,
                     parallel=parallel_flag, 
                     max_workers=max_workers,
-                    output_variable=output_variable
+                    output_variable=output_variable,
+                    context=context_mode
                 )
         
         # Resolve the step/agent to execute (single step - backward compat)
@@ -1206,30 +1291,39 @@ class YAMLWorkflowParser:
         # First check for agent at step level (original syntax)
         agent_id = step_data.get('agent')
         if agent_id and agent_id in self._agents:
-            agent_or_step = self._agents[agent_id]
-            # Store action if present
-            if 'action' in step_data:
-                agent_or_step._yaml_action = step_data['action']
-        
+            agent_or_step = self._parse_agent_step({
+                "agent": agent_id, "action": step_data.get("action"),
+                "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
+            })
+
         # Check for step: syntax (nested form)
         if 'step' in step_data:
             step_def = step_data['step']
             if isinstance(step_def, dict) and 'agent' in step_def:
                 agent_id = step_def['agent']
                 if agent_id in self._agents:
-                    agent_or_step = self._agents[agent_id]
-                    if 'action' in step_def:
-                        agent_or_step._yaml_action = step_def['action']
+                    agent_or_step = self._parse_agent_step({
+                        "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                        **step_def,
+                    })
             elif isinstance(step_def, str):
                 # step: agent_name shorthand
                 if step_def in self._agents:
-                    agent_or_step = self._agents[step_def]
+                    agent_or_step = self._parse_agent_step({
+                        "agent": step_def, "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                    })
         
         # Check for step inside loop config
         if 'step' in loop_config:
             step_def = loop_config['step']
             if isinstance(step_def, str) and step_def in self._agents:
-                agent_or_step = self._agents[step_def]
+                agent_or_step = self._parse_agent_step({
+                    "agent": step_def, "on_error": step_data.get("on_error"),
+                    "max_retries": step_data.get("max_retries"),
+                })
         
         # Check for include at step level (include inside loop)
         if agent_or_step is None and 'include' in step_data:
@@ -1256,7 +1350,8 @@ class YAMLWorkflowParser:
             var_name=var_name,
             parallel=parallel_flag, 
             max_workers=max_workers,
-            output_variable=output_variable
+            output_variable=output_variable,
+            context=context_mode
         )
     
     def _parse_repeat_step(self, step_data: Dict) -> Dict:
@@ -1273,12 +1368,12 @@ class YAMLWorkflowParser:
         agent_id = step_data.get('agent')
         
         if agent_id and agent_id in self._agents:
-            agent = self._agents[agent_id]
-            
-            # Store action if present
-            if 'action' in step_data:
-                agent._yaml_action = step_data['action']
-            
+            agent = self._parse_agent_step({
+                "agent": agent_id, "action": step_data.get("action"),
+                "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
+            })
+
             # Get repeat parameters
             until = repeat_config.get('until')
             max_iterations = repeat_config.get('max_iterations', 5)
@@ -1303,6 +1398,15 @@ class YAMLWorkflowParser:
         Returns:
             Callable condition function
         """
+        if "{{" in condition_str:
+            from ..conditions.evaluator import evaluate_condition
+
+            def expression(ctx) -> bool:
+                return evaluate_condition(
+                    condition_str, ctx.variables, previous_output=ctx.previous_result
+                )
+            return expression
+
         def condition(ctx) -> bool:
             result = str(ctx.previous_result).lower()
             return condition_str.lower() in result
@@ -1320,10 +1424,13 @@ class YAMLWorkflowParser:
         """
         name = step_data.get('name', 'step')
         action = step_data.get('action', '')
+        on_error = self._read_on_error(step_data)
+        options = {} if on_error is None else {'on_error': on_error}
         
         return Task(
             name=name,
             action=action,
+            **options,
         )
     
     def register_tool(self, name: str, tool: Callable) -> None:

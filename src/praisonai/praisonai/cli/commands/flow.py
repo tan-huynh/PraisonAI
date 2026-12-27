@@ -6,8 +6,6 @@ PraisonAI custom components (Agent, Agents, Task) pre-loaded.
 
 import typer
 
-import click
-
 app = typer.Typer(name="flow", help="Visual workflow builder (Langflow)")
 
 
@@ -63,7 +61,7 @@ def flow_start(
     except ImportError:
         console.print(
             "[red]Langflow is not installed.[/red]\n"
-            "[yellow]Install with: pip install praisonai[flow][/yellow]"
+            "[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]"
         )
         raise typer.Abort()
 
@@ -238,7 +236,7 @@ def flow_import(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error importing flow: {e}[/red]")
@@ -263,7 +261,6 @@ def flow_export(
         "yaml",
         "--format",
         help="Output format (yaml, json)",
-        click_type=click.Choice(["yaml", "json"])
     ),
 ):
     """Export Langflow flow to YAML format.
@@ -278,9 +275,13 @@ def flow_export(
     """
     from pathlib import Path
     from rich.console import Console
-    
+
+    # Validated here: Typer 0.28 dropped Option(click_type=...).
+    if format not in ("yaml", "json"):
+        raise typer.BadParameter("must be 'yaml' or 'json'", param_hint="--format")
+
     console = Console()
-    
+
     try:
         from praisonai.flow.client import create_client
         
@@ -325,7 +326,7 @@ def flow_export(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error exporting flow: {e}[/red]")
@@ -407,7 +408,7 @@ def flow_list(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error listing flows: {e}[/red]")
@@ -430,7 +431,7 @@ def flow_version():
     except ImportError:
         console.print(
             "[red]Langflow is not installed.[/red]\n"
-            "[yellow]Install with: pip install praisonai[flow][/yellow]"
+            "[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]"
         )
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")

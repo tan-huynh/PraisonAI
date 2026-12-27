@@ -8,6 +8,8 @@ into a single async-first protocol-driven architecture.
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Union, Iterator, AsyncIterator, Callable, TYPE_CHECKING
+from ._helpers import _rebind_tool_turns
+from .model_providers import DEFAULT_MODEL
 from .protocols import UnifiedLLMProtocol
 
 if TYPE_CHECKING:
@@ -61,12 +63,14 @@ class LiteLLMAdapter:
             if len(conversation_messages) > 1:
                 chat_history = conversation_messages[:-1]
         
+        # Agent may already own the response shape and billing for this request.
+        raw_answer = kwargs.pop("_return_raw_answer", False)
         # Extract verbose before passing kwargs to avoid duplicate parameter
         verbose = kwargs.pop('verbose', False)
-        max_tokens = kwargs.pop('max_tokens', None)
         
         # Call existing async method
-        response = await self.llm.get_response_async(
+        from ..agent.chat_mixin import _aask_custom_llm
+        response = await _aask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -76,8 +80,10 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **kwargs
-        )
+        ), kwargs.get("cancel_token"))
         
+        if raw_answer:
+            return response
         # Convert response to standard format
         if stream:
             # For streaming, wrap in async iterator that yields standard chunks
@@ -112,6 +118,7 @@ class LiteLLMAdapter:
             if len(conversation_messages) > 1:
                 chat_history = conversation_messages[:-1]
         
+        raw_answer = kwargs.pop("_return_raw_answer", False)
         # Extract parameters to avoid kwargs conflicts
         tools = kwargs.get('tools')
         temperature = kwargs.get('temperature', 0.0)
@@ -127,7 +134,8 @@ class LiteLLMAdapter:
             )
         
         # Use existing sync method
-        response = self.llm.get_response(
+        from ..agent.chat_mixin import _ask_custom_llm
+        response = _ask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -137,9 +145,9 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **{k: v for k, v in kwargs.items() if k not in ['tools', 'temperature', 'stream', 'verbose', 'max_tokens']}
-        )
+        ), kwargs.get("cancel_token"))
         
-        return self._convert_response_to_standard_format(response)
+        return response if raw_answer else self._convert_response_to_standard_format(response)
     
     async def _convert_stream_response(self, response_stream) -> AsyncIterator[Dict[str, Any]]:
         """Convert LLM stream response to standard format."""
@@ -155,7 +163,7 @@ class LiteLLMAdapter:
     def _convert_response_to_standard_format(self, response: Any) -> Dict[str, Any]:
         """Convert LLM response to standard OpenAI-like format."""
         if isinstance(response, str):
-            return {
+            converted = {
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -164,6 +172,8 @@ class LiteLLMAdapter:
                     "finish_reason": "stop"
                 }]
             }
+            _rebind_tool_turns(response, converted)
+            return converted
         return response
     
     def _convert_chunk_to_standard_format(self, chunk: Any) -> Dict[str, Any]:
@@ -187,7 +197,7 @@ class OpenAIAdapter:
     consolidating the OpenAI-specific path into the unified dispatch.
     """
     
-    def __init__(self, client: 'OpenAIClient', model: str = "gpt-4o-mini"):
+    def __init__(self, client: 'OpenAIClient', model: str = DEFAULT_MODEL):
         """Initialize adapter with OpenAI client."""
         self.client = client
         self.model = model
@@ -222,6 +232,12 @@ class OpenAIAdapter:
             verbose=kwargs.get('verbose', True),
             max_iterations=kwargs.get('max_iterations', 10),
             agent_name=kwargs.get('agent_name'),
+            # Named parameters of achat_completion_with_tools (never sent to the
+            # API): without them no StreamEvent reaches Agent.stream_emitter, so
+            # stream consumers get no deltas, tool calls or reasoning.
+            stream_callback=kwargs.get('stream_callback'),
+            emit_events=kwargs.get('emit_events', False),
+            **({'raise_when_cancelled': True} if kwargs.get('cancel_token') is not None else {}),
             **{k: v for k, v in kwargs.items() if k not in {
                 'max_tokens', 'execute_tool_fn', 'console', 'display_fn',
                 'reasoning_steps', 'verbose', 'max_iterations',
@@ -243,30 +259,22 @@ class OpenAIAdapter:
         Delegates to async method following protocol requirements for
         sync methods to be wrappers around the canonical async implementation.
         """
-        import asyncio
-        
+        from ._model_middleware import run_sync_turn
+
         # For streaming, explicitly disallow as it violates sync protocol contract
         if kwargs.get('stream', False):
             raise ValueError(
                 "Streaming is not supported in sync OpenAIAdapter. "
                 "Use achat_completion() for streaming support."
             )
-        
-        # Check if we're already in an event loop
-        try:
-            loop = asyncio.get_running_loop()
-            # In event loop - use thread pool to avoid nesting
-            import concurrent.futures
-            
-            def run_in_thread():
-                return asyncio.run(self.achat_completion(messages, **kwargs))
-            
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(run_in_thread)
-                return future.result()
-        except RuntimeError:
-            # No running loop, safe to use asyncio.run
-            return asyncio.run(self.achat_completion(messages, **kwargs))
+
+        # Shared bridge: copies contextvars, surfaces provider errors unchanged,
+        # never nests asyncio.run inside a running loop -- and reuses this
+        # thread's loop across turns, so the loop-bound AsyncOpenAI client (and
+        # its keep-alive pool) is not rebuilt every sync turn.
+        if kwargs.get('rate_limiter') is not None:
+            kwargs['_use_sync_rate_limiter'] = True
+        return run_sync_turn(self.achat_completion(messages, **kwargs), kwargs.get('_model_middleware'))
 
 
 class UnifiedLLMDispatcher:
@@ -314,7 +322,7 @@ class UnifiedLLMDispatcher:
 def create_llm_dispatcher(
     llm_instance: Optional['LLM'] = None,
     openai_client: Optional['OpenAIClient'] = None,
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_MODEL
 ) -> UnifiedLLMDispatcher:
     """
     Factory function to create appropriate LLM dispatcher.

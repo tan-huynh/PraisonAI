@@ -6,14 +6,14 @@ to create flexible agent configurations that can be pre-configured via environme
 """
 
 import os
-from praisonaiagents import Agent, Task, AgentTeam
+from praisonaiagents import Agent, Task, AgentTeam, ExecutionConfig
 
 # Set via environment or use default
 default_topic = os.getenv("RESEARCH_TOPIC", "AI trends")
 user_topic = input(f"Topic to research [{default_topic}]: ") or default_topic
 
 # Get other configuration from environment
-llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+llm_model = os.getenv("LLM_MODEL", "gpt-6-luna")
 temperature = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 max_retries = int(os.getenv("MAX_RETRIES", "3"))
 
@@ -23,11 +23,11 @@ agent = Agent(
     role="Research Assistant",
     goal=f"Research {user_topic}",
     backstory="Expert researcher with configurable capabilities",
-    llm={
+    model={
         "model": llm_model,
         "temperature": temperature
     },
-    max_retry_limit=max_retries
+    execution=ExecutionConfig(max_retry_limit=max_retries)
 )
 
 # Create task

@@ -17,17 +17,19 @@ Protocol Revision: 2025-11-25
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import json
 from praisonaiagents._logging import get_logger
 import threading
-import inspect
 import re
 from typing import Any, Dict, Optional, List
 
 logger = get_logger("mcp-websocket")
 
 # Import shared utilities for thread-safe event loop and schema fixing
-from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict
+from ..trace.redact import redact_string
+from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 def is_websocket_url(url: str) -> bool:
     """
@@ -169,7 +171,7 @@ class WebSocketTransport:
                     ),
                     timeout=self.timeout
                 )
-                logger.debug(f"WebSocket connected to {self.url}")
+                logger.debug(f"WebSocket connected to {redact_string(self.url)}")
                 
                 # Start background receive task
                 self._receive_task = asyncio.create_task(self._receive_loop())
@@ -241,119 +243,18 @@ class WebSocketTransport:
         
         logger.debug("WebSocket connection closed")
 
-class WebSocketMCPTool:
+class WebSocketMCPTool(RemoteMCPTool):
     """
     A wrapper for an MCP tool that can be used with praisonaiagents.
     
     This class wraps a tool from a WebSocket MCP server and makes it
     compatible with the Agent class tool interface.
     """
-    
-    def __init__(
-        self,
-        name: str,
-        description: str,
-        session: Any,  # ClientSession from mcp package
-        input_schema: Optional[Dict[str, Any]] = None,
-        timeout: int = 60
-    ):
-        """
-        Initialize WebSocket MCP tool wrapper.
-        
-        Args:
-            name: Tool name
-            description: Tool description
-            session: MCP ClientSession for making calls
-            input_schema: JSON Schema for tool input
-            timeout: Timeout for tool calls in seconds
-        """
-        self.name = name
-        self.__name__ = name
-        self.__qualname__ = name
-        self.__doc__ = description
-        self.description = description
-        self.session = session
-        self.input_schema = input_schema or {}
-        self.timeout = timeout
-        
-        # Build function signature from input schema
-        self.__signature__ = self._build_signature()
-    
-    def _build_signature(self) -> inspect.Signature:
-        """Build function signature from input schema."""
-        params = []
-        
-        if self.input_schema and 'properties' in self.input_schema:
-            required = self.input_schema.get('required', [])
-            
-            for param_name, prop_schema in self.input_schema['properties'].items():
-                # Determine type annotation
-                prop_type = prop_schema.get('type', 'string') if isinstance(prop_schema, dict) else 'string'
-                annotation = self._json_type_to_python(prop_type)
-                
-                # Determine default value
-                default = inspect.Parameter.empty if param_name in required else None
-                
-                params.append(
-                    inspect.Parameter(
-                        name=param_name,
-                        kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        default=default,
-                        annotation=annotation
-                    )
-                )
-        
-        return inspect.Signature(params)
-    
-    def _json_type_to_python(self, json_type: str) -> type:
-        """Convert JSON Schema type to Python type."""
-        type_map = {
-            'string': str,
-            'integer': int,
-            'number': float,
-            'boolean': bool,
-            'array': list,
-            'object': dict
-        }
-        return type_map.get(json_type, Any)
-    
-    def __call__(self, **kwargs):
-        """
-        Call the tool synchronously.
-        
-        This wraps the async call for synchronous usage.
-        """
-        logger.debug(f"Tool {self.name} called with args: {kwargs}")
-        
-        loop = get_event_loop()
-        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
-        
-        try:
-            return future.result(timeout=self.timeout)
-        except Exception as e:
-            logger.error(f"Error calling tool {self.name}: {e}")
-            return f"Error: {str(e)}"
-    
-    async def _async_call(self, **kwargs):
-        """Call the tool asynchronously."""
-        logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
-        
-        try:
-            result = await self.session.call_tool(self.name, kwargs)
-            
-            # Extract text from result
-            if hasattr(result, 'content') and result.content:
-                if hasattr(result.content[0], 'text'):
-                    return result.content[0].text
-                return str(result.content[0])
-            return str(result)
-        except Exception as e:
-            logger.error(f"Error in _async_call for {self.name}: {e}")
-            raise
-    
-    def to_openai_tool(self) -> Dict[str, Any]:
-        """Convert the tool to OpenAI function calling format."""
-        return build_openai_tool_dict(self.name, self.description, self.input_schema)
+
+    _logger = logger
+
+    def _fallback_loop(self):
+        return get_event_loop()
 
 class WebSocketMCPClient:
     """
@@ -403,6 +304,11 @@ class WebSocketMCPClient:
         self.transport = None
         self.tools: List[WebSocketMCPTool] = []
         self._closed = False
+        # The loop that owns ``self.session``. ``get_event_loop()`` is
+        # thread-local, so close() must not look it up again: a finalizer or a
+        # caller on another thread would get a different, idle loop and the
+        # scheduled cleanup would never run.
+        self._loop = None
         
         # Configure logging
         if debug:
@@ -416,6 +322,7 @@ class WebSocketMCPClient:
     def _initialize(self):
         """Initialize the connection and discover tools."""
         loop = get_event_loop()
+        self._loop = loop
         
         # Start event loop in background thread if not running
         def run_event_loop():
@@ -427,11 +334,11 @@ class WebSocketMCPClient:
         
         # Run initialization
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        self.tools = wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize connection and discover tools."""
-        logger.debug(f"Connecting to MCP server at {self.server_url}")
+        logger.debug(f"Connecting to MCP server at {redact_string(self.server_url)}")
         
         # Lazy import mcp package
         try:
@@ -447,39 +354,23 @@ class WebSocketMCPClient:
             auth_token=self.auth_token,
             timeout=self.timeout
         )
-        await self.transport.connect()
-        
-        # Create read/write streams for ClientSession
-        # The ClientSession expects async iterators for read/write
-        read_stream = self._create_read_stream()
-        write_stream = self._create_write_stream()
-        
-        # Create and initialize session
-        self._session_context = ClientSession(read_stream, write_stream)
-        self.session = await self._session_context.__aenter__()
-        
-        await self.session.initialize()
-        
-        # Discover tools
-        logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
+        async with AsyncExitStack() as startup:
+            startup.push_async_callback(self.transport.close)
+            await self.transport.connect()
+            read_stream = self._create_read_stream()
+            write_stream = self._create_write_stream()
+            self._session_context = ClientSession(read_stream, write_stream)
+            self.session = await startup.enter_async_context(self._session_context)
+            await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
+            startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
         
-        # Create tool wrappers
-        tools = []
-        for tool in tools_data:
-            input_schema = tool.inputSchema if hasattr(tool, 'inputSchema') else None
-            wrapper = WebSocketMCPTool(
-                name=tool.name,
-                description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
-                session=self.session,
-                input_schema=input_schema,
-                timeout=self.timeout
-            )
-            tools.append(wrapper)
-        
-        return tools
+        return [
+            WebSocketMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url)
+            for tool in tools_data
+        ]
     
     def _create_read_stream(self):
         """Create async iterator for reading from transport."""
@@ -521,24 +412,28 @@ class WebSocketMCPClient:
             if hasattr(self, '_session_context') and self._session_context:
                 await self._session_context.__aexit__(None, None, None)
         except Exception:
-            pass
+            logger.debug("WebSocket MCP: session context exit failed", exc_info=True)
         
         try:
             if self.transport:
                 await self.transport.close()
         except Exception:
-            pass
+            logger.debug("WebSocket MCP: transport close failed", exc_info=True)
     
-    def close(self):
-        """Synchronous cleanup."""
+    def close(self, wait: bool = True):
+        """Synchronous cleanup. ``wait=False`` only schedules it (finalizers)."""
         if self._closed:
             return
         
         try:
-            loop = get_event_loop()
-            if not loop.is_closed():
+            loop = getattr(self, "_loop", None)
+            if loop is not None and not loop.is_closed():
                 future = asyncio.run_coroutine_threadsafe(self.aclose(), loop)
-                future.result(timeout=5)
+                if wait:
+                    future.result(timeout=5)
+            else:
+                # Never connected (or its loop is gone): nothing to close.
+                self._closed = True
         except Exception:
             self._closed = True
     
@@ -546,6 +441,6 @@ class WebSocketMCPClient:
         """Cleanup on garbage collection."""
         try:
             if not self._closed:
-                self.close()
+                self.close(wait=False)
         except Exception:
             pass

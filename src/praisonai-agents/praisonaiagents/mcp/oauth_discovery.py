@@ -12,8 +12,8 @@ Implements the discovery half of zero-config OAuth for remote MCP servers:
   ``registration_endpoint``.
 
 Network access is HTTPS-only (except loopback) to preserve the SSRF-safe
-posture used elsewhere in the MCP transports. ``requests`` is imported lazily so
-this module stays additive and does not affect import time.
+posture used elsewhere in the MCP transports. Requests go through
+``url_safety.safe_fetch`` (imported lazily), which pins the checked address.
 """
 
 import re
@@ -28,15 +28,35 @@ _LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _require_https(url: str) -> None:
-    """Reject non-HTTPS metadata URLs (loopback HTTP is allowed for testing)."""
+    """Reject OAuth URLs that are not HTTPS or that point at internal hosts.
+
+    Loopback hosts are allowed (over HTTP too) for local testing. Any other
+    host must pass :func:`~praisonaiagents.tools.url_safety.is_safe_http_url`,
+    so private, link-local (cloud metadata) and ambiguous numeric hosts are
+    refused even over HTTPS.
+    """
     parsed = urlparse(url)
-    if parsed.scheme == "https":
+    if parsed.scheme in ("http", "https") and (parsed.hostname or "") in _LOCALHOST_HOSTS:
         return
-    if parsed.scheme == "http" and (parsed.hostname or "") in _LOCALHOST_HOSTS:
-        return
-    raise ValueError(
-        f"Refusing to fetch OAuth metadata over insecure transport: {url!r}"
-    )
+    if parsed.scheme != "https":
+        raise ValueError(
+            f"Refusing OAuth request over insecure transport: {url!r}"
+        )
+    from ..tools.url_safety import is_safe_http_url
+
+    if not is_safe_http_url(url):
+        raise ValueError(
+            f"Refusing OAuth request to a private/internal address: {url!r}"
+        )
+
+
+def _require_success(resp: Any) -> None:
+    """Raise unless ``resp`` is 2xx (credential POSTs don't follow redirects)."""
+    resp.raise_for_status()
+    if not 200 <= resp.status_code < 300:
+        raise ValueError(
+            f"Unexpected HTTP {resp.status_code} from OAuth endpoint {resp.url!r}"
+        )
 
 
 def parse_www_authenticate(header: Optional[str]) -> Dict[str, str]:
@@ -62,28 +82,29 @@ def parse_www_authenticate(header: Optional[str]) -> Dict[str, str]:
     return params
 
 
-def _get_json(url: str, timeout: float = 10.0) -> Dict[str, Any]:
+def _send(method: str, url: str, timeout: float, **kwargs: Any) -> Any:
+    """One OAuth HTTP request through the shared SSRF-safe helper.
+
+    The URL must pass :func:`_require_https`. ``safe_fetch`` resolves the host
+    once, checks and pins the address, re-checks every GET redirect hop and
+    never follows a redirect for a POST, so credentials stay on this host.
+    """
+    from ..tools.url_safety import safe_fetch
+
+    _require_https(url)
+    return safe_fetch(url, method=method, timeout=timeout,
+                      allowlist=frozenset(_LOCALHOST_HOSTS), **kwargs)
+
+
+def _get_json(url: str, timeout: float = 10.0, max_redirects: int = 3) -> Dict[str, Any]:
     """Fetch and parse a JSON metadata document over HTTPS.
 
-    Redirects are followed but every hop — including the final destination — is
-    re-validated with :func:`_require_https` so a redirect cannot escape the
-    HTTPS/loopback guard to an internal or plaintext endpoint (SSRF-safe).
+    Every redirect hop is checked before it is requested; the document must
+    come from an HTTPS (or loopback) URL.
     """
-    _require_https(url)
-    import requests  # lazy import — optional dependency
-
-    resp = requests.get(
-        url,
-        headers={"Accept": "application/json"},
-        timeout=timeout,
-        allow_redirects=True,
-    )
-    # Re-validate every redirect hop and the final URL: allow_redirects only
-    # checks the initial URL, so a 30x to http:// or an internal host would
-    # otherwise bypass the guard.
-    for previous in getattr(resp, "history", None) or []:
-        _require_https(previous.url)
-    _require_https(resp.url)
+    resp = _send("GET", url, timeout, max_redirects=max_redirects,
+                 headers={"Accept": "application/json"})
+    _require_https(str(resp.url))
     resp.raise_for_status()
     return resp.json()
 

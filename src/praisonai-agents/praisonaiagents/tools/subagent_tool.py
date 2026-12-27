@@ -7,11 +7,82 @@ enabling hierarchical task delegation and multi-agent coordination.
 
 import threading
 import time as _time
+from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
 from praisonaiagents.session.provenance import wrap_inter_agent
 from typing import Any, Callable, Dict, List, Optional
 
 logger = get_logger(__name__)
+
+# From the most to the least that a subagent may do without being asked.
+_MODE_ORDER = ("bypass_permissions", "accept_edits", "default", "dont_ask", "plan")
+_mode_lock = threading.Lock()
+
+
+def _is_stricter(mode: str, than: Optional[str]) -> bool:
+    return _MODE_ORDER.index(mode) > _MODE_ORDER.index(than or "default")
+
+
+def _mode_name(value: Any) -> Optional[str]:
+    """The canonical name of a permission mode, ``None`` for no mode."""
+    if not value:
+        return None
+    from ..permissions.rules import PermissionMode
+    mode = PermissionMode.resolve(value)
+    if mode is None:
+        raise ValueError(f"Unknown permission mode {value!r}")
+    return mode.value
+
+
+def _takes_mode(factory: Callable[..., Any]) -> bool:
+    from inspect import signature
+    try:
+        return "permission_mode" in signature(factory).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@contextmanager
+def _in_mode(agent: Any, mode: Optional[str], *, named: bool = False, told: bool = False):
+    """Run *agent* in *mode* for the block and yield the mode it is in.
+
+    An agent that has a mode of its own, or a definition of its own (*named*),
+    only gets a stricter one. *told*: the factory was given the mode. Calls that
+    share an agent run in the strictest of their modes until the last one ends.
+    """
+    if not hasattr(agent, "_permission_mode"):
+        if mode and not told and _is_stricter(mode, None):
+            raise ValueError(f"This subagent cannot run in permission mode '{mode}'")
+        yield mode if told else None
+        return
+    from ..permissions.rules import PermissionMode
+    with _mode_lock:
+        before, running = agent.__dict__.get("_subagent_modes") or (agent._permission_mode, [])
+        own = PermissionMode.resolve(before)
+        own = own.value if own else None
+        applies = bool(mode) and (_is_stricter(mode, own) or own is None and not named)
+        if applies:
+            running.append(mode)
+            agent._subagent_modes = before, running
+            agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+    if not applies:
+        yield own
+        return
+    try:
+        yield mode
+    finally:
+        with _mode_lock:
+            running.remove(mode)
+            if running:
+                agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+            else:  # the host may use the same agent elsewhere
+                agent._permission_mode = before
+                del agent._subagent_modes
+
+
+def _get_parent_session_id(parent: Any) -> Optional[str]:
+    session_id = getattr(parent, "session_id", None)
+    return session_id() if callable(session_id) else None
 
 
 def _emit_subagent_stop(
@@ -22,6 +93,8 @@ def _emit_subagent_stop(
     effective_permission_mode: Optional[str],
     depth: int,
     duration_ms: float,
+    session_id: Optional[str],
+    job_id: Optional[str],
 ) -> None:
     """Best-effort emit of SUBAGENT_STOP when a subagent reaches a terminal state.
 
@@ -47,7 +120,7 @@ def _emit_subagent_stop(
         HookRunner(registry).execute_sync(
             HookEvent.SUBAGENT_STOP,
             SubagentStopInput(
-                session_id="subagent",
+                session_id=session_id or "subagent",
                 cwd=os.getcwd(),
                 event_name=HookEvent.SUBAGENT_STOP.value,
                 timestamp=datetime.now(timezone.utc).isoformat(),
@@ -60,10 +133,40 @@ def _emit_subagent_stop(
                 permission_mode=effective_permission_mode,
                 depth=depth,
                 duration_ms=duration_ms,
+                job_id=job_id,
             ),
         )
     except Exception:  # pragma: no cover - observability must never break a subagent
         logger.debug("SUBAGENT_STOP hook failed", exc_info=True)
+
+
+def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
+    """Build an ``on_complete`` callback that sends a finished job's result
+    back to the turn's own chat (``"origin"``) through its outbound messenger.
+
+    Raises when the send is not accepted so the job manager leaves the job
+    un-``delivered`` instead of recording a delivery that never happened.
+    """
+
+    def _deliver(info: Any) -> None:
+        from .messaging_tools import _run_async
+
+        result = info.result
+        if info.error:
+            text = f"Background task failed: {info.error}"
+        elif isinstance(result, dict):
+            text = result.get("output") if result.get("success") else (
+                f"Background task failed: {result.get('error')}"
+            )
+        else:
+            text = result
+        if not text:
+            text = "Background task finished with no output."
+        outcome = _run_async(messenger.send("origin", str(text)))
+        if not getattr(outcome, "ok", False):
+            raise RuntimeError(getattr(outcome, "summary", "") or "delivery failed")
+
+    return _deliver
 
 
 def create_subagent_tool(
@@ -88,7 +191,9 @@ def create_subagent_tool(
         allowed_agents: Optional list of allowed agent names
         max_depth: Maximum nesting depth for subagents
         default_llm: Default LLM model for subagents (Claude Code parity)
-        default_permission_mode: Default permission mode for subagents (Claude Code parity)
+        default_permission_mode: Permission mode the subagents run in (Claude Code
+            parity). A call can ask for a stricter mode, not for a looser one. An
+            ``agent_factory`` with a ``permission_mode`` parameter is given the mode.
         agent_resolver: Optional callback that, given a named-agent name,
             returns a ready-to-run ``Agent`` instance (honouring that agent's
             own model/tools/permission). When provided and the caller supplies
@@ -114,9 +219,11 @@ def create_subagent_tool(
             ``deliver`` target finishes. This is the observable completion
             signal a gateway (e.g. ``BotOS``) subscribes to in order to
             route the result back to the originating chat without an active
-            turn. When ``None`` (the default) background jobs remain strictly
-            pull-only via ``subagent_result`` — byte-for-byte the prior
-            behaviour.
+            turn. When ``None`` (the default), ``deliver="origin"`` targets
+            the turn's own chat, the spawning turn has an outbound messenger
+            registered (a running gateway) and the send policy allows it, the
+            result is sent back through that messenger; otherwise background
+            jobs remain pull-only via ``subagent_result``.
         
     Returns:
         Tool definition dictionary
@@ -150,6 +257,8 @@ def create_subagent_tool(
         effective_llm: Optional[str],
         effective_permission_mode: Optional[str],
         parent_depth: int = 0,
+        session_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the subagent and emit SUBAGENT_STOP on every terminal path.
 
@@ -173,9 +282,11 @@ def create_subagent_tool(
             task=task,
             agent_name=agent_name,
             effective_llm=effective_llm,
-            effective_permission_mode=effective_permission_mode,
+            effective_permission_mode=result.get("permission_mode", effective_permission_mode),
             depth=parent_depth + 1,
             duration_ms=(_time.monotonic() - started) * 1000.0,
+            session_id=session_id,
+            job_id=job_id,
         )
         return result
 
@@ -196,6 +307,9 @@ def create_subagent_tool(
         the duration of the execution so nested subagents see the correct
         value even when running off the main thread.
         """
+        from praisonaiagents.agent.chat_mixin import _chat_or_raise, _record_turns
+
+        turns = ()
         previous_depth = _get_depth()
         try:
             _depth_state.current_depth = parent_depth + 1
@@ -211,26 +325,30 @@ def create_subagent_tool(
             if agent_resolver and agent_name:
                 resolved = agent_resolver(agent_name)
                 if resolved is not None:
-                    result = resolved.chat(prompt)
+                    with _in_mode(resolved, effective_permission_mode, named=True) as mode, _record_turns() as turns:
+                        result = _chat_or_raise(resolved, prompt)
                     return {
                         "success": True,
                         "output": _envelope(result, agent_name or "subagent"),
                         "agent_name": agent_name,
                         "task": task,
                         "llm": effective_llm,
-                        "permission_mode": effective_permission_mode,
+                        "permission_mode": mode,
                     }
 
             # If we have an agent factory, use it
             if agent_factory:
+                told = effective_permission_mode and _takes_mode(agent_factory)
                 subagent = agent_factory(
                     name=agent_name or "subagent",
                     tools=tools,
                     llm=effective_llm,
+                    **({"permission_mode": effective_permission_mode} if told else {}),
                 )
 
                 # Execute the subagent
-                result = subagent.chat(prompt)
+                with _in_mode(subagent, effective_permission_mode, told=bool(told)) as mode, _record_turns() as turns:
+                    result = _chat_or_raise(subagent, prompt)
 
                 return {
                     "success": True,
@@ -238,7 +356,7 @@ def create_subagent_tool(
                     "agent_name": agent_name or "subagent",
                     "task": task,
                     "llm": effective_llm,
-                    "permission_mode": effective_permission_mode,
+                    "permission_mode": mode,
                 }
             else:
                 # Without factory, return a placeholder
@@ -252,11 +370,16 @@ def create_subagent_tool(
                     "note": "No agent factory provided - simulation mode",
                 }
         except Exception as e:
+            from praisonaiagents.secrets import redact_outbound
             logger.error(f"Subagent execution failed: {e}")
             return {
                 "success": False,
-                "error": str(e),
+                # For the parent's model and chat users: a provider's 401 echoes part of the key.
+                "error": redact_outbound(str(e)),
                 "output": None,
+                # Out of time, or failed after a tool started: running it again could
+                # repeat what its tools did, so it is never retried.
+                **({"interrupted": True} if isinstance(e, InterruptedError) or any(t["tools"] for t in turns) else {}),
             }
         finally:
             _depth_state.current_depth = previous_depth
@@ -284,7 +407,8 @@ def create_subagent_tool(
             context: Optional additional context
             tools: Optional list of tools to give the subagent
             llm: Optional LLM model override (Claude Code parity)
-            permission_mode: Optional permission mode (Claude Code parity)
+            permission_mode: Optional permission mode (Claude Code parity),
+                used when it is stricter than the one the subagent has
             background: When True, run the subagent on the background job
                 runner and return immediately with a ``job_id`` instead of
                 blocking until completion. Defaults to False (synchronous).
@@ -326,28 +450,62 @@ def create_subagent_tool(
 
         # Resolve LLM (parameter > default > None)
         effective_llm = llm or default_llm
-        # Resolve permission mode (parameter > default > None)
-        effective_permission_mode = permission_mode or default_permission_mode
+        # Resolve permission mode (the default, or a stricter parameter)
+        try:
+            effective_permission_mode = _mode_name(default_permission_mode)
+            asked = _mode_name(permission_mode)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "output": None}
+        if asked and _is_stricter(asked, effective_permission_mode):
+            effective_permission_mode = asked
+
+        from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+        parent = (_active_turn_cancel.get() or (None,))[0]
+        hook_session_id = session_id or _get_parent_session_id(parent)
 
         if background:
             # Enqueue on the existing background job runner. Depth and
             # permission/tool scoping are captured in the closure below so
             # the backgrounded subagent runs under exactly the same
             # constraints as a synchronous one.
+            from uuid import uuid4
+
             from praisonaiagents.background.job_manager import get_job_manager
 
             job_manager = get_job_manager()
+            job_id = uuid4().hex[:12]
 
+            from ..memory.scope import get_memory_user_id, memory_user_scope
+            from ..session.context import (
+                clear_session_context,
+                get_session_context,
+                set_session_context,
+            )
+
+            from .injected import current_conversation_id
+
+            turn_session_id = current_conversation_id()
+
+            # The worker thread has no turn context: carry the turn's memory user
+            # and the conversation's id.
+            @memory_user_scope(get_memory_user_id())
             def _job() -> Dict[str, Any]:
-                return _run_subagent(
-                    task=task,
-                    agent_name=agent_name,
-                    context=context,
-                    tools=tools,
-                    effective_llm=effective_llm,
-                    effective_permission_mode=effective_permission_mode,
-                    parent_depth=parent_depth,
-                )
+                token = set_session_context(session_id=turn_session_id)
+                try:
+                    return _run_subagent(
+                        task=task,
+                        agent_name=agent_name,
+                        context=context,
+                        tools=tools,
+                        effective_llm=effective_llm,
+                        effective_permission_mode=effective_permission_mode,
+                        parent_depth=parent_depth,
+                        session_id=hook_session_id,
+                        job_id=job_id,
+                    )
+                finally:
+                    clear_session_context(token)
 
             # Capture origin/delivery context so a gateway can route the
             # result back to the originating conversation when the job
@@ -356,19 +514,52 @@ def create_subagent_tool(
             origin: Dict[str, Any] = {}
             job_on_complete = None
             if deliver:
+                # Fill the origin from the current turn (still in scope here)
+                # rather than from the model; explicit arguments still win.
+                from praisonaiagents.session.context import get_outbound_messenger
+
+                ctx = get_session_context()
+                use_ctx = not chat_id or chat_id == ctx.chat_id
+                # The turn's account belongs to the turn's platform only; a
+                # different one (or ``platform/account``) names its own.
+                same_platform = (
+                    not platform or platform.lower() == ctx.platform.lower()
+                )
                 origin = {
                     "deliver": deliver,
-                    "platform": platform,
-                    "chat_id": chat_id,
-                    "thread_id": thread_id,
+                    "platform": platform or (ctx.platform if use_ctx else ""),
+                    "account": ctx.account if use_ctx and same_platform else "",
+                    "chat_id": chat_id or ctx.chat_id,
+                    "thread_id": thread_id or (ctx.thread_id if use_ctx else ""),
                     "session_id": session_id,
+                    "user_id": ctx.user_id,
                     "task": task,
                 }
                 if on_job_complete is not None:
                     job_on_complete = on_job_complete
+                else:
+                    # Auto-send only back to the turn's own chat and only if
+                    # the send policy allows it (as ``send_message`` does);
+                    # any other target needs an explicit ``on_job_complete``.
+                    from .messaging_tools import _check_send_policy
 
-            job_id = job_manager.start_job(
+                    messenger = get_outbound_messenger()
+                    same_chat = (
+                        (not chat_id or chat_id == ctx.chat_id)
+                        and (not platform or platform == ctx.platform)
+                        and (not thread_id or thread_id == ctx.thread_id)
+                    )
+                    if (
+                        messenger is not None
+                        and deliver == "origin"
+                        and same_chat
+                        and _check_send_policy(deliver) is None
+                    ):
+                        job_on_complete = _messenger_delivery(messenger)
+
+            job_manager.start_job(
                 _job,
+                job_id=job_id,
                 on_complete=job_on_complete,
                 origin=origin,
             )
@@ -385,15 +576,22 @@ def create_subagent_tool(
                 handle["deliver"] = deliver
             return handle
 
-        return _run_subagent(
-            task=task,
-            agent_name=agent_name,
-            context=context,
-            tools=tools,
-            effective_llm=effective_llm,
-            effective_permission_mode=effective_permission_mode,
-            parent_depth=parent_depth,
-        )
+        # A foreground subagent is work the parent turn must not be superseded
+        # in the middle of: mark it on the parent's interrupt controller so the
+        # gateway's ``interrupt`` busy-mode queues new messages instead.
+        from praisonaiagents.agent.interrupt import protect_turn
+
+        with protect_turn(getattr(parent, "interrupt_controller", None)):
+            return _run_subagent(
+                task=task,
+                agent_name=agent_name,
+                context=context,
+                tools=tools,
+                effective_llm=effective_llm,
+                effective_permission_mode=effective_permission_mode,
+                parent_depth=parent_depth,
+                session_id=hook_session_id,
+            )
 
     def subagent_result(job_id: str, wait: bool = False) -> Dict[str, Any]:
         """
@@ -417,32 +615,17 @@ def create_subagent_tool(
         job_manager = get_job_manager()
         try:
             if wait:
-                try:
-                    result = job_manager.get_result(job_id)
-                except KeyError:
-                    return {
-                        "success": False,
-                        "job_id": job_id,
-                        "error": f"Job '{job_id}' not found",
-                    }
-                except Exception as e:
-                    # The worker failed or was cancelled. Surface the same
-                    # clean failure shape the non-blocking path returns
-                    # instead of re-raising to the caller.
-                    return {
-                        "success": False,
-                        "job_id": job_id,
-                        "status": JobStatus.FAILED.value,
-                        "error": str(e),
-                    }
-                return {
-                    "success": True,
-                    "job_id": job_id,
-                    "status": JobStatus.COMPLETED.value,
-                    "result": result,
-                }
-
-            info = job_manager.get_job_info(job_id)
+                info, future = job_manager._get_job_snapshot(job_id)
+                if future is not None:
+                    try:
+                        future.result()
+                    except Exception:
+                        # The matching JobInfo below carries failure or
+                        # cancellation details for this exact future.
+                        logger.debug("Background subagent job %s raised", job_id,
+                                     exc_info=True)
+            else:
+                info = job_manager.get_job_info(job_id)
         except KeyError:
             return {
                 "success": False,
@@ -515,12 +698,12 @@ def create_subagent_tool(
                 },
                 "llm": {
                     "type": "string",
-                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-4o-mini', 'claude-3-sonnet')",
+                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-6-luna', 'anthropic/claude-sonnet-4-5')",
                 },
                 "permission_mode": {
                     "type": "string",
                     "enum": ["default", "accept_edits", "dont_ask", "bypass_permissions", "plan"],
-                    "description": "Optional permission mode for the subagent (default, accept_edits, dont_ask, bypass_permissions, plan)",
+                    "description": "Optional stricter permission mode for the subagent (plan: read only; dont_ask: refuse what needs approval). A looser mode than it already has is ignored.",
                 },
                 "background": {
                     "type": "boolean",

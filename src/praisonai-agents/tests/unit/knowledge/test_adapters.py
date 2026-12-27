@@ -4,6 +4,7 @@ Unit tests for Knowledge Adapters.
 Tests Mem0Adapter lazy loading and normalization.
 """
 
+import os
 import sys
 import importlib
 from types import SimpleNamespace
@@ -11,6 +12,215 @@ import pytest
 from unittest.mock import MagicMock
 
 from praisonaiagents.knowledge.protocols import ScopeRequiredError
+
+
+@pytest.fixture
+def sqlite_knowledge(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge import Knowledge
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    knowledge = Knowledge(config={"vector_store": {"provider": "sqlite"}})
+    adapter = knowledge.memory
+    assert isinstance(adapter, SQLiteKnowledgeAdapter)
+    yield knowledge
+    adapter._get_conn().close()
+
+
+def test_sqlite_knowledge_honors_configured_db_path(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge import Knowledge
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "False")
+    db_path = tmp_path / "custom-knowledge.db"
+    config = {
+        "vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}
+    }
+    scope = {"user_id": "test-user"}
+    text = "The pilot project uses a blue notebook."
+    writer = Knowledge(config=config, verbose=True)
+    assert isinstance(writer.memory, SQLiteKnowledgeAdapter)
+    try:
+        assert writer.store(text, **scope).success
+    finally:
+        writer.memory._get_conn().close()
+
+    assert db_path.is_file()
+    assert not (tmp_path / "knowledge.db").exists()
+
+    reader = Knowledge(config=config, verbose=True)
+    try:
+        assert [item.text for item in reader.search("blue notebook", **scope).results] == [text]
+    finally:
+        reader.memory._get_conn().close()
+
+
+def test_sqlite_knowledge_db_path_precedence_and_fallback(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    explicit = tmp_path / "explicit.db"
+    config_path = tmp_path / "configured.db"
+    config = {
+        "vector_store": {"provider": "sqlite", "config": {"db_path": str(config_path)}}
+    }
+    adapter = SQLiteKnowledgeAdapter(config=config, db_path=explicit)
+    adapter._get_conn().close()
+    assert explicit.is_file()
+    assert not config_path.exists()
+
+    # Do not reinterpret a different provider's configuration during fallback.
+    config["vector_store"]["provider"] = "chroma"
+    adapter = SQLiteKnowledgeAdapter(config=config)
+    adapter._get_conn().close()
+    assert (tmp_path / ".praisonai" / "knowledge" / "knowledge.db").is_file()
+    assert not (tmp_path / "knowledge.db").exists()
+    assert not config_path.exists()
+
+
+def _store_in_sqlite(db_path, text):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    adapter = SQLiteKnowledgeAdapter(db_path=db_path)
+    try:
+        assert adapter.add(text, user_id="test-user").success
+    finally:
+        adapter._get_conn().close()
+
+
+def _texts_in_default_sqlite():
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    adapter = SQLiteKnowledgeAdapter()
+    try:
+        return [item.text for item in adapter.get_all(user_id="test-user").results]
+    finally:
+        adapter._get_conn().close()
+
+
+def test_sqlite_knowledge_default_reads_file_of_earlier_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _store_in_sqlite(tmp_path / "knowledge.db", "old entry")
+
+    assert _texts_in_default_sqlite() == ["old entry"]
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_default_prefers_project_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    project_file = tmp_path / ".praisonai" / "knowledge" / "knowledge.db"
+    project_file.parent.mkdir(parents=True)
+    _store_in_sqlite(tmp_path / "knowledge.db", "old entry")
+    _store_in_sqlite(project_file, "project entry")
+
+    assert _texts_in_default_sqlite() == ["project entry"]
+
+
+def test_sqlite_knowledge_explicit_path_creates_no_project_folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _store_in_sqlite(tmp_path / "explicit.db", "entry")
+
+    assert (tmp_path / "explicit.db").is_file()
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_empty_explicit_path_uses_a_temporary_database(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    adapter = SQLiteKnowledgeAdapter(db_path="")
+    conn = adapter._get_conn()
+    try:
+        assert conn.execute("PRAGMA database_list").fetchone()[2] == ""
+    finally:
+        conn.close()
+    assert not (tmp_path / ".praisonai").exists()
+
+
+def test_sqlite_knowledge_default_path_survives_chdir(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    project = tmp_path / "project"
+    elsewhere = tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(project)
+    adapter = SQLiteKnowledgeAdapter()
+    adapter._get_conn().close()
+    del adapter._local.conn  # the next use connects again, as in a new thread
+
+    monkeypatch.chdir(elsewhere)
+    try:
+        assert os.path.isabs(adapter.db_path)
+        assert adapter.add("entry", user_id="test-user").success
+    finally:
+        adapter._get_conn().close()
+
+    assert list(elsewhere.iterdir()) == []
+    monkeypatch.chdir(project)
+    assert _texts_in_default_sqlite() == ["entry"]
+
+
+def test_sqlite_knowledge_search_matches_natural_language(sqlite_knowledge):
+    scope = {"user_id": "customer", "agent_id": "support", "run_id": "current"}
+    refund = "Refunds are accepted within 30 days of purchase with a receipt."
+    assert sqlite_knowledge.store(
+        "Refund requests go through the support team.", **scope, metadata={"kind": "policy"}
+    ).success
+    assert sqlite_knowledge.store(refund, **scope, metadata={"kind": "policy"}).success
+    question = "How many days do I have to get a refund?"
+    for other_scope in (
+        {**scope, "user_id": "another-customer"},
+        {**scope, "agent_id": "another-agent"},
+        {**scope, "run_id": "another-run"},
+    ):
+        assert sqlite_knowledge.store(question, **other_scope, metadata={"kind": "policy"}).success
+    assert sqlite_knowledge.store(question, **scope, metadata={"kind": "draft"}).success
+
+    results = sqlite_knowledge.search(question, **scope, filters={"kind": "policy"}, limit=1)
+
+    assert [item.text for item in results.results] == [refund]
+
+
+def test_sqlite_knowledge_search_keeps_exact_phrase_first(sqlite_knowledge):
+    scope = {"agent_id": "support"}
+    exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("Ask support for a refund.", **scope).success
+    assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
+    assert sqlite_knowledge.store(exact, **scope).success
+
+    results = sqlite_knowledge.search("refund policy", **scope, limit=2)
+
+    assert [item.text for item in results.results] == [exact, "A refund is available under this policy."]
+    assert sqlite_knowledge.search("where is it?", **scope).results == []
+
+
+def test_sqlite_knowledge_search_skips_keyword_query_when_phrase_fills_limit(sqlite_knowledge):
+    scope = {"agent_id": "support"}
+    exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
+    assert sqlite_knowledge.store(exact, **scope).success
+
+    statements = []
+    conn = sqlite_knowledge.memory._get_conn()
+    conn.set_trace_callback(statements.append)
+    try:
+        results = sqlite_knowledge.search("refund policy", **scope, limit=1)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert [item.text for item in results.results] == [exact]
+    searches = [statement for statement in statements if statement.lstrip().startswith("SELECT id, content, metadata")]
+    assert len(searches) == 1
+    assert searches[0].count("content LIKE") == 1
 
 
 class TestMem0AdapterLazyLoading:

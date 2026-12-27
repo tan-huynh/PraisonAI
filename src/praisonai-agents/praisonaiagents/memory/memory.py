@@ -11,7 +11,6 @@ from praisonaiagents._logging import get_logger
 from datetime import datetime, timezone
 
 # Decomposed memory functionality - imported as mixins for backward compatibility
-from .search import SearchMixin
 from .core import MemoryCoreMixin
 
 # Protocol-driven imports (AGENTS.md compliant)
@@ -21,8 +20,8 @@ from .adapters.sqlite_adapter import SqliteMemoryAdapter
 from .adapters.factories import sanitize_chroma_metadata
 from ..llm.model_providers import default_auxiliary_model
 
-# Disable litellm telemetry before any imports
-os.environ["LITELLM_TELEMETRY"] = "False"
+# Disable litellm telemetry before any imports, unless the host chose (T-07)
+os.environ.setdefault("LITELLM_TELEMETRY", "False")
 
 # Set up logger using centralized logging utility
 logger = get_logger(__name__, extra_data={"subsystem": "memory"})
@@ -37,9 +36,12 @@ logging.addLevelName(TRACE_LEVEL, 'TRACE')
 # must remain stable across turns for the same agent session (no timestamps/ids).
 CACHE_BOUNDARY = "--- CACHE_BOUNDARY ---"
 
+# Atlas vector search caps numCandidates and requires limit <= numCandidates.
+_ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
 
-class Memory(SearchMixin, MemoryCoreMixin):
+
+class Memory(MemoryCoreMixin):
     """
     A single-file memory manager covering:
     - Short-term memory (STM) for ephemeral context
@@ -328,8 +330,17 @@ class Memory(SearchMixin, MemoryCoreMixin):
         # compatible).
         suffix = self._path_safe_suffix(self.cfg.get("user_id"))
 
-        config["short_db"] = self.cfg.get("short_db", os.path.join(project_data, f"short_term{suffix}.db"))
-        config["long_db"] = self.cfg.get("long_db", os.path.join(project_data, f"long_term{suffix}.db"))
+        # ``db_path`` is a documented single-file alias for the sqlite backend
+        # (MemoryConfig(backend="sqlite", config={"db_path": ...})). Without this
+        # it was silently dropped and both agents fell back to the per-user
+        # default paths, so a caller-supplied shared file never took effect and
+        # cross-instance recall failed. An explicit short_db/long_db still wins.
+        db_path = self.cfg.get("db_path")
+        default_short = db_path or os.path.join(project_data, f"short_term{suffix}.db")
+        default_long = db_path or os.path.join(project_data, f"long_term{suffix}.db")
+
+        config["short_db"] = self.cfg.get("short_db", default_short)
+        config["long_db"] = self.cfg.get("long_db", default_long)
         config["rag_db_path"] = self.cfg.get("rag_db_path", os.path.join(project_data, f"chroma_db{suffix}"))
         config["collection_name"] = self.cfg.get("collection_name", f"memory_store{suffix}")
         config["verbose"] = self.verbose
@@ -373,8 +384,15 @@ class Memory(SearchMixin, MemoryCoreMixin):
         # per-user store paths derived in _get_adapter_config (explicit paths win).
         suffix = self._path_safe_suffix(self.cfg.get("user_id"))
 
-        self.short_db = self.cfg.get("short_db", os.path.join(project_data, f"short_term{suffix}.db"))
-        self.long_db = self.cfg.get("long_db", os.path.join(project_data, f"long_term{suffix}.db"))
+        # Honor the ``db_path`` single-file alias here too so the legacy direct
+        # connections (_get_stm_conn/_get_ltm_conn) point at the caller-supplied
+        # file, matching _get_adapter_config. Explicit short_db/long_db still win.
+        db_path = self.cfg.get("db_path")
+        default_short = db_path or os.path.join(project_data, f"short_term{suffix}.db")
+        default_long = db_path or os.path.join(project_data, f"long_term{suffix}.db")
+
+        self.short_db = self.cfg.get("short_db", default_short)
+        self.long_db = self.cfg.get("long_db", default_long)
         
         # Only create separate SQLite adapter if primary adapter is not SQLite
         if self.provider != "sqlite":
@@ -510,11 +528,15 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            # The direct-SQLite paths read and write short_mem; create it so a
+            # first search or fallback write cannot fail on a missing table (R-02).
+            self._local.stm_conn.execute(
+                "CREATE TABLE IF NOT EXISTS short_mem (id TEXT PRIMARY KEY, content TEXT, meta TEXT, created_at REAL)"
+            )
             self._local.stm_conn.commit()
             
-            # Register connection for cleanup
-            with self._connection_lock:
-                self._all_connections.add(self._local.stm_conn)
+            # Register connection for cleanup (also reclaims dead threads' connections)
+            self._sqlite_adapter._register_connection(self._local.stm_conn)
         return self._local.stm_conn
 
     def _get_ltm_conn(self):
@@ -530,11 +552,15 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            # The direct-SQLite paths read and write long_mem; create it so a
+            # first search or fallback write cannot fail on a missing table (R-02).
+            self._local.ltm_conn.execute(
+                "CREATE TABLE IF NOT EXISTS long_mem (id TEXT PRIMARY KEY, content TEXT, meta TEXT, created_at REAL)"
+            )
             self._local.ltm_conn.commit()
             
-            # Register connection for cleanup
-            with self._connection_lock:
-                self._all_connections.add(self._local.ltm_conn)
+            # Register connection for cleanup (also reclaims dead threads' connections)
+            self._sqlite_adapter._register_connection(self._local.ltm_conn)
         return self._local.ltm_conn
 
     def _log_verbose(self, msg: str, level: int = logging.INFO):
@@ -683,6 +709,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             accuracy, weights, evaluator_quality
         )
         metadata = self._stamp_provenance(metadata, trust, origin)
+        metadata = self._stamp_user_id(metadata)
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID and timestamp once
@@ -764,7 +791,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             return results
         return [
             r for r in results
-            if all(r.get("metadata", {}).get(k) == v for k, v in metadata_filter.items())
+            if all((r.get("metadata") or {}).get(k) == v for k, v in metadata_filter.items())
         ]
 
     @staticmethod
@@ -789,6 +816,49 @@ class Memory(SearchMixin, MemoryCoreMixin):
         if origin is not None:
             metadata["origin"] = origin
         return metadata
+
+    owner_id = None  # the named user of a session, who wins over the one in cfg
+
+    @property
+    def _default_user_id(self) -> Optional[str]:
+        """The user of a write or a context read that names nobody: the gateway turn's, if any."""
+        from .scope import get_memory_user_id
+
+        return get_memory_user_id() or self.owner_id or self.cfg.get("user_id")
+
+    def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Default ``metadata["user_id"]`` to this store's configured user_id.
+
+        User-scoped search post-filters on ``metadata.user_id``; without the
+        stamp, facts saved via ``agent.store_memory()`` were invisible to the
+        same user's recall (#6040). An explicit metadata user_id still wins.
+        """
+        user_id = self._default_user_id
+        if not user_id:
+            return metadata or {}
+        return {"user_id": user_id, **(metadata or {})}
+
+    # The mixin's writers reach the adapter directly, so they are stamped here.
+    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None,
+                                    quality_score: Optional[float] = None, user_id: Optional[str] = None,
+                                    auto_promote: bool = True, **kwargs):
+        if user_id:
+            metadata = {"user_id": user_id, **(metadata or {})}
+        metadata = self._stamp_user_id(metadata)
+        return super().store_short_term_structured(content, metadata, quality_score, user_id, auto_promote, **kwargs)
+
+    async def store_short_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_short_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    async def store_long_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_long_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    @staticmethod
+    def _fetch_limit(limit, metadata_filter=None, min_trust=None, min_quality=0.0, relevance_cutoff=0.0):
+        """Rows to fetch before post-filtering, so filtered-out rows don't use up ``limit``."""
+        if metadata_filter or min_trust is not None or min_quality > 0 or relevance_cutoff > 0:
+            return limit * 10
+        return limit
 
     @staticmethod
     def _filter_by_trust(
@@ -839,12 +909,17 @@ class Memory(SearchMixin, MemoryCoreMixin):
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Over-fetch when a metadata_filter is present so scoped results
             # ranked beyond `limit` are still evaluated before truncation.
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
             results = self._safe_mem0_search(self.mem0_client, **search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
+            if min_quality > 0:
+                filtered = [
+                    r for r in filtered
+                    if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality
+                ]
             filtered = self._apply_metadata_filter(filtered, metadata_filter)
             return self._filter_by_trust(filtered, min_trust)[:limit]
             
@@ -853,7 +928,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 results = []
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 
                 # If vector search is enabled and we have embeddings
                 if self.use_vector_search and hasattr(self, "_get_embedding"):
@@ -866,8 +941,8 @@ class Memory(SearchMixin, MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
-                                    "limit": fetch_limit
+                                    "numCandidates": min(fetch_limit * 10, _ATLAS_MAX_VECTOR_CANDIDATES),
+                                    "limit": min(fetch_limit, _ATLAS_MAX_VECTOR_CANDIDATES)
                                 }
                             },
                             {
@@ -925,7 +1000,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 resp = self.chroma_col.query(
                     query_embeddings=[query_embedding],
                     n_results=fetch_limit
@@ -961,7 +1036,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 try:
                     # Over-fetch when a metadata_filter is present so post-filtering
                     # can still return up to `limit` scoped results.
-                    adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                    adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                     adapter_results = self.memory_adapter.search_short_term(query, limit=adapter_limit, **kwargs)
                     adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                     if min_quality > 0:
@@ -985,7 +1060,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             # Local fallback
             conn = self._get_stm_conn()
             c = conn.cursor()
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             rows = c.execute(
                 "SELECT id, content, meta FROM short_mem WHERE content LIKE ? LIMIT ?",
                 (f"%{query}%", fetch_limit)
@@ -1061,6 +1136,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             accuracy, weights, evaluator_quality
         )
         metadata = self._stamp_provenance(metadata, trust, origin)
+        metadata = self._stamp_user_id(metadata)
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID
@@ -1197,7 +1273,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
         # Over-fetch from every backend when a metadata_filter is present so
         # scoped records ranked beyond `limit` survive the post-filter applied
         # before the final `[:limit]` truncation below.
-        fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+        fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
 
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Pass rerank and other kwargs to Mem0 search
@@ -1224,8 +1300,8 @@ class Memory(SearchMixin, MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
-                                    "limit": fetch_limit
+                                    "numCandidates": min(fetch_limit * 10, _ATLAS_MAX_VECTOR_CANDIDATES),
+                                    "limit": min(fetch_limit, _ATLAS_MAX_VECTOR_CANDIDATES)
                                 }
                             },
                             {
@@ -1322,8 +1398,11 @@ class Memory(SearchMixin, MemoryCoreMixin):
             try:
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
-                adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
-                adapter_results = self.memory_adapter.search_long_term(query, limit=adapter_limit, **kwargs)
+                adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
+                search = self.memory_adapter.search_long_term
+                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
+                    kwargs["user_id"] = user_id
+                adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
                     adapter_results = [
@@ -1717,17 +1796,20 @@ class Memory(SearchMixin, MemoryCoreMixin):
 
         Convenience wrapper over :meth:`delete_memory` /
         :meth:`delete_memories_matching`. Provide exactly one of
-        ``memory_id`` or ``query``.
+        ``memory_id`` or ``query``. Defaults to long-term memory, like
+        ``remember()`` and ``recall()``. Use ``memory_type`` to select another tier.
         """
         if (memory_id is None) == (query is None):
             raise ValueError("forget() requires exactly one of 'memory_id' or 'query'")
+        # Scope deletion to long-term memory to mirror remember()/recall(),
+        # which operate on long-term storage only. Short-term and long-term ids
+        # come from separate sequences, so an unscoped id delete would also
+        # remove an unrelated short-term row that happens to share the id.
+        kwargs.setdefault("memory_type", "long_term")
         if memory_id is not None:
             return 1 if self.delete_memory(memory_id, **kwargs) else 0
         if not query.strip():
             raise ValueError("forget() query must be a non-empty string")
-        # Scope query-based deletion to long-term memory to mirror
-        # remember()/recall(), which operate on long-term storage only.
-        kwargs.setdefault("memory_type", "long_term")
         return self.delete_memories_matching(query, **kwargs)
 
     # -------------------------------------------------------------------------
@@ -1741,11 +1823,15 @@ class Memory(SearchMixin, MemoryCoreMixin):
         data = f"Entity {name}({type_}): {desc} | relationships: {relations}"
         self.store_long_term(data, metadata={"category": "entity"})
 
-    def search_entity(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    def search_entity(self, query: str, limit: int = 5, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Filter to items that have metadata 'category=entity'.
         """
-        all_hits = self.search_long_term(query, limit=20)  # gather more
+        # Only pass user_id when set, so unscoped stores keep calling
+        # (possibly overridden) search_long_term with its original signature.
+        user_id = user_id or self._default_user_id
+        scope = {"user_id": user_id} if user_id else {}
+        all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
         ents = []
         for h in all_hits:
             meta = h.get("metadata") or {}
@@ -1822,13 +1908,19 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 self._log_verbose(f"Error searching MongoDB user memory: {e}", logging.ERROR)
                 return []
         else:
-            hits = self.search_long_term(query, limit=20)
-            filtered = []
-            for h in hits:
-                meta = h.get("metadata", {})
-                if meta.get("user_id") == user_id:
-                    filtered.append(h)
-            return filtered[:limit]
+            search = self.search_long_term
+            adapter_search = getattr(getattr(self, "memory_adapter", None), "search_long_term", None)
+            if (
+                getattr(search, "__func__", None) is Memory.search_long_term
+                and getattr(adapter_search, "__func__", None) is SqliteMemoryAdapter.search_long_term
+            ):
+                # SQLite can scope before ranking and limiting.
+                return search(query, limit=limit, user_id=user_id)
+            # Preserve the call signature of legacy overrides and adapters.
+            # Fetch a wider candidate set before applying the user filter.
+            return self._apply_metadata_filter(
+                search(query, limit=max(20, limit * 10)), {"user_id": user_id},
+            )[:limit]
 
     def search(self, query: str, user_id: Optional[str] = None, agent_id: Optional[str] = None, 
                run_id: Optional[str] = None, limit: int = 5, rerank: bool = False, **kwargs) -> List[Dict[str, Any]]:
@@ -2038,9 +2130,15 @@ class Memory(SearchMixin, MemoryCoreMixin):
 
         # Add each section
         # First get all results
-        short_term = self.search_short_term(q, limit=max_items)
-        long_term = self.search_long_term(q, limit=max_items)
-        entities = self.search_entity(q, limit=max_items)
+        # Scope every tier to the effective user so a shared store never
+        # injects another user's memories into this prompt (#6353).
+        # Only pass user_id when one is set, so unscoped stores keep calling
+        # (possibly overridden) search methods with the original signature.
+        user_id = user_id or self._default_user_id
+        scope = {"user_id": user_id} if user_id else {}
+        short_term = self.search_short_term(q, limit=max_items, **scope)
+        long_term = self.search_long_term(q, limit=max_items, **scope)
+        entities = self.search_entity(q, limit=max_items, **scope)
         user_mem = self.search_user_memory(user_id, q, limit=max_items) if user_id else []
 
         # Apply stable sorting to ensure deterministic order for prompt caching
@@ -2149,7 +2247,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             return ""
         # Propagate the effective user id so user-scoped memories are included and
         # cross-user records are not returned by a shared Memory instance.
-        user_id = kwargs.get("user_id") or self.cfg.get("user_id")
+        user_id = kwargs.get("user_id") or self._default_user_id
         return self.build_context_for_task(
             task_descr=query,
             user_id=user_id,
@@ -2264,16 +2362,25 @@ class Memory(SearchMixin, MemoryCoreMixin):
                     _endpoint_kwargs["api_base"] = _configured_base_url
                     _endpoint_kwargs["api_key"] = _configured_api_key
 
-                response = litellm.completion(
-                    model=model_name,
-                    messages=[{
+                from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+                _call_kwargs = {
+                    "model": model_name,
+                    "messages": [{
                         "role": "user", 
                         "content": custom_prompt or default_prompt
                     }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3,
-                    **_endpoint_kwargs
-                )
+                    "response_format": {"type": "json_object"},
+                    **_endpoint_kwargs,
+                }
+                if is_gpt6_luna_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                    _call_kwargs["reasoning_effort"] = "none"
+                    _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                    # A LiteLLM whose model list predates Luna refuses the temperature.
+                    _call_kwargs["drop_params"] = True
+                elif not is_reasoning_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                response = litellm.completion(**_call_kwargs)
             elif openai_available:
                 # Fallback to OpenAI client
                 from openai import OpenAI
@@ -2290,15 +2397,20 @@ class Memory(SearchMixin, MemoryCoreMixin):
                     _client_kwargs["api_key"] = _configured_api_key
                 client = OpenAI(**_client_kwargs)
                 
-                response = client.chat.completions.create(
-                    model=default_auxiliary_model(llm),
-                    messages=[{
-                        "role": "user", 
-                        "content": custom_prompt or default_prompt
-                    }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3
+                from ..llm.openai_client import _normalize_chat_params
+                _aux_model = default_auxiliary_model(llm)
+                _req_kwargs = _normalize_chat_params(
+                    {
+                        "model": _aux_model,
+                        "messages": [{
+                            "role": "user", 
+                            "content": custom_prompt or default_prompt
+                        }],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.3,
+                    }
                 )
+                response = client.chat.completions.create(**_req_kwargs)
             else:
                 logger.error("Neither litellm nor openai available for quality calculation")
                 return {
@@ -2378,7 +2490,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
             else self.search_long_term
         )
         
-        results = search_func(query, limit=limit)
+        results = search_func(query, limit=limit, min_quality=min_quality)
         logger.info(f"Found {len(results)} initial results")
         
         filtered = [
@@ -2394,8 +2506,8 @@ class Memory(SearchMixin, MemoryCoreMixin):
         # Delegate to the active adapter whenever one is configured, mirroring
         # delete_short_term/reset_short_term. Data written through the adapter
         # lives in short_term_memory/long_term_memory; the legacy SELECTs below
-        # target short_mem/long_mem, which nothing in the codebase creates, so
-        # they raise OperationalError, get swallowed, and return [] every time.
+        # target short_mem/long_mem, which the adapter never writes to, so they
+        # would return [] every time.
         if (getattr(self, "memory_adapter", None)
                 and hasattr(self.memory_adapter, "get_all_memories")):
             # Adapters expose the tier under different keys (the SQLite adapter
@@ -2513,6 +2625,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 # Remove from registry before closing
                 with self._connection_lock:
                     self._all_connections.discard(self._local.stm_conn)
+                    self._sqlite_adapter._connection_owners.pop(self._local.stm_conn, None)
                 self._local.stm_conn.close()
                 self._local.stm_conn = None
             except Exception as e:
@@ -2523,6 +2636,7 @@ class Memory(SearchMixin, MemoryCoreMixin):
                 # Remove from registry before closing
                 with self._connection_lock:
                     self._all_connections.discard(self._local.ltm_conn)
+                    self._sqlite_adapter._connection_owners.pop(self._local.ltm_conn, None)
                 self._local.ltm_conn.close()
                 self._local.ltm_conn = None
             except Exception as e:

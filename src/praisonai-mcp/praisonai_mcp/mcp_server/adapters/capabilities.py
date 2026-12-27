@@ -10,6 +10,7 @@ from typing import List, Optional
 from ..registry import register_tool
 
 logger = logging.getLogger(__name__)
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
 
 def _cap(name: str):
@@ -21,33 +22,35 @@ def register_capability_tools() -> None:
     """Register all capability-based MCP tools."""
     
     # Audio tools
-    @register_tool("praisonai.audio.transcribe")
+    @register_tool("praisonai.audio.transcribe", annotations=_READ_ONLY)
     def audio_transcribe(
         file_path: str,
-        model: str = "whisper-1",
+        model: str = "gpt-transcribe",
         language: Optional[str] = None,
     ) -> str:
         """Transcribe audio file to text."""
         transcribe = _cap("transcribe")
-        result = transcribe(audio=file_path, model=model, language=language)
+        from .extended_capabilities import _local_path
+
+        result = transcribe(audio=_local_path(file_path), model=model, language=language)
         return result.text if hasattr(result, "text") else str(result)
     
     @register_tool("praisonai.audio.speech")
     def audio_speech(
         text: str,
-        model: str = "tts-1",
+        model: Optional[str] = None,
         voice: str = "alloy",
     ) -> str:
         """Convert text to speech."""
         speech = _cap("speech")
-        result = speech(text=text, model=model, voice=voice)
+        result = speech(text=text, voice=voice, **({"model": model} if model else {}))
         return f"Audio generated: {result}"
     
     # Image tools
     @register_tool("praisonai.images.generate")
     def images_generate(
         prompt: str,
-        model: str = "dall-e-3",
+        model: str = "gpt-image-2.5-flare",
         size: str = "1024x1024",
         n: int = 1,
     ) -> str:
@@ -60,7 +63,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Embedding tools
-    @register_tool("praisonai.embed.create")
+    @register_tool("praisonai.embed.create", annotations=_READ_ONLY)
     def embed_create(
         text: str,
         model: str = "text-embedding-3-small",
@@ -73,7 +76,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Moderation tools
-    @register_tool("praisonai.moderate.check")
+    @register_tool("praisonai.moderate.check", annotations=_READ_ONLY)
     def moderate_check(text: str) -> str:
         """Check content for policy violations."""
         moderate = _cap("moderate")
@@ -84,10 +87,10 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Chat completion
-    @register_tool("praisonai.chat.completion")
+    @register_tool("praisonai.chat.completion", annotations=_READ_ONLY)
     def chat_completion(
         message: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         system_prompt: Optional[str] = None,
     ) -> str:
         """Generate chat completion."""
@@ -102,7 +105,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Rerank
-    @register_tool("praisonai.rerank")
+    @register_tool("praisonai.rerank", annotations=_READ_ONLY)
     def rerank_documents(
         query: str,
         documents: List[str],
@@ -115,7 +118,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # RAG
-    @register_tool("praisonai.rag.query")
+    @register_tool("praisonai.rag.query", annotations=_READ_ONLY)
     def rag_query(
         query: str,
         collection: str = "default",
@@ -126,7 +129,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Search
-    @register_tool("praisonai.search")
+    @register_tool("praisonai.search", annotations=_READ_ONLY)
     def search_web(query: str) -> str:
         """Search the web."""
         search = _cap("search")
@@ -134,7 +137,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Guardrails
-    @register_tool("praisonai.guardrails.check")
+    @register_tool("praisonai.guardrails.check", annotations=_READ_ONLY)
     def guardrails_check(
         text: str,
         guardrail_name: str = "default",

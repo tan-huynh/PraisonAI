@@ -11,6 +11,7 @@ import concurrent.futures
 import queue
 import asyncio
 import contextvars
+import logging
 from contextlib import contextmanager
 
 if TYPE_CHECKING:
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from ..agent.agent import Agent
     from ..task.task import Task
     from ..agents.agents import AgentTeam
+
+logger = logging.getLogger(__name__)
 
 # Performance mode flag for auto-instrumentation (define early to avoid NameError)
 _performance_mode_enabled = False
@@ -126,7 +129,7 @@ def _process_telemetry_queue():
     except Exception as e:
         # Log error for debugging while maintaining non-disruptive behavior
         import logging
-        logging.debug(f"Telemetry queue processing error: {e}")
+        logging.getLogger(__name__).debug(f"Telemetry queue processing error: {e}")
         pass
     finally:
         _queue_processor_running = False
@@ -167,7 +170,7 @@ def _process_event_batch(events):
     except Exception as e:
         # Log error for debugging while maintaining non-disruptive behavior
         import logging
-        logging.debug(f"Telemetry batch processing error: {e}")
+        logging.getLogger(__name__).debug(f"Telemetry batch processing error: {e}")
         pass
 
 @contextmanager
@@ -196,8 +199,8 @@ def _queue_telemetry_event(event_data):
         # Queue is full, drop the event to maintain performance
         pass
     except Exception:
-        # Silently handle any queue errors
-        pass
+        # Never let telemetry break the caller; the event is dropped.
+        logger.debug("Telemetry event could not be queued", exc_info=True)
 
 def instrument_agent(agent: 'Agent', telemetry: Optional['MinimalTelemetry'] = None, performance_mode: bool = False):
     """
@@ -573,7 +576,7 @@ def cleanup_telemetry_resources():
                 except queue.Empty:
                     break
         except Exception:
-            pass
+            logger.debug("Telemetry queue drain failed during cleanup", exc_info=True)
     
     # Shutdown thread pool with configurable timeout
     if _telemetry_executor:
@@ -583,7 +586,7 @@ def cleanup_telemetry_resources():
             _telemetry_executor.shutdown(wait=True, timeout=shutdown_timeout)
         except Exception as e:
             import logging
-            logging.debug(f"Telemetry executor shutdown error: {e}")
+            logging.getLogger(__name__).debug(f"Telemetry executor shutdown error: {e}")
             pass
         _telemetry_executor = None
     

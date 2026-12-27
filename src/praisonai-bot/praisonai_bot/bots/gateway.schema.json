@@ -80,6 +80,45 @@
           "default": false,
           "title": "Auto Approve",
           "type": "boolean"
+        },
+        "max_budget": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget"
+        },
+        "max_execution_time": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Execution Time"
+        },
+        "max_steps": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Steps"
         }
       },
       "title": "AgentConfigSchema",
@@ -180,6 +219,19 @@
           "default": "mention_only",
           "title": "Group Policy",
           "type": "string"
+        },
+        "system_prompt_hint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the gateway channel prompt hint. An empty string disables it.",
+          "title": "System Prompt Hint"
         },
         "allow_silence": {
           "default": false,
@@ -291,6 +343,22 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
               "type": "null"
             }
           ],
@@ -301,6 +369,22 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
             },
             {
               "type": "null"
@@ -510,8 +594,18 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
               "items": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
               },
               "type": "array"
             },
@@ -545,6 +639,19 @@
           ],
           "default": null,
           "title": "Approval Webhook Url"
+        },
+        "approval_notify_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.",
+          "title": "Approval Notify Url"
         },
         "approval_http_host": {
           "anyOf": [
@@ -1007,6 +1114,24 @@
           ],
           "default": null,
           "title": "Activity Phrases"
+        },
+        "show_todos": {
+          "default": false,
+          "description": "Show transient task text for Telegram, Discord, or Slack bot start.",
+          "title": "Show Todos",
+          "type": "boolean"
+        },
+        "stream_min_initial_chars": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Initial Chars",
+          "type": "integer"
+        },
+        "stream_min_preview_dwell_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Preview Dwell Ms",
+          "type": "integer"
         }
       },
       "title": "StreamingConfigSchema",
@@ -1122,6 +1247,72 @@
       "title": "TtsConfigSchema",
       "type": "object"
     },
+    "GatewayExecutorLimitsSchema": {
+      "additionalProperties": false,
+      "description": "Limits of one turn in its own process (``gateway.executor.limits``).",
+      "properties": {
+        "wall_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "End the process of a turn after this time.",
+          "title": "Wall Seconds"
+        },
+        "memory_mb": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+          "title": "Memory Mb"
+        }
+      },
+      "title": "GatewayExecutorLimitsSchema",
+      "type": "object"
+    },
+    "GatewayExecutorSchema": {
+      "additionalProperties": false,
+      "description": "Where the turns of WebSocket sessions run (``gateway.executor``).",
+      "properties": {
+        "kind": {
+          "enum": [
+            "in_process",
+            "subprocess"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorLimitsSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "GatewayExecutorSchema",
+      "type": "object"
+    },
     "HealthMonitorSchema": {
       "additionalProperties": false,
       "description": "Schema for the gateway channel health-monitor block (``gateway.health``).\n\nMirrors the knobs read by ``gateway/server.py`` (via\n``HealthMonitorConfig.from_dict``) so a misspelled threshold is caught at\nload time instead of silently falling back to the default.",
@@ -1182,6 +1373,34 @@
         }
       },
       "title": "HealthMonitorSchema",
+      "type": "object"
+    },
+    "HookCoalesceSchema": {
+      "additionalProperties": false,
+      "description": "``hooks[].coalesce`` \u2014 mirrors core ``CoalesceConfig`` (#5867).",
+      "properties": {
+        "group_key": {
+          "minLength": 1,
+          "title": "Group Key",
+          "type": "string"
+        },
+        "window_seconds": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "title": "Window Seconds",
+          "type": "number"
+        },
+        "max_wait_seconds": {
+          "default": 300.0,
+          "exclusiveMinimum": 0,
+          "title": "Max Wait Seconds",
+          "type": "number"
+        }
+      },
+      "required": [
+        "group_key"
+      ],
+      "title": "HookCoalesceSchema",
       "type": "object"
     },
     "HookSchema": {
@@ -1320,6 +1539,35 @@
           "default": null,
           "title": "Signature Prefix"
         },
+        "signature_scheme": {
+          "default": "hmac_hex",
+          "enum": [
+            "hmac_hex",
+            "hmac_base64",
+            "hmac_timestamped",
+            "structured"
+          ],
+          "title": "Signature Scheme",
+          "type": "string"
+        },
+        "timestamp_header": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timestamp Header"
+        },
+        "signature_tolerance_seconds": {
+          "default": 300,
+          "minimum": 0,
+          "title": "Signature Tolerance Seconds",
+          "type": "integer"
+        },
         "events": {
           "anyOf": [
             {
@@ -1351,12 +1599,84 @@
           "default": false,
           "title": "Deliver Only",
           "type": "boolean"
+        },
+        "coalesce": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookCoalesceSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
         "path"
       ],
       "title": "HookSchema",
+      "type": "object"
+    },
+    "OperatorGrantSchema": {
+      "additionalProperties": false,
+      "description": "Per-token operator grant (Issue #6253). Unknown keys are rejected so a\ntypo (``agnts``) cannot silently drop an agent confinement.",
+      "properties": {
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Scopes",
+          "type": "array"
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Agents"
+        }
+      },
+      "title": "OperatorGrantSchema",
+      "type": "object"
+    },
+    "OutboundHookSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.hooks_outbound[]`` \u2014 a core ``CommandHook`` on lifecycle events (#6140).",
+      "properties": {
+        "command": {
+          "minLength": 1,
+          "title": "Command",
+          "type": "string"
+        },
+        "events": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Events",
+          "type": "array"
+        },
+        "timeout": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        }
+      },
+      "required": [
+        "command",
+        "events"
+      ],
+      "title": "OutboundHookSchema",
       "type": "object"
     },
     "GatewayServerSchema": {
@@ -1400,6 +1720,33 @@
           ],
           "default": null,
           "title": "Bind Host"
+        },
+        "trusted_proxies": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Trusted Proxies"
+        },
+        "trust_operator_header": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Trust Operator Header"
         },
         "cors_origins": {
           "anyOf": [
@@ -1460,10 +1807,17 @@
           "anyOf": [
             {
               "additionalProperties": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "$ref": "#/$defs/OperatorGrantSchema"
+                  }
+                ]
               },
               "type": "object"
             },
@@ -1552,6 +1906,18 @@
           "default": null,
           "title": "Per Turn Timeout"
         },
+        "executor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts."
+        },
         "ssl_cert": {
           "anyOf": [
             {
@@ -1639,6 +2005,33 @@
           ],
           "default": null,
           "title": "Overflow Policy"
+        },
+        "per_user_per_minute": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Per User Per Minute"
+        },
+        "admission": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
+          "title": "Admission"
         },
         "preauth_max_connections_per_ip": {
           "anyOf": [
@@ -1740,6 +2133,19 @@
           "default": null,
           "title": "Undelivered Template"
         },
+        "notifications": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notifications"
+        },
         "api": {
           "anyOf": [
             {
@@ -1816,6 +2222,117 @@
           "default": null,
           "title": "Forensics"
         },
+        "session": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session"
+        },
+        "watchdog": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Watchdog"
+        },
+        "lifecycle": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lifecycle"
+        },
+        "logging": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Logging"
+        },
+        "tracing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tracing"
+        },
+        "hooks_idempotency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hooks Idempotency"
+        },
+        "max_concurrent_runs_per_scope": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrent Runs Per Scope"
+        },
+        "revoke_on_secret_rotation": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revoke On Secret Rotation"
+        },
         "hooks": {
           "anyOf": [
             {
@@ -1830,6 +2347,37 @@
           ],
           "default": null,
           "title": "Hooks"
+        },
+        "hooks_outbound": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/OutboundHookSchema"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hooks Outbound"
+        },
+        "tunnel": {
+          "anyOf": [
+            {
+              "enum": [
+                "cloudflared",
+                "ngrok"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tunnel"
         }
       },
       "title": "GatewayServerSchema",
@@ -1905,6 +2453,245 @@
       "default": null,
       "title": "Owner User Id"
     },
+    "allowed_users": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Allowed Users"
+    },
+    "allowlist": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Allowlist"
+    },
+    "blocklist": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Blocklist"
+    },
+    "allowed_channels": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Allowed Channels"
+    },
+    "admin_users": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Admin Users"
+    },
+    "user_allowed_commands": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "User Allowed Commands"
+    },
+    "respond_to": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To"
+    },
+    "respond_to_groups": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To Groups"
+    },
+    "respond_to_all": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To All"
+    },
     "agent": {
       "anyOf": [
         {
@@ -1937,6 +2724,31 @@
       },
       "title": "Channels",
       "type": "object"
+    },
+    "access_groups": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Access Groups"
     },
     "auto_enable_from_env": {
       "default": true,
@@ -1997,6 +2809,58 @@
       "default": null,
       "title": "Schedules"
     },
+    "rooms": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rooms"
+    },
+    "mcp_servers": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Mcp Servers"
+    },
+    "display": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Display"
+    },
     "gateway": {
       "anyOf": [
         {
@@ -2028,6 +2892,21 @@
       "type": "integer",
       "title": "Config Version",
       "description": "Stamped by `praisonai gateway doctor --fix` / `start` to track config migrations. Managed automatically."
+    },
+    "$include": {
+      "title": "Configuration Includes",
+      "description": "YAML files relative to this file, composed in order before applying its overrides.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
     }
   },
   "title": "PraisonAI Gateway / Bot Configuration",

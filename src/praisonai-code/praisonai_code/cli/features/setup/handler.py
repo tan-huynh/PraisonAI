@@ -290,8 +290,8 @@ class SetupHandler(CommandHandler):
 
         return {
             "openai": ("OpenAI", "OPENAI_API_KEY", DEFAULT_FALLBACK_MODEL),
-            "anthropic": ("Anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-20250514"),
-            "google": ("Google", "GEMINI_API_KEY", "gemini-2.5-flash"),
+            "anthropic": ("Anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-5-5"),
+            "google": ("Google", "GEMINI_API_KEY", "gemini-3.8-flash"),
             "ollama": ("Ollama", None, "llama3.2"),
             "custom": ("Custom", None, None),
         }
@@ -536,7 +536,9 @@ class SetupHandler(CommandHandler):
             return
 
         try:
-            agent = Agent(name="setup-check", llm=model)
+            # One attempt: a key/network problem should be reported now, not
+            # after the default retry backoff.
+            agent = Agent(name="setup-check", llm=model, retry=False)
             result = agent.start("Say hello in one sentence")
             if result:
                 output.print_success("Verified — your agent is working!")
@@ -702,6 +704,6 @@ class SetupHandler(CommandHandler):
             output.print_warning("agents.yaml already exists, skipping creation")
             return
         
-        agents_file.write_text(AGENTS_TEMPLATE.replace("gpt-4o-mini", model))
+        agents_file.write_text(AGENTS_TEMPLATE.replace("gpt-6-luna", model))
         output.print_success(f"Starter agents.yaml created at {agents_file}")
         output.console.print("Run [cyan]praisonai workflow run --file agents.yaml[/cyan] to test it")

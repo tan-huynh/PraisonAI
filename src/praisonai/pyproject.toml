@@ -1,7 +1,7 @@
 [project]
 name = "PraisonAI"
 dynamic = ["version"]
-description = "PraisonAI is an AI Agents Framework with Self Reflection. PraisonAI application combines PraisonAI Agents, AutoGen, and CrewAI into a low-code solution for building and managing multi-agent LLM systems, focusing on simplicity, customisation, and efficient human-agent collaboration."
+description = "Open-source Python AI agent framework that runs on your own computers, even fully offline."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10,<3.15"
@@ -12,18 +12,18 @@ dependencies = [
     "rich>=13.7",
     "markdown>=3.5",
     "pyparsing>=3.0.0",
-    "praisonaiagents>=1.7.10",
-    "praisonai-code>=0.1.9",
-    "praisonai-bot>=0.1.9",
-    "praisonai-train>=0.1.9",
-    "praisonai-browser>=0.1.9",
-    "praisonai-mcp>=0.1.11",
-    "praisonai-sandbox>=0.1.9",
-    "praisonai-deploy>=0.1.9",
+    "praisonaiagents>=1.12.0",
+    "praisonai-code>=0.3.15",
+    "praisonai-bot>=0.3.15",
+    "praisonai-train>=0.3.15",
+    "praisonai-browser>=0.3.15",
+    "praisonai-mcp>=0.3.15",
+    "praisonai-sandbox>=0.3.15",
+    "praisonai-deploy>=0.3.15",
     "python-dotenv>=0.19.0",
-    "litellm>=1.83.14,<2",
+    "litellm>=1.101.0,<1.114",  # litellm imports mcp>=2 types only in its own MCP client and proxy, which PraisonAI does not use
     "PyYAML>=6.0",
-    "mcp>=1.20.0",
+    "mcp>=1.20.0,<2",
     "typer>=0.12.0",
     "click>=8.4.2",
     "textual>=0.47.0",
@@ -56,8 +56,9 @@ openai-compat = "praisonai.endpoints.providers.openai_compat:OpenAICompatProvide
 
 [project.optional-dependencies]
 ui = [
-    "aiui>=0.3.121,<0.4",
+    "aiui>=0.3.194,<0.4",
 ]
+diagram = ["aidiagram>=0.2.5,<0.3"]
 gradio = ["gradio>=4.26.0"]
 api = [
     "flask>=3.0.0",
@@ -78,7 +79,7 @@ agentops = ["agentops>=0.3.12"]
 langfuse = ["langfuse>=3.0.0"]
 langextract = ["langextract>=1.0.0"]
 chat = [
-    "aiui>=0.3.121,<0.4",
+    "aiui>=0.3.194,<0.4",
     "tavily-python==0.5.0",
     "crawl4ai>=0.7.0",
     # Playwright also ships via praisonai-browser[all]; pin here for crawl4ai without [browser]
@@ -86,7 +87,7 @@ chat = [
     "rich"
 ]
 code = [
-    "aiui>=0.3.121,<0.4",
+    "aiui>=0.3.194,<0.4",
     "tavily-python==0.5.0",
     "crawl4ai>=0.7.0",
     # Playwright also ships via praisonai-browser[all]; pin here for crawl4ai without [browser]
@@ -121,7 +122,7 @@ tenki = [
     "praisonai-sandbox[tenki]",
 ]
 realtime = [
-    "aiui>=0.3.121,<0.4",
+    "aiui>=0.3.194,<0.4",
     "tavily-python==0.5.0",
     "crawl4ai>=0.7.0",
     "playwright>=1.47.0",    # required by crawl4ai — browsers still need: playwright install chromium
@@ -140,12 +141,26 @@ call = [
     "rich"
 ]
 # C10: training lives in praisonai-train; this extra pulls the heavy ML stack.
-train = ["praisonai-train[llm]"]
+train = ["praisonai-train[cuda]"]
 browser = ["praisonai-browser[all]"]
 mcp = ["praisonai-mcp[all]"]
+computer = [
+    "websockets>=12.0",
+    "pillow>=10.0.0",
+    "python-xlib>=0.33; sys_platform == 'linux'",
+    "dbus-next>=0.2.3; sys_platform == 'linux'",
+]
+computer-macos = [
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == 'darwin'",
+]
+computer-voice = ["websockets>=12.0", "sounddevice>=0.4.6", "onnxruntime>=1.18.0"]
 crewai = ["crewai>=0.157.0", "praisonai-tools>=0.1.0"]  # Task 2: alias to praisonai-frameworks[crewai]
 autogen = ["pyautogen==0.2.29", "praisonai-tools>=0.1.0", "crewai"]  # Task 2: alias to praisonai-frameworks[autogen]
-ag2 = ["ag2>=0.11.0", "praisonai-tools>=0.1.0"]
+# ag2 1.0 dropped the `autogen` module that `framework: autogen` runs on.
+ag2 = ["ag2>=0.11.0,<1", "praisonai-tools>=0.1.0"]
 autogen-v4 = [
     "autogen-agentchat>=0.4.0", 
     "autogen-ext[openai]>=0.4.0", 
@@ -178,7 +193,7 @@ pydantic-ai = [
     "praisonai-tools>=0.1.0",
 ]
 acp = [
-    "agent-client-protocol>=0.7.0",
+    "agent-client-protocol>=0.7.0,<2",
 ]
 flow = [
     # Visual workflow builder powered by Langflow. Provides the
@@ -229,7 +244,7 @@ all = [
     "slack-bolt>=1.18.0",
     "brotlicffi>=1.0.0",
     "aiohttp>=3.8.0",
-    "aiui>=0.3.121,<0.4",  # PraisonAI UI — dashboard + chat for onboarded bots
+    "aiui>=0.3.194,<0.4",  # PraisonAI UI — dashboard + chat for onboarded bots
     # Storage backends
     "redis>=5.0.0",
     "pymongo>=4.6.0",
@@ -246,7 +261,7 @@ observability = [
 ]
 bot = [
     "praisonai-bot[bot]",
-    "aiui>=0.3.121,<0.4",
+    "aiui>=0.3.194,<0.4",
 ]
 bot-whatsapp-web = [
     "praisonai-bot[bot-whatsapp-web]",
@@ -280,10 +295,10 @@ cockroachdb = [
 xata = [
     "psycopg2-binary>=2.9.0",
 ]
-claw = [
-    # PraisonAI 🦞 — Full dashboard + bots + memory + knowledge + gateway
-    # Install: pip install "praisonai[claw]"
-    "aiui[all]>=0.3.121,<0.4",
+dashboard = [
+    # PraisonAI 🦅 Dashboard — full UI + bots + memory + knowledge + gateway
+    # Install: pip install "praisonai[dashboard]"; run: praisonai dashboard
+    "aiui[all]>=0.3.194,<0.4",
     "praisonaiagents[all]>=1.5.40",
     "praisonai-bot[gateway,bot]>=0.0.6",
     # UI + persistence
@@ -303,6 +318,8 @@ claw = [
     # n8n integration
     "httpx>=0.27.0",
 ]
+# Same as [dashboard]; kept so existing `pip install "praisonai[claw]"` keeps working.
+claw = ["praisonai[dashboard]"]
 n8n = [
     "httpx>=0.27.0",
 ]
@@ -342,6 +359,35 @@ override-dependencies = [
     "neonize ; sys_platform == 'never'",
     "magika ; sys_platform == 'never'",
     "neo4j-graphrag ; sys_platform == 'never'",
+]
+# [flow] (Langflow) conflicts with [dashboard]/[claw] (a2a-sdk<1.0 via A2UI),
+# [crewai]/[autogen] (tomli/json-repair/pydantic pins), and [sandbox] (rich>=14);
+# install separately.
+conflicts = [
+    [
+        { extra = "flow" },
+        { extra = "dashboard" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "claw" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "crewai" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "autogen" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "sandbox" },
+    ],
+    [
+        { extra = "autogen" },
+        { extra = "train" },
+    ],
 ]
 
 [build-system]

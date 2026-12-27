@@ -4,16 +4,30 @@ Context Budgeter for PraisonAI Agents.
 Allocates token budgets across context segments based on model limits.
 """
 
+import functools
+import logging
+import sys
 from typing import Dict, Any, Optional
 from .models import BudgetAllocation
+from ..llm.model_providers import DEFAULT_MODEL
+
+logger = logging.getLogger(__name__)
 
 
 # Model token limits (context window sizes)
 MODEL_LIMITS: Dict[str, int] = {
-    # OpenAI — gpt-5 family (1M context window)
-    "gpt-5": 1047576,
-    "gpt-5-mini": 1047576,
-    "gpt-5-nano": 1047576,
+    # OpenAI — gpt-6 family (922K input context window)
+    "gpt-6-luna": 922000,
+    "gpt-6.1-terra": 922000,
+    "gpt-6-sol": 922000,
+    "gpt-6.1-sol": 922000,
+    "gpt-6.2-sol": 922000,
+    "gpt-6-astra": 922000,
+    "gpt-6.2-astra": 922000,
+    # OpenAI — gpt-5 family (272K input context window)
+    "gpt-5": 272000,
+    "gpt-5-mini": 272000,
+    "gpt-5-nano": 272000,
     # OpenAI — gpt-4.1 family (1M context window)
     "gpt-4.1": 1047576,
     "gpt-4.1-mini": 1047576,
@@ -38,13 +52,14 @@ MODEL_LIMITS: Dict[str, int] = {
     # Google
     "gemini-2.0-flash": 1048576,
     "gemini-1.5-pro": 2097152,
-    "gemini-1.5-flash": 1048576,
+    "gemini-1.5-flash": 1000000,
     # Defaults
     "default": 128000,
 }
 
 # Default output reserves by model family
 OUTPUT_RESERVES: Dict[str, int] = {
+    "gpt-6": 32768,
     "gpt-5": 32768,
     "gpt-4.1": 32768,
     "gpt-4o": 16384,
@@ -60,18 +75,47 @@ OUTPUT_RESERVES: Dict[str, int] = {
 }
 
 
+@functools.lru_cache(maxsize=1)
+def _bundled_model_cost() -> Dict[str, Any]:
+    """litellm's bundled ``model_prices_and_context_window`` data, read as JSON.
+
+    ``import litellm`` costs about 3 s and ~3,000 modules; a context-window
+    lookup only needs this one file, which litellm itself loads into
+    ``model_cost``. ``find_spec`` locates the package without importing it.
+    Returns ``{}`` when litellm is not installed.
+    """
+    try:
+        import importlib.util
+        import json
+        import os
+        spec = importlib.util.find_spec("litellm")
+        for folder in (spec.submodule_search_locations or []) if spec else []:
+            path = os.path.join(folder, "model_prices_and_context_window_backup.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    return json.load(fh)
+    except Exception:
+        logger.debug("Could not read litellm's bundled model data", exc_info=True)
+    return {}
+
+
 def _litellm_model_info(model: str) -> Optional[Dict[str, Any]]:
     """
     Look up a model's info from litellm's ``model_cost`` registry.
 
-    Lazy-imported so there is zero overhead (and no hard dependency) when
-    litellm is not installed. Returns ``None`` when litellm is absent or the
-    model is unknown.
+    Uses the live ``litellm.model_cost`` when litellm is already imported,
+    otherwise the same data from litellm's bundled JSON, so a lookup never
+    imports litellm. Returns ``None`` when litellm is absent or the model
+    is unknown.
     """
-    try:
-        from litellm import model_cost
-    except Exception:
-        return None
+    model_cost = None
+    if "litellm" in sys.modules:
+        try:
+            from litellm import model_cost
+        except Exception:
+            model_cost = None
+    if model_cost is None:
+        model_cost = _bundled_model_cost()
 
     try:
         model_lower = model.lower()
@@ -84,6 +128,52 @@ def _litellm_model_info(model: str) -> Optional[Dict[str, Any]]:
                 return model_cost[base_model]
     except Exception:
         return None
+    return None
+litellm_model_info = _litellm_model_info  # public name for other PraisonAI packages (G-22); the private name stays
+
+
+def resolved_model_limit(model: Optional[str]) -> Optional[int]:
+    """Full context window for ``model``, or None when it is unknown.
+
+    The same lookup order as :func:`get_model_limit`, without the generic
+    ``MODEL_LIMITS["default"]`` stand-in. A model whose real window happens
+    to be 128000 (``gpt-4o``) still resolves. An unrecognised name returns
+    None so a meter does not pretend the window is 128000.
+    """
+    if not model or not isinstance(model, str):
+        return None
+
+    # A local server told us the real window when it was probed. litellm knows no
+    # local tag, so without this a 40960-token model inherits the generic 128000
+    # default and compaction budgets it at three times its real room -- the
+    # server then truncates silently. No probing here: this is a cached read.
+    try:
+        from ..local.embed import context_length_for
+        probed = context_length_for(model)
+        if probed:
+            return int(probed)
+    except Exception:  # noqa: BLE001 -- budgeting must never fail on a lookup
+        logger.debug("Local context-window lookup failed for %s", model, exc_info=True)
+
+    # Prefer data-driven lookup via litellm (context window = max_input_tokens)
+    info = _litellm_model_info(model)
+    if info:
+        limit = info.get("max_input_tokens") or info.get("max_tokens")
+        if limit:
+            return int(limit)
+
+    # Exact match. "default" is the stand-in, not a model.
+    if model in MODEL_LIMITS and model != "default":
+        return MODEL_LIMITS[model]
+
+    # Partial match (e.g., "gpt-4o-2024-05-13" matches "gpt-4o")
+    model_lower = model.lower()
+    for key, limit in MODEL_LIMITS.items():
+        if key == "default":
+            continue
+        if key in model_lower or model_lower.startswith(key):
+            return limit
+
     return None
 
 
@@ -101,36 +191,118 @@ def get_model_limit(model: str) -> int:
     Returns:
         Context window size in tokens
     """
-    # A local server told us the real window when it was probed. litellm knows no
-    # local tag, so without this a 40960-token model inherits the generic 128000
-    # default and compaction budgets it at three times its real room -- the
-    # server then truncates silently. No probing here: this is a cached read.
+    return resolved_model_limit(model) or MODEL_LIMITS["default"]
+
+
+def _non_negative_int(value: Any) -> int:
+    """Token counts from providers are integers. Anything else counts as zero."""
     try:
-        from ..local.embed import context_length_for
-        probed = context_length_for(model)
-        if probed:
-            return probed
-    except Exception:  # noqa: BLE001 -- budgeting must never fail on a lookup
-        pass
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
 
-    # Prefer data-driven lookup via litellm (context window = max_input_tokens)
-    info = _litellm_model_info(model)
-    if info:
-        limit = info.get("max_input_tokens") or info.get("max_tokens")
-        if limit:
-            return limit
 
-    # Exact match
-    if model in MODEL_LIMITS:
-        return MODEL_LIMITS[model]
-    
-    # Partial match (e.g., "gpt-4o-2024-05-13" matches "gpt-4o")
-    model_lower = model.lower()
-    for key, limit in MODEL_LIMITS.items():
-        if key in model_lower or model_lower.startswith(key):
-            return limit
-    
-    return MODEL_LIMITS["default"]
+def _usage_field(usage: Any, name: str) -> Any:
+    """Read one field from a dict or an object. Missing is None, not zero."""
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return usage.get(name)
+    return getattr(usage, name, None)
+
+
+def occupancy_tokens(usage: Any) -> int:
+    """Prompt tokens that fill the window. Output tokens are ignored.
+
+    LiteLLM's Anthropic adapter already adds ``cache_read_input_tokens`` and
+    ``cache_creation_input_tokens`` into ``prompt_tokens``, so that total is
+    used as-is. A raw Anthropic usage object has only ``input_tokens`` (the
+    uncached tail) plus those cache fields, and the cache is added. OpenAI's
+    ``prompt_tokens`` already includes ``cached_tokens``; that subset is not
+    read here, so it cannot be added twice.
+    """
+    if usage is None:
+        return 0
+    prompt_raw = _usage_field(usage, "prompt_tokens")
+    input_raw = _usage_field(usage, "input_tokens")
+    prompt = _non_negative_int(prompt_raw) if prompt_raw is not None else None
+    inputted = _non_negative_int(input_raw) if input_raw is not None else None
+    extra = _non_negative_int(
+        _usage_field(usage, "cache_read_input_tokens")
+    ) + _non_negative_int(_usage_field(usage, "cache_creation_input_tokens"))
+    if prompt is not None and inputted is not None and extra:
+        if prompt >= inputted + extra:
+            return prompt
+        # prompt_tokens was copied from the uncached tail and is no larger
+        # than the cache itself. The cache is not in the total yet.
+        if prompt <= inputted and prompt <= extra:
+            return inputted + extra
+        return prompt
+    if inputted is not None and extra and prompt is None:
+        return inputted + extra
+    if prompt is not None:
+        return prompt
+    if inputted is not None:
+        return inputted
+    return 0
+
+
+def context_window_usage(
+    prompt_tokens: int,
+    model: Optional[str],
+    *,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> Optional[Dict[str, int]]:
+    """Occupancy of the full context window for one prompt.
+
+    ``prompt_tokens`` is the provider's input count. Output tokens are not
+    included. Pass Anthropic ``cache_read_input_tokens`` and
+    ``cache_creation_input_tokens``: those are excluded from Anthropic's
+    ``input_tokens`` and must be added. Do not pass OpenAI ``cached_tokens``;
+    those are already inside ``prompt_tokens``.
+
+    Returns None when there is nothing to report, or when the model window
+    is only the unknown-model default. ``percent`` is integer division of
+    the full window and may exceed 100 when the prompt is over the limit.
+
+    The dict keys are ``used``, ``limit``, and ``percent``.
+    """
+    limit = resolved_model_limit(model)
+    if not limit:
+        return None
+    used = (
+        _non_negative_int(prompt_tokens)
+        + _non_negative_int(cache_read_tokens)
+        + _non_negative_int(cache_creation_tokens)
+    )
+    if used <= 0:
+        return None
+    return {"used": used, "limit": limit, "percent": used * 100 // limit}
+
+
+def compaction_context_payload(
+    context_tokens: int,
+    model: Optional[str],
+    message_count: int = 0,
+) -> Dict[str, Any]:
+    """Snapshot passed to ``BEFORE_COMPACTION``.
+
+    ``context_tokens`` is the size of the messages about to be compacted.
+    ``context_window_size`` and ``context_usage_percent`` are present only
+    when the model window is known.
+    """
+    tokens = _non_negative_int(context_tokens)
+    payload: Dict[str, Any] = {
+        "context_tokens": tokens,
+        "message_count": _non_negative_int(message_count),
+    }
+    usage = context_window_usage(tokens, model)
+    if usage:
+        payload["context_window_size"] = usage["limit"]
+        payload["context_usage_percent"] = usage["percent"]
+    return payload
 
 
 def get_output_reserve(model: str) -> int:
@@ -147,6 +319,10 @@ def get_output_reserve(model: str) -> int:
     Returns:
         Output reserve in tokens
     """
+    return _fit_reserve_to_window(get_model_limit(model), _raw_output_reserve(model))
+
+
+def _raw_output_reserve(model: str) -> int:
     # Prefer data-driven lookup via litellm (output reserve = max_output_tokens)
     info = _litellm_model_info(model)
     if info:
@@ -161,6 +337,22 @@ def get_output_reserve(model: str) -> int:
             return reserve
     
     return OUTPUT_RESERVES["default"]
+
+
+def _fit_reserve_to_window(limit: int, reserve: int) -> int:
+    """Keep room for input when the reserve would take (nearly) the whole window.
+
+    litellm lists several local models (``ollama/llama3``, ``ollama/mistral``)
+    with ``max_output_tokens`` equal to the context window, a probed local
+    window can be smaller than the listed output limit, and the 8000-token
+    default reserve almost fills an unlisted 8k model. Reserving that much
+    leaves little or no usable input, so every turn looks full and is
+    compacted. When less than a quarter of the window would be left for
+    input, reserve a quarter of it for output instead.
+    """
+    if limit - reserve < limit // 4:
+        return max(limit // 4, 1)
+    return reserve
 
 
 class ContextBudgeter:
@@ -178,7 +370,7 @@ class ContextBudgeter:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         model_limit: Optional[int] = None,
         output_reserve: Optional[int] = None,
         # Segment budget overrides (absolute tokens)
@@ -210,7 +402,9 @@ class ContextBudgeter:
         """
         self.model = model
         self.model_limit = model_limit or get_model_limit(model)
-        self.output_reserve = output_reserve or get_output_reserve(model)
+        self.output_reserve = output_reserve or _fit_reserve_to_window(
+            self.model_limit, _raw_output_reserve(model),
+        )
         
         self.system_prompt_budget = system_prompt_budget
         self.rules_budget = rules_budget

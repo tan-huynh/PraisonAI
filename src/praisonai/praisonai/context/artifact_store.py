@@ -23,6 +23,7 @@ from praisonaiagents.context.artifacts import (
     QueueConfig,
     compute_checksum,
     generate_summary,
+    redact_content,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,19 +134,16 @@ class FileSystemArtifactStore:
         else:
             return data.decode("utf-8")
     
-    def _redact_secrets(self, content: str) -> str:
-        """Redact secrets from content."""
+    def _redact_secrets(self, content: Any) -> Any:
+        """Redact secrets from content, keeping its structure."""
         if not self.config.redact_secrets:
             return content
-        
-        redacted = content
-        for pattern in self.config.secret_patterns:
+        if isinstance(content, bytes):
             try:
-                redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
-            except re.error:
-                logger.warning(f"Invalid regex pattern: {pattern}")
-        
-        return redacted
+                return redact_content(content.decode("utf-8"), self.config.secret_patterns).encode("utf-8")
+            except UnicodeDecodeError:
+                return content  # binary data is stored as it is
+        return redact_content(content, self.config.secret_patterns)
     
     def store(
         self,
@@ -168,20 +166,21 @@ class FileSystemArtifactStore:
         # Detect MIME type
         mime_type = self._detect_mime_type(content)
         
-        # Serialize content
-        data = self._serialize_content(content, mime_type)
-        
-        # Redact secrets if text-based
-        if mime_type != "application/octet-stream":
-            data_str = data.decode("utf-8")
-            data_str = self._redact_secrets(data_str)
-            data = data_str.encode("utf-8")
+        # Redact before serializing, so that structured data stays loadable.
+        if mime_type != "application/json":
+            summary_source = self._redact_secrets(str(content))
+            stored = self._redact_secrets(content) if isinstance(content, bytes) else summary_source
+        else:
+            stored = self._redact_secrets(content)
+            # The summary of a list names only its length and the type of its items.
+            summary_source = content if isinstance(content, list) else stored
+        data = self._serialize_content(stored, mime_type)
         
         # Compute checksum
         checksum = compute_checksum(data, self.config.checksum_algorithm)
         
         # Generate summary
-        summary = generate_summary(content, self.config.summary_max_chars)
+        summary = generate_summary(summary_source, self.config.summary_max_chars)
         
         # Determine file path
         run_id = metadata.run_id or "default"
@@ -282,6 +281,9 @@ class FileSystemArtifactStore:
                 
                 # Split into lines and prepend
                 chunk_lines = chunk.split("\n")
+                if position + read_size == file_size and chunk_lines[-1] == "":
+                    # The final newline terminates a line; it does not add one.
+                    chunk_lines.pop()
                 if found_lines:
                     # Merge with previous chunk
                     chunk_lines[-1] += found_lines[0]

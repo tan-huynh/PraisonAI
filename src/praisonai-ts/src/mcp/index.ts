@@ -8,7 +8,7 @@
  * ```typescript
  * import { MCPClient } from 'praisonai';
  * 
- * const client = new MCPClient({ serverUrl: 'http://localhost:3000' });
+ * const client = new MCPClient({ serverUrl: 'http://localhost:3000/mcp' });
  * await client.connect();
  * 
  * const tools = await client.listTools();
@@ -19,7 +19,7 @@
  * ```typescript
  * import { Agent, MCPClient } from 'praisonai';
  * 
- * const mcp = new MCPClient({ serverUrl: 'http://localhost:3000' });
+ * const mcp = new MCPClient({ serverUrl: 'http://localhost:3000/mcp' });
  * await mcp.connect();
  * 
  * const agent = new Agent({
@@ -30,6 +30,15 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type { Request } from '@modelcontextprotocol/sdk/types.js';
+import { connectTimeout, createTransport, defaultConnectTimeout, isLostSession, type MCPTarget, type OAuthClientProvider } from './connect';
+import type { MCPOAuthOptions } from './oauth';
+import { toolCallOutput } from './result';
+import { connectWithin, listAllTools, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
+import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 
 /**
  * MCP Transport types
@@ -73,22 +82,34 @@ export interface MCPPrompt {
  * MCP Client configuration
  */
 export interface MCPClientConfig {
-    /** Server URL or command for stdio */
+    /** Address of the server, such as `https://example.com/mcp`. Without a path, `/mcp` (or `/sse`) is tried first */
     serverUrl?: string;
-    /** Transport type (default: 'http') */
+    /** Transport type (default: 'stdio' for a command, 'sse' for an address that ends in `/sse`, otherwise 'http') */
     transport?: MCPTransportType;
     /** Command for stdio transport */
     command?: string;
     /** Arguments for stdio transport */
     args?: string[];
-    /** Environment variables */
+    /** Variables for a local server, besides basics such as PATH and HOME */
     env?: Record<string, string>;
-    /** Connection timeout in ms */
+    /** The folder a local server runs in */
+    cwd?: string;
+    /** Connection timeout in ms (default: 30000, or 180000 for npx and other programs that may download the server) */
     timeout?: number;
+    /** Deadline for one request in ms (default: 60000, independently of connection timeout).
+     * A server that reports progress gets more time. Increase this for long-running tools.
+     */
+    requestTimeout?: number;
     /** Enable verbose logging */
     verbose?: boolean;
-    /** API key for authentication */
+    /** API key for authentication, sent as `Authorization: Bearer` */
     apiKey?: string;
+    /** Extra headers for every request */
+    headers?: Record<string, string>;
+    /** Supplies the access token */
+    authProvider?: OAuthClientProvider | SDKOAuthClientProvider;
+    /** `true` signs in with the browser when the server asks for it, and keeps the login */
+    oauth?: boolean | MCPOAuthOptions;
 }
 
 /**
@@ -126,22 +147,24 @@ export interface MCPSession {
  */
 export class MCPClient {
     readonly id: string;
-    private config: Required<MCPClientConfig>;
+    private config!: MCPClientConfig & Required<Pick<MCPClientConfig, 'transport' | 'timeout' | 'requestTimeout'>>;
     private session: MCPSession;
-    private transport: any = null;
+    private transport!: any;
+    private connecting?: Promise<void>;
+    private disconnectGeneration = 0;
+    /** Requests for the list of tools, by number: the last one sent, and the one shown. */
+    private toolLists = { asked: 0, shown: 0 };
 
     constructor(config: MCPClientConfig = {}) {
         this.id = randomUUID();
-        this.config = {
-            serverUrl: config.serverUrl ?? '',
-            transport: config.transport ?? 'http',
-            command: config.command ?? '',
-            args: config.args ?? [],
-            env: config.env ?? {},
-            timeout: config.timeout ?? 30000,
-            verbose: config.verbose ?? false,
-            apiKey: config.apiKey ?? '',
+        const local = Boolean(config.command) && !config.serverUrl;
+        const settings = {
+            ...config,
+            transport: config.transport ?? (local ? 'stdio' : /\/sse$/.test(config.serverUrl ?? '') ? 'sse' : 'http'),
+            timeout: timerDelay(config.timeout ?? (defaultConnectTimeout(config.command) > 60000 ? 180000 : 30000)),
+            requestTimeout: timerDelay(config.requestTimeout ?? 60000),
         };
+        setHidden(this, { config: settings, transport: null });
 
         this.session = {
             id: this.id,
@@ -157,6 +180,17 @@ export class MCPClient {
      */
     async connect(): Promise<void> {
         if (this.session.connected) return;
+        if (!this.connecting) {
+            const attempt = this.openConnection().finally(() => {
+                if (this.connecting === attempt) this.connecting = undefined;
+            });
+            this.connecting = attempt;
+        }
+        return this.connecting;
+    }
+
+    private async openConnection(): Promise<void> {
+        const generation = this.disconnectGeneration;
 
         if (this.config.verbose) {
             console.log(`[MCP] Connecting via ${this.config.transport}...`);
@@ -165,205 +199,173 @@ export class MCPClient {
         try {
             switch (this.config.transport) {
                 case 'stdio':
-                    await this.connectStdio();
-                    break;
                 case 'http':
                 case 'sse':
-                    await this.connectHttp();
-                    break;
                 case 'websocket':
-                    await this.connectWebSocket();
+                    await this.connectSdk(generation);
                     break;
                 default:
                     throw new Error(`Unsupported transport: ${this.config.transport}`);
             }
 
-            // Initialize session
-            await this.initialize();
+            const transport = this.transport;
+            if (!transport || generation !== this.disconnectGeneration) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
+
+            // Its own client negotiates and sends notifications/initialized.
+            const client: Client = transport.client;
+            const [serverInfo, , resources, prompts] = [
+                serverInfoOf(client),
+                ...await Promise.all([
+                    this.refreshTools(),
+                    client.getServerCapabilities()?.resources ? client.listResources().then(r => r.resources, () => []) : [],
+                    client.getServerCapabilities()?.prompts ? client.listPrompts().then(p => p.prompts, () => []) : [],
+                ]),
+            ] as const;
+            if (generation !== this.disconnectGeneration || this.transport !== transport) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
+            if (!client.transport) {
+                throw new Error(`MCP ${transport.type} connection closed during initialization`);
+            }
+            this.session.serverInfo = serverInfo;
+            this.session.resources = resources as MCPResource[];
+            this.session.prompts = prompts as MCPPrompt[];
             this.session.connected = true;
 
             if (this.config.verbose) {
                 console.log(`[MCP] Connected to ${this.session.serverInfo?.name ?? 'server'}`);
             }
         } catch (error) {
-            this.session.connected = false;
+            if (generation !== this.disconnectGeneration) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
+            if (this.transport) await this.disconnect();
             throw error;
         }
     }
 
     /**
-     * Connect via stdio (spawn process)
+     * Connect with the official SDK: a local process, streamable HTTP, SSE or a WebSocket
      */
-    private async connectStdio(): Promise<void> {
-        if (!this.config.command) {
-            throw new Error('Command is required for stdio transport');
-        }
-
-        // Lazy import child_process
-        const { spawn } = await import('child_process');
-
-        const proc = spawn(this.config.command, this.config.args, {
-            env: { ...process.env, ...this.config.env },
-            stdio: ['pipe', 'pipe', 'inherit'],
-        });
-
-        this.transport = {
-            type: 'stdio',
-            process: proc,
-            send: (message: any) => {
-                proc.stdin.write(JSON.stringify(message) + '\n');
-            },
-            receive: () => new Promise((resolve) => {
-                proc.stdout.once('data', (data) => {
-                    resolve(JSON.parse(data.toString()));
-                });
-            }),
-        };
-    }
-
-    /**
-     * Connect via HTTP
-     */
-    private async connectHttp(): Promise<void> {
-        if (!this.config.serverUrl) {
-            throw new Error('Server URL is required for HTTP transport');
-        }
-
-        this.transport = {
-            type: 'http',
-            baseUrl: this.config.serverUrl,
-            send: async (method: string, params?: any) => {
-                const response = await fetch(`${this.config.serverUrl}/mcp`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        ...(this.config.apiKey ? { 'Authorization': `Bearer ${this.config.apiKey}` } : {}),
-                    },
-                    body: JSON.stringify({
-                        jsonrpc: '2.0',
-                        id: randomUUID(),
-                        method,
-                        params: params ?? {},
-                    }),
-                });
-
-                const result = await response.json();
-                if (result.error) {
-                    throw new Error(result.error.message);
-                }
-                return result.result;
-            },
-        };
-    }
-
-    /**
-     * Connect via WebSocket
-     */
-    private async connectWebSocket(): Promise<void> {
-        if (!this.config.serverUrl) {
-            throw new Error('Server URL is required for WebSocket transport');
-        }
-
-        // Lazy import ws with type handling
-        // @ts-ignore - optional dependency
-        const wsModule = await import('ws').catch(() => null);
-        if (!wsModule) {
-            throw new Error('WebSocket transport requires ws package. Run: npm install ws');
-        }
-        const WebSocket = wsModule.default;
-
-        const ws = new WebSocket(this.config.serverUrl);
-
-        await new Promise<void>((resolve, reject) => {
-            ws.on('open', () => resolve());
-            ws.on('error', (err: Error) => reject(err));
-        });
-
-        const pendingRequests = new Map<string, { resolve: Function; reject: Function }>();
-
-        ws.on('message', (data: Buffer | string) => {
-            const message = JSON.parse(data.toString());
-            const pending = pendingRequests.get(message.id);
-            if (pending) {
-                if (message.error) {
-                    pending.reject(new Error(message.error.message));
-                } else {
-                    pending.resolve(message.result);
-                }
-                pendingRequests.delete(message.id);
+    private async connectSdk(generation: number): Promise<void> {
+        const targets = this.targets();
+        for (const [i, target] of targets.entries()) {
+            try {
+                return await this.connectTo(target, generation);
+            } catch (error) {
+                const missing = [404, 405].includes((error as { code?: number }).code ?? 0);
+                if (!missing || i === targets.length - 1 || generation !== this.disconnectGeneration) throw error;
             }
-        });
-
-        this.transport = {
-            type: 'websocket',
-            ws,
-            send: (method: string, params?: any) => new Promise((resolve, reject) => {
-                const id = randomUUID();
-                pendingRequests.set(id, { resolve, reject });
-                ws.send(JSON.stringify({
-                    jsonrpc: '2.0',
-                    id,
-                    method,
-                    params: params ?? {},
-                }));
-            }),
-        };
+        }
     }
 
-    /**
-     * Initialize MCP session
-     */
-    private async initialize(): Promise<void> {
-        // Initialize protocol
-        const initResult = await this.rpc('initialize', {
-            protocolVersion: '2024-11-05',
-            capabilities: {
-                tools: {},
-                resources: {},
-                prompts: {},
-            },
-            clientInfo: {
-                name: 'praisonai-ts',
-                version: '1.0.0',
-            },
-        });
+    /** Where the server may be, most likely first. Earlier versions added `/mcp` to every address. */
+    private targets(): MCPTarget[] {
+        const { transport, serverUrl, command, args, env, cwd, apiKey, headers, authProvider, oauth } = this.config;
+        if (transport === 'stdio') return [{ type: 'stdio', command, args, env, cwd }];
+        if (!serverUrl) throw new Error(`Server URL is required for ${{ sse: 'SSE', websocket: 'WebSocket', http: 'HTTP' }[transport]} transport`);
+        const at = (type: 'http' | 'sse' | 'websocket', path = ''): MCPTarget => {
+            const url = new URL(serverUrl);
+            if (path) url.pathname = url.pathname.replace(/\/$/, '') + path;
+            return {
+                type, url: path ? url.href : serverUrl, authProvider, oauth,
+                headers: { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...headers },
+            };
+        };
+        if (transport === 'websocket') return [at('websocket')];
+        const { pathname } = new URL(serverUrl);
+        const http = pathname === '/' ? [at('http', '/mcp'), at('http')]
+            : pathname.endsWith('/mcp') ? [at('http')] : [at('http'), at('http', '/mcp')];
+        return transport === 'sse' ? [at('sse', pathname === '/' ? '/sse' : ''), ...http] : http;
+    }
 
-        this.session.serverInfo = initResult.serverInfo;
-
-        // Notify initialized
-        await this.rpc('notifications/initialized', {});
-
-        // List available tools
-        await this.refreshTools();
+    private async connectTo(target: MCPTarget, generation: number): Promise<void> {
+        const [{ Client }, { ResultSchema, ToolListChangedNotificationSchema }, transport] = await Promise.all([
+            import('@modelcontextprotocol/sdk/client/index.js'),
+            import('@modelcontextprotocol/sdk/types.js'),
+            createTransport(target),
+        ]);
+        if (generation !== this.disconnectGeneration) {
+            throw new Error('MCP connection disconnected during initialization');
+        }
+        const client = new Client<Request>({ name: 'praisonai-ts', version: '1.0.0' });
+        // Publish before awaiting the handshake so disconnect() can close the child.
+        this.transport = {
+            type: target.type,
+            client,
+            send: (method: string, params?: any, signal?: AbortSignal) => client.request(
+                { method, params }, ResultSchema,
+                { timeout: this.config.requestTimeout, signal, ...moreTimeOnProgress },
+            ),
+            close: () => client.close(),
+        };
+        client.onclose = () => {
+            if (this.transport?.client === client) this.session.connected = false;
+        };
+        client.setNotificationHandler(ToolListChangedNotificationSchema, () => this.refreshTools());
+        try {
+            await connectWithin(client, transport, connectTimeout(transport, this.config.timeout));
+        } catch (error) {
+            await transport.close();
+            if (this.transport?.client === client) this.transport = null;
+            if (generation !== this.disconnectGeneration) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
+            throw error;
+        }
     }
 
     /**
      * Send RPC request
      */
-    private async rpc(method: string, params?: any): Promise<any> {
-        if (!this.transport) {
+    private async rpc(method: string, params?: any, transport = this.transport, signal?: AbortSignal): Promise<any> {
+        if (!transport) {
             throw new Error('Not connected');
         }
 
-        if (this.transport.type === 'stdio') {
-            this.transport.send({ jsonrpc: '2.0', id: randomUUID(), method, params });
-            return this.transport.receive();
-        }
+        return transport.send(method, params, signal);
+    }
 
-        return this.transport.send(method, params);
+    /** Send a request on the open connection, or on a new one when the server has forgotten the session. */
+    private async ask(method: string, params: any, signal?: AbortSignal): Promise<any> {
+        if (!this.session.connected) await this.connect();
+        const transport = this.transport;
+        try {
+            return await this.rpc(method, params, transport, signal);
+        } catch (error) {
+            if (!isLostSession(error)) throw error;
+            if (this.transport === transport) await this.disconnect();
+            await this.connect();
+            return this.rpc(method, params, undefined, signal);
+        }
+    }
+
+    private async discoverTools(transport: MCPClient['transport'], throwOnError = false): Promise<MCPTool[]> {
+        const page = await this.rpc('tools/list', {}, transport).catch(async error => {
+            if (throwOnError) {
+                const { ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
+                if (error?.code !== ErrorCode.MethodNotFound) throw error;
+            }
+            // A server without tools may still provide resources or prompts.
+            return { tools: [] };
+        });
+        return listAllTools<MCPTool>(page, cursor => this.rpc('tools/list', { cursor }, transport));
     }
 
     /**
-     * Refresh tools list from server
+     * Load the list of tools again. Done by itself when the server says that it changed;
+     * tools that an agent was given stay as they are.
      */
     async refreshTools(): Promise<void> {
-        try {
-            const result = await this.rpc('tools/list', {});
-            this.session.tools = result.tools ?? [];
-        } catch {
-            // Server may not support tools
-            this.session.tools = [];
-        }
+        const transport = this.transport;
+        const asked = ++this.toolLists.asked;
+        const tools = await this.discoverTools(transport, Boolean(transport?.client));
+        // The server may say that its tools changed while an earlier list is on its way.
+        if (this.transport !== transport || asked < this.toolLists.shown) return;
+        this.toolLists.shown = asked;
+        this.session.tools = tools;
     }
 
     /**
@@ -379,15 +381,21 @@ export class MCPClient {
     /**
      * Call a tool
      */
-    async callTool(name: string, args?: Record<string, any>): Promise<MCPToolResult> {
-        if (!this.session.connected) {
-            await this.connect();
-        }
-
-        return this.rpc('tools/call', {
+    async callTool(name: string, args?: Record<string, any>, options?: { signal?: AbortSignal }): Promise<MCPToolResult> {
+        return this.ask('tools/call', {
             name,
             arguments: args ?? {},
-        });
+        }, options?.signal);
+    }
+
+    /** Read a resource; `getSession().resources` lists what the server has */
+    async readResource(uri: string): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
+        return this.ask('resources/read', { uri });
+    }
+
+    /** Get a prompt; `getSession().prompts` lists what the server has */
+    async getPrompt(name: string, args?: Record<string, string>): Promise<{ description?: string; messages: any[] }> {
+        return this.ask('prompts/get', { name, arguments: args ?? {} });
     }
 
     /**
@@ -396,17 +404,16 @@ export class MCPClient {
     async getToolsAsAISDK(): Promise<any[]> {
         const tools = await this.listTools();
 
-        return tools.map(tool => ({
+        return tools.map(tool => markMcpTool({
             type: 'function',
             function: {
                 name: tool.name,
                 description: tool.description ?? `Call ${tool.name}`,
                 parameters: tool.inputSchema ?? { type: 'object', properties: {} },
             },
-            execute: async (args: any) => {
-                const result = await this.callTool(tool.name, args);
-                const textContent = result.content.find(c => c.type === 'text');
-                return textContent?.text ?? JSON.stringify(result);
+            execute: async (args: any, context?: { signal?: AbortSignal }) => {
+                const output = toolCallOutput(tool.name, await this.callTool(tool.name, args, { signal: context?.signal }));
+                return typeof output === 'string' ? output : JSON.stringify(output);
             },
         }));
     }
@@ -415,14 +422,12 @@ export class MCPClient {
      * Disconnect from server
      */
     async disconnect(): Promise<void> {
-        if (this.transport?.type === 'stdio' && this.transport.process) {
-            this.transport.process.kill();
-        } else if (this.transport?.type === 'websocket' && this.transport.ws) {
-            this.transport.ws.close();
-        }
-
+        this.disconnectGeneration++;
+        this.connecting = undefined;
+        const transport = this.transport;
         this.transport = null;
         this.session.connected = false;
+        await transport?.close();
     }
 
     /**
@@ -438,6 +443,11 @@ export class MCPClient {
     isConnected(): boolean {
         return this.session.connected;
     }
+}
+
+function serverInfoOf(client: Client): MCPSession['serverInfo'] {
+    const info = client.getServerVersion();
+    return info && { ...info, capabilities: client.getServerCapabilities() };
 }
 
 /**
@@ -460,10 +470,14 @@ export async function getMCPTools(config: MCPClientConfig): Promise<{ client: MC
 // Default export
 export default MCPClient;
 
+// Browser sign-in, for servers that use OAuth. The rest of './oauth' is loaded when a server asks for it.
+export { finishMCPAuth } from './connect';
+export type { MCPOAuthOptions, InteractiveAuthRequired } from './oauth';
+
 // Re-export MCP Server
 export {
-    MCPServer, createMCPServer,
-    type MCPServerTool, type MCPResource as MCPServerResource,
+    MCPServer, createMCPServer, serveAgents,
+    type ServeAgentsOptions, type MCPToolContext, type MCPServerTool, type MCPResource as MCPServerResource,
     type MCPPrompt as MCPServerPrompt, type MCPServerConfig
 } from './server';
 
@@ -484,5 +498,6 @@ export {
     MCPSecurity, createMCPSecurity,
     createApiKeyPolicy, createRateLimitPolicy,
     type SecurityPolicy, type SecurityResult, type SecurityContext,
-    type RateLimitConfig, type AuthMethod, type SecurityPolicyType
+    type RateLimitConfig, type AuthMethod, type SecurityPolicyType,
+    type SecurityRequest, type MCPSecurityConfig, type ApiKeyPolicyOptions, type RateLimitPolicyOptions
 } from './security';

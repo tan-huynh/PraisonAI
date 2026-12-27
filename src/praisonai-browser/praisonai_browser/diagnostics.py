@@ -8,7 +8,7 @@ Provides utilities to test each component of the browser automation system:
 - Environment configuration
 
 Usage:
-    from praisonai.browser.diagnostics import run_all_diagnostics
+    from praisonai_browser.diagnostics import run_all_diagnostics
     results = run_all_diagnostics()
 """
 
@@ -97,24 +97,34 @@ def check_api_keys() -> List[DiagnosticResult]:
     return results
 
 
-def check_api_key_valid(model: str = "gpt-4o-mini") -> DiagnosticResult:
+def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test if API key for given model is valid by making a minimal call.
     
     Args:
-        model: Model name to test (e.g., "gpt-4o-mini", "gemini/gemini-2.0-flash")
+        model: Model name to test (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash")
     
     Returns:
         DiagnosticResult with validation status
     """
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
         
+        from ._model_utils import is_gpt6_luna_model, is_reasoning_model
         # Minimal test call
-        response = litellm.completion(
-            model=model,
-            messages=[{"role": "user", "content": "Say 'ok'"}],
-            max_tokens=5,
-        )
+        _kwargs = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Say 'ok'"}],
+        }
+        if is_gpt6_luna_model(model):
+            _kwargs["max_completion_tokens"] = 16
+            _kwargs["reasoning_effort"] = "none"
+            _kwargs["allowed_openai_params"] = ["reasoning_effort"]
+        elif is_reasoning_model(model):
+            _kwargs["max_completion_tokens"] = 16
+        else:
+            _kwargs["max_tokens"] = 5
+        response = litellm.completion(**_kwargs)
         
         return DiagnosticResult(
             name="api_key_valid",
@@ -171,14 +181,18 @@ async def check_bridge_server(host: str = "localhost", port: int = 8765) -> Diag
                     data = await resp.json()
                     connections = data.get("connections", 0)
                     sessions = data.get("sessions", 0)
+                    from .launcher import count_extensions, extension_state
+                    extensions = count_extensions(data)
                     
                     return DiagnosticResult(
                         name="bridge_server",
                         status=DiagnosticStatus.PASS,
-                        message=f"Bridge server running ({connections} connections, {sessions} sessions)",
+                        message=f"Bridge server running ({connections} connections, {extensions} from an extension, {sessions} sessions)",
                         details={
                             "health_url": health_url,
                             "connections": connections,
+                            "extension_connections": extensions,
+                            "extension_state": extension_state(data),
                             "sessions": sessions,
                         },
                     )
@@ -354,23 +368,35 @@ async def check_extension_loaded(port: int = 9222) -> DiagnosticResult:
                 
                 targets = await resp.json()
                 
-                # Look for extension service worker
-                extension_patterns = ["praisonai", "fkmfdklcegbbpipbcimbokpfcfamhpdc"]
-                
+                # Only chrome-extension:// targets count, so unrelated pages or
+                # workers whose URL/title mention the name are not false positives.
+                # Unpacked builds get a random ID, so the name is also matched on title.
+                extension_ids = (
+                    "fkmfdklcegbbpipbcimbokpfcfamhpdc",
+                    "egjhiolafabdaakjboedhcappifmhcfk",
+                )
+                extension_names = ("praisonai", "browser-agent", "browser agent")
+
                 service_worker = None
                 offscreen = None
-                
+
                 for target in targets:
                     url_lower = target.get("url", "").lower()
+                    if not url_lower.startswith("chrome-extension://"):
+                        continue
+                    title_lower = (target.get("title") or "").lower()
                     target_type = target.get("type", "")
-                    
-                    for pattern in extension_patterns:
-                        if pattern in url_lower:
-                            if target_type == "service_worker":
-                                service_worker = target
-                            elif "offscreen" in url_lower:
-                                offscreen = target
-                
+
+                    haystack = f"{url_lower} {title_lower}"
+                    if not any(p in haystack for p in extension_ids + extension_names):
+                        continue
+                    if target_type == "service_worker":
+                        service_worker = target
+                    elif "offscreen" in url_lower:
+                        offscreen = target
+                    elif target_type == "background_page" and service_worker is None:
+                        service_worker = target
+
                 if service_worker:
                     result_details = {
                         "port": port,
@@ -409,7 +435,7 @@ async def check_extension_loaded(port: int = 9222) -> DiagnosticResult:
 # AGENT / LLM CAPABILITY
 # =============================================================================
 
-async def check_agent_llm(model: str = "gpt-4o-mini") -> DiagnosticResult:
+async def check_agent_llm(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test agent's LLM capability with a mock observation.
     
     Sends a minimal observation and checks if agent returns valid action.
@@ -489,7 +515,7 @@ def check_vision_capability(model: str) -> DiagnosticResult:
         DiagnosticResult
     """
     # Vision-capable models
-    vision_patterns = ["gpt-4", "gemini", "claude", "vision"]
+    vision_patterns = ["gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision"]
     
     model_lower = model.lower()
     is_vision_capable = any(p in model_lower for p in vision_patterns)
@@ -547,7 +573,7 @@ def get_environment_info() -> DiagnosticResult:
 async def run_all_diagnostics(
     bridge_port: int = 8765,
     chrome_port: int = 9222,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     skip_llm: bool = False,
 ) -> Dict[str, Any]:
     """Run all diagnostic checks and return summary.

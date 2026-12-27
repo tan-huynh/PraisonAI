@@ -17,79 +17,79 @@ This report compares **Python SDK feature categories** against **Python document
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 1 | 2 | 511 |
-| ✅ Agent | 22 | 59 | 19076 |
-| ✅ Agent-to-Agent (A2A) | 1 | 7 | 2996 |
-| ✅ Agent-to-User (A2U) | 1 | 3 | 701 |
-| ✅ Approval | 1 | 8 | 4028 |
-| ✅ Audio | 2 | 12 | 1000 |
-| ✅ Auto Generation | 5 | 12 | 3941 |
-| ✅ Autonomy | 3 | 7 | 2805 |
-| ✅ Bots | 7 | 38 | 15809 |
+| ✅ AGUI | 1 | 2 | 705 |
+| ✅ Agent | 22 | 65 | 20443 |
+| ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
+| ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
+| ✅ Approval | 1 | 10 | 5130 |
+| ✅ Audio | 2 | 12 | 1051 |
+| ✅ Auto Generation | 5 | 12 | 4148 |
+| ✅ Autonomy | 3 | 7 | 3172 |
+| ✅ Bots | 7 | 42 | 17565 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 124 | 39199 |
-| ✅ Chunking | 2 | 2 | 435 |
+| ✅ CLI | 5 | 128 | 39429 |
+| ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 5022 |
-| ✅ Conditions | 1 | 3 | 1386 |
-| ✅ Configuration | 3 | 8 | 3341 |
-| ✅ Context Management | 16 | 36 | 14384 |
-| ✅ Deep Research | 8 | 2 | 591 |
-| ✅ Display | 6 | 3 | 844 |
-| ✅ Embeddings | 6 | 23 | 2051 |
-| ✅ Evaluation | 1 | 9 | 3637 |
-| ✅ Events | 1 | 2 | 782 |
-| ✅ Execution | 3 | 4 | 1694 |
-| ✅ Failover | 2 | 1 | 537 |
-| ✅ Files | 2 | 7 | 2376 |
-| ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 97 | 37652 |
-| ✅ Guardrails | 5 | 4 | 2642 |
-| ✅ Handoffs | 11 | 6 | 2748 |
-| ✅ Hooks | 2 | 9 | 5230 |
-| ✅ Image | 1 | 11 | 1295 |
-| ✅ Knowledge | 4 | 20 | 6260 |
-| ✅ LLM | 3 | 15 | 5958 |
-| ✅ Loops | 4 | 5 | 1478 |
-| ✅ MCP | 1 | 64 | 15116 |
-| ✅ Memory | 6 | 21 | 8198 |
-| ✅ OCR | 2 | 1 | 237 |
-| ✅ Observability | 2 | 23 | 2859 |
-| ✅ Optimizer | 1 | 2 | 792 |
-| ✅ Output | 3 | 5 | 1289 |
-| ✅ Parallel Execution | 3 | 2 | 528 |
-| ✅ Planning | 6 | 7 | 1827 |
-| ✅ Plugins | 8 | 5 | 4112 |
-| ✅ Prompts | 2 | 9 | 2043 |
-| ✅ Providers | 1 | 58 | 8751 |
+| ✅ Code Execution | 2 | 14 | 4710 |
+| ✅ Conditions | 1 | 3 | 1519 |
+| ✅ Configuration | 3 | 8 | 3292 |
+| ✅ Context Management | 16 | 37 | 13839 |
+| ✅ Deep Research | 8 | 2 | 582 |
+| ✅ Display | 6 | 3 | 867 |
+| ✅ Embeddings | 6 | 23 | 2082 |
+| ✅ Evaluation | 1 | 9 | 3755 |
+| ✅ Events | 1 | 2 | 795 |
+| ✅ Execution | 3 | 5 | 1898 |
+| ✅ Failover | 2 | 1 | 621 |
+| ✅ Files | 2 | 7 | 2741 |
+| ✅ Flow | 1 | 3 | 815 |
+| ✅ Gateway | 7 | 113 | 42896 |
+| ✅ Guardrails | 5 | 5 | 2783 |
+| ✅ Handoffs | 11 | 6 | 2724 |
+| ✅ Hooks | 2 | 9 | 5460 |
+| ✅ Image | 1 | 12 | 1880 |
+| ✅ Knowledge | 4 | 17 | 5575 |
+| ✅ LLM | 3 | 19 | 7398 |
+| ✅ Loops | 4 | 5 | 1650 |
+| ✅ MCP | 1 | 71 | 18664 |
+| ✅ Memory | 6 | 17 | 6491 |
+| ✅ OCR | 2 | 1 | 239 |
+| ✅ Observability | 2 | 24 | 2978 |
+| ✅ Optimizer | 1 | 2 | 818 |
+| ✅ Output | 3 | 6 | 1589 |
+| ✅ Parallel Execution | 3 | 2 | 546 |
+| ✅ Planning | 6 | 7 | 2034 |
+| ✅ Plugins | 8 | 8 | 5193 |
+| ✅ Prompts | 2 | 9 | 2166 |
+| ✅ Providers | 1 | 52 | 8990 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 15 | 3152 |
-| ✅ Realtime | 2 | 5 | 668 |
-| ✅ Reflection | 3 | 3 | 732 |
-| ✅ Retrieval | 2 | 5 | 1046 |
+| ✅ RAG | 5 | 14 | 2823 |
+| ✅ Realtime | 2 | 5 | 696 |
+| ✅ Reflection | 3 | 3 | 753 |
+| ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
-| ✅ Sandbox | 5 | 7 | 3720 |
-| ✅ Security | 1 | 3 | 3642 |
-| ✅ Sessions | 4 | 21 | 8388 |
-| ✅ Skills | 6 | 16 | 6045 |
-| ✅ Tasks | 2 | 8 | 3266 |
-| ✅ Telemetry | 1 | 2 | 660 |
-| ✅ Templates | 1 | 9 | 1859 |
-| ✅ Tools | 12 | 147 | 45378 |
+| ✅ Sandbox | 5 | 7 | 3772 |
+| ✅ Security | 1 | 3 | 3432 |
+| ✅ Sessions | 4 | 20 | 8697 |
+| ✅ Skills | 6 | 15 | 5949 |
+| ✅ Tasks | 2 | 10 | 3488 |
+| ✅ Telemetry | 1 | 2 | 644 |
+| ✅ Templates | 1 | 8 | 1811 |
+| ✅ Tools | 13 | 137 | 44174 |
 | ✅ Tracing | 3 | 2 | 139 |
-| ✅ Vector Store | 1 | 12 | 1219 |
-| ✅ Video | 2 | 10 | 1303 |
-| ✅ Vision | 2 | 1 | 329 |
-| ✅ Web | 3 | 10 | 2822 |
-| ✅ Workflows | 5 | 21 | 8880 |
+| ✅ Vector Store | 1 | 12 | 1243 |
+| ✅ Video | 2 | 13 | 1967 |
+| ✅ Vision | 2 | 1 | 335 |
+| ✅ Web | 3 | 10 | 2910 |
+| ✅ Workflows | 5 | 22 | 10334 |
 
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (44 docs, 8292 lines)
+- ℹ️ Database (35 docs, 7339 lines)
 - ℹ️ Documents (1 docs, 810 lines)
-- ℹ️ Teams (1 docs, 214 lines)
+- ℹ️ Teams (2 docs, 439 lines)
 
 ---
 

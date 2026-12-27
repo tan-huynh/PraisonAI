@@ -6,8 +6,14 @@ to minimize import time when LLM functionality is not immediately needed.
 """
 import os
 
-# Ensure litellm telemetry is disabled before any imports
-os.environ["LITELLM_TELEMETRY"] = "False"
+# Ensure litellm telemetry is disabled before any imports, unless the host chose (T-07)
+os.environ.setdefault("LITELLM_TELEMETRY", "False")
+
+# Apply litellm/httpx env defaults only once the LLM layer is actually used
+# (not on `import praisonaiagents`).
+from .._logging import _configure_environment
+_configure_environment()
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
 
 import threading
 
@@ -227,6 +233,10 @@ def __getattr__(name):
             from .model_providers import resolve_provider
             _lazy_cache[name] = resolve_provider
             return resolve_provider
+        elif name == "DEFAULT_MODEL":
+            from .model_providers import DEFAULT_MODEL
+            _lazy_cache[name] = DEFAULT_MODEL
+            return DEFAULT_MODEL
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -288,6 +298,7 @@ __all__ = [
     # Error Classification (G5)
     "ErrorCategory",
     "classify_error",
-    # Model-name → provider-id resolution
+    # Model-name → provider-id resolution & default model
     "resolve_provider",
+    "DEFAULT_MODEL",
 ]

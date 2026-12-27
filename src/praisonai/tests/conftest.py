@@ -1,10 +1,15 @@
 import pytest
 import os
+import socketserver
 import sys
 import asyncio
 import warnings
 import gc
 from unittest.mock import Mock, patch
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default, and every test with a local stub server waits for it.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 
 
@@ -92,15 +97,27 @@ def _reset_framework_availability_cache():
 
 @pytest.fixture(autouse=True)
 def cleanup_async_resources():
-    """Clean up async resources after each test to prevent unclosed session warnings.
-    
-    Note: We only do garbage collection here. Event loop management is handled
-    by pytest-asyncio's event_loop fixture. Calling run_until_complete here
-    can corrupt the event loop state and cause subsequent tests to fail.
-    """
+    """Collect newly unreachable cycles after each test without touching its event loop."""
     yield
-    # Force garbage collection to clean up any lingering async resources
-    gc.collect()
+    # Scan newly allocated objects. The automatic collector handles older
+    # generations without rescanning the entire suite's live heap per test.
+    gc.collect(0)
+
+
+@pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)
+
 
 # Correct paths for src/praisonai/tests/conftest.py
 # Go up 3 levels to reach root (tests -> praisonai -> src -> root)
@@ -129,7 +146,7 @@ def sample_agent_config():
         'goal': 'Perform testing tasks',
         'backstory': 'An expert testing agent',
         'llm': {
-            'model': 'gpt-5-nano',
+            'model': 'gpt-6-luna',
             'api_key': 'test-key'
         }
     }
@@ -293,6 +310,8 @@ def pytest_runtest_makereport(item, call):
 
 def pytest_report_teststatus(report, config):
     """Add duration to the test status output if it's a call report."""
+    if hasattr(report, 'wasxfail'):
+        return None  # keep pytest's xfailed/xpassed status, not "skipped"
     if report.when == 'call':
         duration = getattr(report, 'duration', 0)
         category, short, verbose = '', '', ''

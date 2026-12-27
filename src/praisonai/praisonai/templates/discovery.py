@@ -236,8 +236,8 @@ class TemplateDiscovery:
                     template_file = item / self.TEMPLATE_FILE
                     workflow_file = item / "workflow.yaml"
                     
-                    # A valid template has TEMPLATE.yaml or workflow.yaml
-                    if template_file.exists() or workflow_file.exists():
+                    # The loader accepts TEMPLATE.yaml, workflow.yaml or agents.yaml
+                    if any(f.exists() for f in (template_file, workflow_file, item / "agents.yaml")):
                         template = DiscoveredTemplate(
                             name=item.name,
                             path=item,
@@ -263,7 +263,8 @@ class TemplateDiscovery:
         """Load basic metadata from TEMPLATE.yaml."""
         try:
             import yaml
-            with open(template_file) as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(template_file) as f:
                 data = yaml.safe_load(f) or {}
             
             template.description = data.get("description", "")

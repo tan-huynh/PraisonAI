@@ -6,6 +6,7 @@ and graceful fallback when litellm is not available.
 """
 
 import os
+import re
 import json
 import time
 import difflib
@@ -29,6 +30,7 @@ class ModelInfo:
     supports_reasoning: bool = False
     supports_streaming: bool = True
     notes: Optional[str] = None
+    mode: Optional[str] = None  # litellm endpoint mode, e.g. "chat", "responses"
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -39,115 +41,85 @@ class ModelInfo:
 FALLBACK_MODELS = [
     # OpenAI
     ModelInfo(
-        id="gpt-4o",
+        id="gpt-6.2-sol",
         provider="openai",
-        description="Most capable GPT-4 model, multimodal",
-        max_context=128000,
-        max_output=16384,
+        description="Most capable GPT-6 flagship model, multimodal",
+        max_context=400000,
+        max_output=128000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="gpt-4o-mini",
+        id="gpt-6.1-terra",
         provider="openai",
-        description="Affordable small model for fast tasks",
-        max_context=128000,
-        max_output=16384,
+        description="Balanced GPT-6 model for general and coding tasks",
+        max_context=400000,
+        max_output=128000,
+        supports_tools=True,
+        supports_vision=True,
+        supports_reasoning=True,
+    ),
+    ModelInfo(
+        id="gpt-6-luna",
+        provider="openai",
+        description="Fast, affordable GPT-6 model for everyday tasks",
+        max_context=400000,
+        max_output=128000,
         supports_tools=True,
         supports_vision=True,
     ),
-    ModelInfo(
-        id="gpt-3.5-turbo",
-        provider="openai",
-        description="Fast, affordable model for simple tasks",
-        max_context=16385,
-        max_output=4096,
-        supports_tools=True,
-    ),
-    ModelInfo(
-        id="o1",
-        provider="openai",
-        description="Advanced reasoning model",
-        max_context=200000,
-        max_output=100000,
-        supports_reasoning=True,
-        supports_tools=False,
-        supports_streaming=False,
-        notes="No streaming, tools, or system messages",
-    ),
-    ModelInfo(
-        id="o1-mini",
-        provider="openai",
-        description="Faster reasoning model",
-        max_context=128000,
-        max_output=65536,
-        supports_reasoning=True,
-        supports_tools=False,
-        supports_streaming=False,
-        notes="No streaming, tools, or system messages",
-    ),
-    
+
     # Anthropic
     ModelInfo(
-        id="claude-3-5-sonnet-latest",
+        id="claude-sonnet-5-5",
         provider="anthropic",
-        description="Most intelligent Claude model",
+        description="Balanced high-capability Claude 5.5 model",
         max_context=200000,
-        max_output=8192,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="claude-3-5-haiku-latest",
+        id="claude-haiku-4-5-20251001",
         provider="anthropic",
         description="Fast and affordable Claude model",
         max_context=200000,
-        max_output=8192,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
     ),
     ModelInfo(
-        id="claude-3-opus-latest",
+        id="claude-opus-5-5",
         provider="anthropic",
-        description="Powerful model for complex tasks",
+        description="Most capable Claude model for complex tasks",
         max_context=200000,
-        max_output=4096,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
-    
+
     # Google
     ModelInfo(
-        id="gemini-1.5-pro",
+        id="gemini-3.8-flash",
         provider="google",
-        description="Advanced multimodal model",
-        max_context=2000000,
-        max_output=8192,
+        description="Fast, capable multimodal Gemini model",
+        max_context=1048576,
+        max_output=65536,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="gemini-1.5-flash",
+        id="gemini-3.5-flash-lite",
         provider="google",
-        description="Fast multimodal model",
-        max_context=1000000,
-        max_output=8192,
+        description="Lightweight, low-cost multimodal Gemini model",
+        max_context=1048576,
+        max_output=65536,
         supports_tools=True,
         supports_vision=True,
-    ),
-    ModelInfo(
-        id="gemini-2.0-flash-exp",
-        provider="google",
-        description="Experimental next-gen model",
-        max_context=1000000,
-        max_output=8192,
-        supports_tools=True,
-        supports_vision=True,
-        supports_reasoning=True,
     ),
     
     # Groq
@@ -226,13 +198,13 @@ def key_url_for_provider(provider: str) -> Optional[str]:
 #   prefix         - model-id prefix that maps a model back to this provider
 #                    (empty for OpenAI, whose models are bare, e.g. ``gpt-4o``)
 PROVIDER_ENV_CATALOGUE: Dict[str, tuple] = {
-    "openai":     (("OPENAI_API_KEY",),               "gpt-4o-mini",                          ""),
-    "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-3-5-sonnet-latest",   "anthropic/"),
-    "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-1.5-flash",              "gemini/"),
-    "google":     (("GOOGLE_API_KEY",),               "google/gemini-1.5-flash",              "google/"),
+    "openai":     (("OPENAI_API_KEY",),               "gpt-6-luna",                           ""),
+    "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-sonnet-5-5",          "anthropic/"),
+    "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-3.8-flash",              "gemini/"),
+    "google":     (("GOOGLE_API_KEY",),               "google/gemini-3.8-flash",              "google/"),
     "groq":       (("GROQ_API_KEY",),                 "groq/llama-3.3-70b-versatile",         "groq/"),
     "cohere":     (("COHERE_API_KEY",),               "cohere/command-r",                     "cohere/"),
-    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-4o-mini",        "openrouter/"),
+    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-6-luna",         "openrouter/"),
     "ollama":     (("OLLAMA_HOST",),                  "ollama/llama3.2",                      "ollama/"),
     "mistral":    (("MISTRAL_API_KEY",),              "mistral/mistral-large-latest",         "mistral/"),
     "deepseek":   (("DEEPSEEK_API_KEY",),             "deepseek/deepseek-chat",               "deepseek/"),
@@ -243,13 +215,50 @@ PROVIDER_ENV_CATALOGUE: Dict[str, tuple] = {
 }
 
 
+def discovered_providers() -> List[str]:
+    """Return provider ids registered in core beyond the static catalogue.
+
+    Unions providers registered in Python via ``add_provider_adapter`` and
+    those published under the ``praisonai.providers`` entry-point group, minus
+    the built-in core adapters (``default``/``local``/``claude``/… — not
+    user-facing provider ids) and anything already in
+    :data:`PROVIDER_ENV_CATALOGUE`. Lazy and failure-tolerant: if core is
+    unavailable the CLI simply sees the static catalogue, exactly as before.
+    """
+    try:
+        from praisonaiagents.llm.adapters import list_provider_adapters
+    except Exception:
+        return []
+    builtin = {"default", "local", "ollama", "anthropic", "claude", "gemini"}
+    found: List[str] = []
+    try:
+        for name in list_provider_adapters():
+            pid = (name or "").strip().lower()
+            if pid and pid not in builtin and pid not in PROVIDER_ENV_CATALOGUE:
+                if pid not in found:
+                    found.append(pid)
+    except Exception:
+        return []
+    return found
+
+
 def provider_env_vars() -> tuple:
-    """Return every credential env-var declared in the catalogue (deduped)."""
+    """Return every credential env-var declared in the catalogue (deduped).
+
+    Includes the conventional ``<PROVIDER>_API_KEY`` for each discovered
+    (Python-registered or entry-point) provider so first-run credential
+    auto-detection recognises a key set for a plugin provider, not just the
+    static catalogue.
+    """
     seen: list = []
     for env_vars, _model, _prefix in PROVIDER_ENV_CATALOGUE.values():
         for var in env_vars:
             if var not in seen:
                 seen.append(var)
+    for pid in discovered_providers():
+        var = f"{pid.upper()}_API_KEY"
+        if var not in seen:
+            seen.append(var)
     return tuple(seen)
 
 
@@ -268,6 +277,15 @@ def provider_for_model(model: str) -> Optional[str]:
     ):
         if prefix and m.startswith(prefix):
             return provider
+    # An explicitly-prefixed discovered (Python-registered / entry-point)
+    # provider — ``myprovider/model`` — resolves to its id BEFORE the bare-name
+    # fallbacks below. Otherwise a custom prefix that merely starts with a
+    # built-in name (``gptlike/…``, ``geminity/…``) would be misattributed to
+    # OpenAI/Gemini and have the wrong credential env-var checked.
+    if "/" in m:
+        prefix = m.split("/", 1)[0]
+        if prefix in discovered_providers():
+            return prefix
     if m.startswith("claude"):
         return "anthropic"
     if m.startswith("gemini"):
@@ -278,11 +296,117 @@ def provider_for_model(model: str) -> Optional[str]:
 
 
 def env_vars_for_provider(provider: str) -> tuple:
-    """Return the credential env-var(s) for a provider id, or ``()``."""
+    """Return the credential env-var(s) for a provider id, or ``()``.
+
+    Falls back to the conventional ``<PROVIDER>_API_KEY`` for discovered
+    providers so a plugin provider gets a credential env-var hint and key
+    validation like a built-in, without a catalogue edit.
+    """
     if not provider:
         return ()
     row = PROVIDER_ENV_CATALOGUE.get(provider.lower())
-    return row[0] if row else ()
+    if row:
+        return row[0]
+    if provider.lower() in discovered_providers():
+        return (f"{provider.upper()}_API_KEY",)
+    return ()
+
+
+def _default_cache_dir() -> Path:
+    """Return the canonical cache directory for the model catalogue.
+
+    Routes through the wrapper's path helpers so the catalogue cache lives under
+    the canonical ``~/.praisonai/cache`` home (honouring ``PRAISONAI_HOME`` /
+    ``XDG``) rather than the historical ``~/.praison/cache``. Falls back to the
+    canonical literal if the helper is unavailable (standalone install).
+    """
+    try:
+        from praisonai_code.cli.configuration.paths import get_cache_dir
+
+        return get_cache_dir()
+    except Exception:
+        return Path.home() / ".praisonai" / "cache"
+
+
+# Substrings that mark a clearly weaker / cheaper representative we should
+# de-prioritise when choosing a capable zero-config default. Matched on the
+# bare model id so e.g. ``gpt-6-luna`` ranks below ``gpt-6.2-sol``.
+_WEAK_MODEL_MARKERS = ("mini", "nano", "small", "lite", "luna", "haiku", "flash", "3.5-turbo")
+
+# Retired or retiring model families de-prioritised below active models so
+# stale litellm caches never rank retiring models above current flagships.
+_DEPRECATED_MODEL_PREFIXES = (
+    "gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5", "gpt-5-mini", "gpt-5-nano",
+    "gpt-5-codex", "gpt-5-pro", "gpt-5.1", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4-nano",
+    "o1-", "o3-", "o4-mini", "claude-3-", "claude-sonnet-4-", "gemini-1.5-", "gemini-2.0-",
+)
+_DEPRECATED_MODEL_EXACT = frozenset({"gpt-4", "gpt-5", "o1", "o3"})
+
+# Substrings that mark a model that is *not* a general chat/completion model
+# (embeddings, rerankers, speech, image, moderation, …). These must never be
+# chosen as a zero-config chat default — picking e.g. ``cohere/embed-v4.0``
+# would make the user's first request fail. Matched as substrings on the id.
+_NON_CHAT_MARKERS = (
+    "embed", "embedding", "rerank", "parse", "whisper", "tts", "stt",
+    "speech", "audio", "transcribe", "dall-e", "stable-diffusion", "image",
+    "moderation", "guard", "vision-encoder", "clip",
+)
+
+# Substrings that mark an unstable / non-canonical id — preview/beta/experimental
+# builds, dated snapshots, and meta "auto" routers. A zero-config default should
+# be a *stable* flagship, so these sort below an otherwise-equal stable id
+# rather than being excluded outright (a provider may only expose such ids).
+_UNSTABLE_MODEL_MARKERS = (
+    "preview", "experimental", "-exp", "beta", "alpha", "/auto", "auto-",
+    "-auto", "snapshot", "nightly", "draft",
+)
+# Dated snapshot suffixes such as ``-2025-08-07`` or ``-20241022``.
+_DATED_SNAPSHOT_RE = re.compile(r"-\d{4}-?\d{2}-?\d{2}$")
+
+
+def _is_chat_model(model: "ModelInfo") -> bool:
+    """Return ``True`` unless the id clearly denotes a non-chat model.
+
+    Keeps embeddings/rerankers/speech/image/moderation models out of the
+    zero-config chat-default ranking so selection never lands on a model the
+    runtime cannot actually chat with.
+    """
+    mid = (model.id or "").lower()
+    return not any(marker in mid for marker in _NON_CHAT_MARKERS)
+
+
+def _is_deprecated_model(model_id: str) -> bool:
+    """Return ``True`` if ``model_id`` matches a retired or retiring model."""
+    bare = (model_id or "").lower().rsplit("/", 1)[-1]
+    base = _DATED_SNAPSHOT_RE.sub("", bare)
+    return base in _DEPRECATED_MODEL_EXACT or bare.startswith(_DEPRECATED_MODEL_PREFIXES)
+
+
+def _rank_score(model: "ModelInfo") -> tuple:
+    """Capability score for ranking (higher sorts first).
+
+    Prefers tool-use (essential for agentic/coding work), de-prioritises
+    retired/retiring models, unstable preview/experimental/dated ids, and
+    clearly weaker ``-mini``/nano/luna class ids, then a large context window,
+    so the out-of-the-box default is a *stable, capable* flagship rather than
+    a retiring model, the cheapest tier, or a preview build.
+    """
+    mid = (model.id or "").lower()
+    is_deprecated = _is_deprecated_model(mid)
+    is_weak = any(marker in mid for marker in _WEAK_MODEL_MARKERS)
+    is_unstable = (
+        any(marker in mid for marker in _UNSTABLE_MODEL_MARKERS)
+        or bool(_DATED_SNAPSHOT_RE.search(mid))
+    )
+    return (
+        1 if model.supports_tools else 0,
+        0 if is_deprecated else 1,
+        0 if is_unstable else 1,
+        0 if is_weak else 1,
+        model.max_context or 0,
+        1 if model.supports_reasoning else 0,
+        1 if model.supports_vision else 0,
+    )
 
 
 class ModelCatalogue:
@@ -298,7 +422,7 @@ class ModelCatalogue:
             cache_dir: Directory for caching model data
             cache_ttl: Cache TTL in seconds (default: 1 hour)
         """
-        self.cache_dir = cache_dir or Path.home() / ".praison" / "cache"
+        self.cache_dir = cache_dir or _default_cache_dir()
         self.cache_file = self.cache_dir / "models.json"
         self.cache_ttl = cache_ttl
         self._models: Optional[List[ModelInfo]] = None
@@ -311,6 +435,7 @@ class ModelCatalogue:
             List of ModelInfo objects or None if litellm not available
         """
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             
             models = []
@@ -344,10 +469,38 @@ class ModelCatalogue:
                 # Get cost and context info
                 info = cost_data.get(model_id, {})
                 
-                # Determine capabilities (heuristics based on model name)
-                supports_tools = not any(x in model_id for x in ["o1", "embedding", "whisper", "tts", "dall-e"])
-                supports_vision = any(x in model_id for x in ["vision", "gpt-4o", "gemini", "claude-3"])
-                supports_reasoning = any(x in model_id for x in ["o1", "gpt-4o", "claude-3-5", "gemini-2"])
+                # Determine capabilities: prefer litellm metadata when present,
+                # falling back to name heuristics for entries without flags.
+                raw_tools = info.get("supports_function_calling")
+                if raw_tools is not None:
+                    supports_tools = bool(raw_tools)
+                else:
+                    supports_tools = not any(x in model_id for x in ["o1", "embedding", "whisper", "tts", "dall-e"])
+
+                raw_vision = info.get("supports_vision")
+                if raw_vision is not None:
+                    supports_vision = bool(raw_vision)
+                else:
+                    supports_vision = any(
+                        x in model_id
+                        for x in [
+                            "vision", "gpt-6", "gpt-5", "gpt-4o",
+                            "gemini", "claude-3", "claude-sonnet-4", "claude-sonnet-5", "claude-opus-5",
+                        ]
+                    )
+
+                raw_reasoning = info.get("supports_reasoning")
+                if raw_reasoning is not None:
+                    supports_reasoning = bool(raw_reasoning)
+                else:
+                    supports_reasoning = any(
+                        x in model_id
+                        for x in [
+                            "o1", "o3", "o4", "gpt-6", "gpt-5", "gpt-4o",
+                            "claude-3-5", "claude-sonnet-4", "claude-sonnet-5", "claude-opus-5",
+                            "gemini-2", "gemini-3",
+                        ]
+                    )
                 
                 models.append(ModelInfo(
                     id=model_id,
@@ -359,6 +512,7 @@ class ModelCatalogue:
                     supports_tools=supports_tools,
                     supports_vision=supports_vision,
                     supports_reasoning=supports_reasoning,
+                    mode=info.get("mode"),
                 ))
             
             # Merge with fallback models to ensure completeness
@@ -405,8 +559,8 @@ class ModelCatalogue:
         except Exception:
             return None
     
-    def _save_to_cache(self, models: List[ModelInfo]) -> None:
-        """Save models to cache."""
+    def _save_to_cache(self, models: List[ModelInfo]) -> bool:
+        """Save models to cache. Returns ``True`` on a successful write."""
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             
@@ -417,10 +571,11 @@ class ModelCatalogue:
             
             with open(self.cache_file, 'w') as f:
                 json.dump(data, f, indent=2)
+            return True
                 
         except Exception:
             # Ignore cache write errors
-            pass
+            return False
     
     def _get_models(self) -> List[ModelInfo]:
         """
@@ -476,7 +631,69 @@ class ModelCatalogue:
             models = [m for m in models if search_lower in m.id.lower()]
         
         return [m.to_dict() for m in models]
-    
+
+    def rank_models(self, provider: Optional[str] = None) -> List[ModelInfo]:
+        """Return catalogued models ordered best-first for an agentic default.
+
+        Ranking is capability-weighted (tool-use, context size, reasoning,
+        vision) with unstable preview/experimental ids and weaker
+        ``-mini``/nano-class ids de-prioritised, and non-chat models
+        (embeddings/rerankers/speech/…) excluded so the default is always a
+        usable chat model. When ``provider`` is given, only that provider's
+        models are considered.
+        """
+        models = self._get_models()
+        if provider:
+            # ``litellm`` labels Gemini models under the ``google`` provider
+            # while the credential catalogue uses ``gemini`` (and vice-versa);
+            # treat the two as aliases so a ``GEMINI_API_KEY``-only run still
+            # ranks Gemini models instead of falling back to the fixed default.
+            wanted = {provider.lower()}
+            if "gemini" in wanted or "google" in wanted:
+                wanted |= {"gemini", "google"}
+            models = [m for m in models if (m.provider or "").lower() in wanted]
+        # A litellm non-chat ``mode`` is authoritative: never fall back to such
+        # models, so ``best_available`` returns ``None`` and callers use their
+        # fixed fallback instead of an uncallable (e.g. Responses-only) model.
+        models = [m for m in models if not m.mode or m.mode == "chat"]
+        chat_models = [m for m in models if _is_chat_model(m)]
+        if chat_models:
+            models = chat_models
+        return sorted(models, key=_rank_score, reverse=True)
+
+    def best_available(self, provider: str) -> Optional[str]:
+        """Return the best-ranked model id for ``provider``, or ``None``.
+
+        Used to replace a fixed, often-weak per-provider representative with the
+        most *capable* model reachable from the present credential, using the
+        capability metadata the catalogue already loads.
+        """
+        ranked = self.rank_models(provider=provider)
+        return ranked[0].id if ranked else None
+
+    def refresh(self) -> Dict[str, Any]:
+        """Rebuild the capability catalogue cache from litellm on demand.
+
+        Bypasses the TTL so a newly released flagship model is recognised
+        without waiting an hour or bumping the installed litellm version.
+
+        Returns a result dict ``{"cached": bool, "models": [...]}`` so callers
+        can report accurately: ``cached`` is ``True`` only when litellm data was
+        loaded *and* written to disk. When litellm is unavailable (or loading
+        fails) the static fallback table is returned with ``cached`` ``False``
+        and the on-disk cache is left untouched, so the CLI never claims a
+        successful cache write that did not happen.
+        """
+        self._models = None
+        models = self._load_from_litellm()
+        cached = False
+        if models:
+            cached = self._save_to_cache(models)
+        else:
+            models = list(FALLBACK_MODELS)
+        self._models = models
+        return {"cached": cached, "models": [m.to_dict() for m in models]}
+
     def list_providers(self) -> List[str]:
         """
         List distinct provider ids known to the catalogue, sorted.
@@ -489,6 +706,12 @@ class ModelCatalogue:
         for model in self._get_models():
             provider = (model.provider or "").strip().lower()
             if provider and provider not in seen:
+                seen.append(provider)
+        # Fold in providers registered in Python / via the
+        # ``praisonai.providers`` entry-point group so a plugin provider is
+        # first-class in the setup/auth pickers, not just LiteLLM-known ones.
+        for provider in discovered_providers():
+            if provider not in seen:
                 seen.append(provider)
         return sorted(seen)
 

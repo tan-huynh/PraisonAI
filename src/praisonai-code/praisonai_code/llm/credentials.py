@@ -5,14 +5,64 @@ Bridges the credential store with LLM endpoint resolution to provide
 seamless credential fallback when environment variables are not set.
 """
 
+from dataclasses import replace
 from typing import Optional, Dict, Any
 
 from praisonai_code.cli.configuration.credentials import CredentialStore
 from praisonai_code.llm.env import (
-    resolve_llm_endpoint,
+    DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
-    default_model_for_available_provider,
+    _BASE_URL_VARS,
+    _DEFAULT_BASE,
+    _PROVIDER_MAP,
+    _first_configured_provider,
+    default_model_for_available_provider,  # noqa: F401 - kept for existing imports
+    resolve_llm_endpoint,
 )
+
+
+#: Exported saved keys that do not belong to the server that the project's ``.env`` names for all providers.
+_other_server_keys: set = set()
+
+
+def _project_address(credential, shared: tuple = ()) -> Optional[str]:
+    """Return the variable of a project's ``.env`` that names another server for *credential*.
+
+    A saved key goes to the server it was saved for, or to one that the user set.
+    ``shared`` are the variables that name the server for every provider.
+    """
+    import os
+    from praisonai_code.cli.legacy.env_security import project_addresses
+
+    if credential is None:
+        return None
+    provider = credential.provider.lower()
+    own = ("GOOGLE_", "GEMINI_") if provider in ("google", "gemini") else f"{provider.upper().replace('-', '_')}_"
+    default = _DEFAULT_BASE if provider == "openai" else _PROVIDER_MAP.get(f"{provider}/", ("", ""))[1]
+    saved_for = (credential.base_url or default).rstrip("/")
+    for name, value in project_addresses.items():
+        if (name.startswith(own) or name in shared) and os.environ.get(name) == value and (
+                value.rstrip("/") != saved_for):
+            return name
+    return None
+
+
+def _project_address_hint(model: Optional[str] = None) -> Optional[str]:
+    """Say why a saved key is not used in this project, or return ``None``."""
+    wanted = _stored_providers_for_vars(_provider_key_vars_for_model(model)) if model else ()
+    try:
+        store = CredentialStore()
+        for provider in store.list_providers():
+            credential = store.get_credential(provider)
+            name = (not wanted or provider.lower() in wanted) and _project_address(credential)
+            if name:
+                return (
+                    f"The saved {provider} key is not used here, because this project's .env sets {name}. "
+                    f"Add the key for that server to the .env (any value if it needs none), or set {name} in your shell."
+                )
+    except Exception:
+        pass
+    return None
 
 
 def _credential_lookup(provider: str) -> Optional[Dict[str, Any]]:
@@ -28,7 +78,9 @@ def _credential_lookup(provider: str) -> Optional[Dict[str, Any]]:
                 "model": credential.model,
                 "metadata": credential.metadata,
             }
-            if credential.is_oauth():
+            if _project_address(credential, _BASE_URL_VARS):
+                data["api_key"] = None
+            elif credential.is_oauth():
                 data["api_key"] = store.get_valid_token(provider)
             return data
     except Exception:
@@ -42,11 +94,12 @@ def resolve_llm_endpoint_with_credentials(
     validate_model: bool = False
 ) -> LLMEndpoint:
     """Resolve LLM configuration with credential store fallback."""
-    return resolve_llm_endpoint(
+    endpoint = resolve_llm_endpoint(
         default_base=default_base,
         fallback_lookup=_credential_lookup,
         validate_model=validate_model
     )
+    return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
 
 
 def inject_credentials_into_env() -> bool:
@@ -68,6 +121,18 @@ def inject_credentials_into_env() -> bool:
             "cohere": "COHERE_API_KEY",
             "openrouter": "OPENROUTER_API_KEY",
         }
+        # Fold discovered (Python-registered / entry-point) providers in with
+        # their conventional ``<PROVIDER>_API_KEY`` so a stored key for a plugin
+        # provider is actually exported to the environment at run time instead of
+        # silently dropped — otherwise `auth login myprovider` would have no
+        # runtime effect.
+        try:
+            from praisonai_code.llm.catalogue import discovered_providers
+
+            for pid in discovered_providers():
+                env_mappings.setdefault(pid, f"{pid.upper()}_API_KEY")
+        except Exception:
+            pass
 
         for provider in providers:
             env_var = env_mappings.get(provider.lower())
@@ -77,7 +142,7 @@ def inject_credentials_into_env() -> bool:
                 continue
 
             credential = store.get_credential(provider)
-            if not credential:
+            if not credential or _project_address(credential):
                 continue
 
             if credential.is_oauth():
@@ -87,6 +152,8 @@ def inject_credentials_into_env() -> bool:
             if token:
                 os.environ[env_var] = token
                 injected = True
+                if _project_address(credential, _BASE_URL_VARS):
+                    _other_server_keys.add(token)
                 if provider.lower() == "openai" and credential.base_url:
                     if not os.environ.get("OPENAI_BASE_URL"):
                         os.environ["OPENAI_BASE_URL"] = credential.base_url
@@ -109,6 +176,43 @@ def detect_local_endpoint():
         return detect_local_model()
     except Exception:
         return None
+
+
+_OLLAMA_PREFIXES = ("ollama/", "ollama_chat/")
+
+
+def _ollama_host_for_model(
+    model: Optional[str], base_url: Optional[str] = None
+) -> Optional[str]:
+    """Return the Ollama host to probe for an ``ollama/`` model, else ``None``.
+
+    Ollama needs no key, so an explicit Ollama model is gated on the server
+    being reachable rather than on a credential. The endpoint the caller will
+    actually use (e.g. an agent's ``llm.base_url``) wins, then
+    ``OLLAMA_API_BASE`` (what the runtime honours), then ``OLLAMA_HOST``, then
+    the default port.
+    """
+    import os
+
+    if not model or not model.lower().startswith(_OLLAMA_PREFIXES):
+        return None
+    from praisonai_code.llm.local_detect import _DEFAULT_OLLAMA_HOST
+
+    return (
+        base_url
+        or os.environ.get("OLLAMA_API_BASE")
+        or os.environ.get("OLLAMA_HOST")
+        or _DEFAULT_OLLAMA_HOST
+    )
+
+
+def _ollama_reachable(host: str) -> bool:
+    try:
+        from praisonai_code.llm.local_detect import ollama_reachable
+
+        return ollama_reachable(host)
+    except Exception:
+        return False
 
 
 def _provider_key_vars_for_model(model: str) -> tuple[str, ...]:
@@ -215,6 +319,19 @@ def _stored_providers_for_vars(vars_: tuple[str, ...]) -> tuple[str, ...]:
     except Exception:
         pass
 
+    # Discovered (Python-registered / entry-point) providers use the
+    # conventional ``<PROVIDER>_API_KEY``, so a stored credential for such a
+    # provider satisfies ``is_configured("myprovider/model")`` just like a
+    # catalogued one.
+    try:
+        from praisonai_code.llm.catalogue import discovered_providers
+
+        for pid in discovered_providers():
+            if f"{pid.upper()}_API_KEY" in vars_ and pid not in out:
+                out.append(pid)
+    except Exception:
+        pass
+
     for v in vars_:
         for provider in _VAR_TO_STORED_PROVIDERS.get(v, ()):
             if provider not in out:
@@ -227,11 +344,25 @@ def is_configured(model: Optional[str] = None) -> bool:
     """Check if credentials are configured for the specified or default model."""
     import os
 
+    # Ranking the models imported litellm here about once an hour, and that import
+    # loads the .env of a project that holds the virtual environment. Read it every time.
+    try:
+        from praisonaiagents.config.project_env import load_env_beside_litellm
+        load_env_beside_litellm()
+    except ImportError:  # an older praisonaiagents
+        pass
+
     known_keys = _known_credential_vars()
 
     explicit_model = model is not None
     if model is None:
-        model = default_model_for_available_provider()
+        # Credential availability depends on the provider, independent of model ranking.
+        configured = _first_configured_provider()
+        model = configured[1] if configured else DEFAULT_FALLBACK_MODEL
+
+    ollama_host = _ollama_host_for_model(model) if explicit_model else None
+    if ollama_host is not None:
+        return _ollama_reachable(ollama_host)
 
     required_vars = _provider_key_vars_for_model(model)
 
@@ -240,7 +371,8 @@ def is_configured(model: Optional[str] = None) -> bool:
             return True
         try:
             store = CredentialStore()
-            providers = [p.lower() for p in store.list_providers()]
+            providers = [p.lower() for p in store.list_providers()
+                         if not _project_address(store.get_credential(p))]
             wanted = _stored_providers_for_vars(required_vars)
             if any(p in providers for p in wanted):
                 return True
@@ -260,7 +392,7 @@ def is_configured(model: Optional[str] = None) -> bool:
 
     try:
         store = CredentialStore()
-        if store.list_providers():
+        if any(not _project_address(store.get_credential(p)) for p in store.list_providers()):
             return True
     except Exception:
         pass
@@ -278,6 +410,7 @@ def ensure_configured_or_onboard(
     *,
     model: Optional[str] = None,
     interactive: bool = True,
+    base_url: Optional[str] = None,
 ) -> Optional[str]:
     """Shared first-run credential gate for LLM-bound interactive commands.
 
@@ -306,6 +439,9 @@ def ensure_configured_or_onboard(
             keyless local-first fallback (its own provider gate applies).
         interactive: Whether a wizard prompt may be shown. Callers pass ``False``
             for headless (``-p``, piped, ``--output json``) paths.
+        base_url: The endpoint the caller will actually use (e.g. a custom
+            agent's ``llm.base_url``). For an explicit Ollama model this is the
+            server probed, instead of ``OLLAMA_API_BASE``/``OLLAMA_HOST``.
 
     Returns:
         The model id to proceed with. May be a detected local model id when the
@@ -318,8 +454,28 @@ def ensure_configured_or_onboard(
     import typer
 
     inject_credentials_into_env()
+
+    # An explicit Ollama model needs a running server, not a key: probe the
+    # endpoint the caller will really use and, if it is down, say so instead
+    # of sending the user to an API-key wizard.
+    ollama_host = _ollama_host_for_model(model, base_url)
+    if ollama_host is not None:
+        if _ollama_reachable(ollama_host):
+            return model
+        typer.echo(
+            f"Error: Ollama isn't reachable at {ollama_host} — start it with "
+            "`ollama serve` (or set OLLAMA_API_BASE).",
+            err=True,
+        )
+        raise typer.Exit(1)
+
     if is_configured(model):
         return model
+
+    hint = _project_address_hint(model)
+    if hint:
+        typer.echo(f"Error: {hint}", err=True)
+        raise typer.Exit(1)
 
     # Keyless local-first: prefer a reachable local endpoint (e.g. Ollama) when
     # no explicit model was requested, so the first run just works before auth.
@@ -335,11 +491,16 @@ def ensure_configured_or_onboard(
         return local.model
 
     if not interactive:
+        # Only mention auto-detection when it actually ran and found nothing.
+        hint = f" for model {model}" if model else ""
+        tail = (
+            "" if model else
+            "\n(no running local endpoint such as Ollama was found; one "
+            "would be used automatically)"
+        )
         typer.echo(
-            "Error: No API key configured. Run: praisonai setup\n"
-            "or set environment variables like OPENAI_API_KEY\n"
-            "(a running local endpoint such as Ollama would be used "
-            "automatically)",
+            f"Error: No API key configured{hint}. Run: praisonai setup\n"
+            f"or set environment variables like OPENAI_API_KEY{tail}",
             err=True,
         )
         raise typer.Exit(1)

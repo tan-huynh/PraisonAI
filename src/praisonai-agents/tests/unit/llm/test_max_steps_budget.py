@@ -18,6 +18,23 @@ from praisonaiagents import Agent, ExecutionConfig
 # ExecutionConfig — unified knob + backward-compatible resolvers
 # ---------------------------------------------------------------------------
 
+def _mirror_async(client):
+    """chat_completion_with_tools runs the async loop (G-16): point its async
+    calls at the sync fakes this test installed, so the test still drives it."""
+    import inspect as _inspect
+
+    def _wrap(fn):
+        async def _async(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            return await result if _inspect.isawaitable(result) else result
+        return _async
+
+    for sync_name, async_name in (("create_completion", "acreate_completion"),
+                                  ("process_stream_response", "process_stream_response_async")):
+        if sync_name in vars(client):  # only what the test patched on the instance
+            setattr(client, async_name, _wrap(vars(client)[sync_name]))
+
+
 def test_max_steps_defaults_to_none_and_falls_back_to_max_iter():
     cfg = ExecutionConfig()
     assert cfg.max_steps is None
@@ -152,6 +169,7 @@ def test_openai_loop_sets_max_steps_when_budget_exhausted(monkeypatch):
 
     monkeypatch.setattr(client, "create_completion", _tracking_create)
 
+    _mirror_async(client)
     client.chat_completion_with_tools(
         messages=messages,
         model="gpt-4o-mini",
@@ -172,16 +190,16 @@ def test_openai_loop_sets_max_steps_when_budget_exhausted(monkeypatch):
     assert messages == [{"role": "user", "content": "do a big task"}]
 
 
-def test_agent_last_stop_reason_reports_max_steps_via_openai_client():
-    """agent.last_stop_reason surfaces the OpenAI-native backend's truncation."""
+def test_agent_last_stop_reason_is_not_read_from_the_shared_openai_client():
+    """The native loop reports its reason to its agent; the client serves other agents too."""
     agent = Agent(name="coder", instructions="Be helpful")
 
     class _StubClient:
         _last_stop_reason = "max_steps"
 
-    # Populate the raw (name-mangled) attribute the property reads from,
-    # without triggering the lazy OpenAI client creation.
     agent._Agent__openai_client = _StubClient()
+    assert agent.last_stop_reason == "completed"
+    agent._loop_usage_kwargs()["_on_stop_reason"]("max_steps")
     assert agent.last_stop_reason == "max_steps"
 
 
@@ -202,6 +220,7 @@ def test_openai_loop_completed_when_no_tool_calls(monkeypatch):
         lambda **kwargs: _FakeResponse(tool_calls=None, content="done"),
     )
 
+    _mirror_async(client)
     client.chat_completion_with_tools(
         messages=[{"role": "user", "content": "hi"}],
         model="gpt-4o-mini",

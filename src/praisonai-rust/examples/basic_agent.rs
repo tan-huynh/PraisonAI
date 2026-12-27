@@ -1,6 +1,6 @@
 //! Basic agent example
 //!
-//! Run with: cargo run --example basic_agent
+//! Run with: OPENAI_API_KEY=your_key cargo run -p praisonai --example basic_agent
 
 use praisonai::Agent;
 
@@ -10,7 +10,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("assistant")
         .instructions("You are a helpful AI assistant. Be concise and friendly.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     println!("Agent created: {}", agent.name());

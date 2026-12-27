@@ -122,6 +122,7 @@ class ChannelSupervisor:
         if status.state == ChannelState.RUNNING:
             status.state = ChannelState.PAUSED
             status.manual_pause = True
+            self._health_monitor.suspend_channel(name)
             
             # Signal abort to stop current operations
             if name in self._abort_signals:
@@ -148,6 +149,7 @@ class ChannelSupervisor:
         if status.state == ChannelState.PAUSED and status.manual_pause:
             status.state = ChannelState.STOPPED  # Will be restarted by supervision
             status.manual_pause = False
+            self._health_monitor.resume_channel(name)
             
             # SET abort signal to wake the paused supervision loop
             if name in self._abort_signals:
@@ -178,7 +180,9 @@ class ChannelSupervisor:
             
         status = self._channels[name]
         status.state = ChannelState.STOPPED
-        status.manual_pause = False  # Clear manual pause flag
+        if status.manual_pause:
+            self._health_monitor.resume_channel(name)
+        status.manual_pause = False
         status.last_error = None
         status.last_error_time = None
         status.next_retry_at = None
@@ -237,6 +241,7 @@ class ChannelSupervisor:
                            (f" (attempt {monitor.attempt + 1})" if recovering else ""))
                 
                 # Start the bot in a task so it can be cancelled
+                run_started = time.monotonic()
                 bot_task = asyncio.create_task(start_fn(name, bot))
                 abort_task = asyncio.create_task(abort_signal.wait())
                 
@@ -346,7 +351,11 @@ class ChannelSupervisor:
                     break
                     
                 else:
-                    # Recoverable error - retry with backoff
+                    # A sustained healthy run is a new outage, not the next
+                    # failure in an old startup crash loop. Short runs retain
+                    # their accumulated backoff.
+                    if time.monotonic() - run_started >= 2 * self._policy.max_ms / 1000:
+                        monitor.record_success()
                     delay = monitor.record_error(e)
                     status.last_error = str(e)
                     status.last_error_time = time.time()

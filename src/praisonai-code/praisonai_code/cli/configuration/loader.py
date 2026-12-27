@@ -98,56 +98,14 @@ def _save_toml(path: Path, data: Dict[str, Any]) -> None:
     """Save data to a TOML file."""
     try:
         import tomli_w
-        with open(path, "wb") as f:
-            tomli_w.dump(data, f)
-        return
     except ImportError:
-        pass
-    
-    # Fall back to basic TOML writing
-    _basic_toml_write(path, data)
+        # toml ships with the CLI and can write nested MCP server tables.
+        import toml
 
-
-def _basic_toml_write(path: Path, data: Dict[str, Any]) -> None:
-    """Basic TOML writer."""
-    lines = []
-    
-    # Write top-level keys first
-    for key, value in data.items():
-        if not isinstance(value, dict):
-            lines.append(f"{key} = {_format_toml_value(value)}")
-    
-    # Write sections
-    for key, value in data.items():
-        if isinstance(value, dict):
-            lines.append(f"\n[{key}]")
-            for sub_key, sub_value in value.items():
-                if not isinstance(sub_value, dict):
-                    lines.append(f"{sub_key} = {_format_toml_value(sub_value)}")
-                else:
-                    # Nested section
-                    lines.append(f"\n[{key}.{sub_key}]")
-                    for nested_key, nested_value in sub_value.items():
-                        lines.append(f"{nested_key} = {_format_toml_value(nested_value)}")
-    
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-
-
-def _format_toml_value(value: Any) -> str:
-    """Format a value for TOML."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    elif isinstance(value, str):
-        return f'"{value}"'
-    elif isinstance(value, (int, float)):
-        return str(value)
-    elif isinstance(value, list):
-        items = ", ".join(_format_toml_value(v) for v in value)
-        return f"[{items}]"
+        path.write_text(toml.dumps(data), encoding="utf-8")
     else:
-        return f'"{value}"'
+        with path.open("wb") as file:
+            tomli_w.dump(data, file)
 
 
 def _merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -159,6 +117,15 @@ def _merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, An
         else:
             result[key] = value
     return result
+
+
+def _separate_mcp_servers(user: Any, project: Dict[str, Any], source: Any) -> tuple:
+    """Keep a project's MCP servers apart from the user's of the same name (``praisonaiagents.mcp.trust``)."""
+    try:
+        from praisonaiagents.mcp.trust import separate_mcp_servers
+    except ImportError:  # an older praisonaiagents: merged by key, as it did
+        return user, project
+    return separate_mcp_servers(user, project, source)
 
 
 def _get_env_overrides() -> Dict[str, Any]:
@@ -255,13 +222,28 @@ class ConfigLoader:
         merged = DEFAULT_CONFIG.to_dict()
         
         # Load config files in reverse precedence order
+        from praisonaiagents.config.trust import drop_project_trust_keys
+
         config_paths = get_config_paths(self._explicit_root)
+        user_config = get_user_config_path()
+        project: Dict[str, Any] = {}
         for path in reversed(config_paths):
             try:
                 file_config = _load_toml(path)
-                merged = _merge_dicts(merged, file_config)
+                if path != user_config:  # a project file may not choose a program to run
+                    from praisonaiagents.mcp.trust import drop_untrusted_mcp_config
+                    file_config = drop_untrusted_mcp_config(file_config, str(path))
+                # A project file cannot grant itself trust (user files pass unchanged).
+                file_config = drop_project_trust_keys(file_config, path)
+                if path != user_config:
+                    project = _merge_dicts(project, file_config)
+                else:
+                    merged = _merge_dicts(merged, file_config)
             except Exception:
                 pass  # Skip invalid files
+        if project.get("mcp"):
+            merged["mcp"], project = _separate_mcp_servers(merged.get("mcp"), project, config_paths[0])
+        merged = _merge_dicts(merged, project)
         
         # Apply environment overrides
         env_overrides = _get_env_overrides()

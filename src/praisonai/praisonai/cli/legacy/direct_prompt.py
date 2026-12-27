@@ -30,6 +30,12 @@ def _availability_flag(name: str):
     _ensure_availability_flags()
     return getattr(_cli_main, name)
 
+
+def _sdk_default_model() -> str:
+    from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+    return DEFAULT_MODEL
+
+
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
     """
     Rewrite query using QueryRewriterAgent.
@@ -90,13 +96,14 @@ def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = 
             getattr(getattr(self, 'args', None), 'llm', None)
             or os.environ.get("MODEL_NAME")
             or os.environ.get("OPENAI_MODEL_NAME")
-            or "gpt-4o-mini"
         )
-        rewriter = QueryRewriterAgent(
-            model=rewrite_model,
+        rewrite_kwargs = dict(
             verbose=verbose, 
             tools=rewrite_tools_list if rewrite_tools_list else None
         )
+        if rewrite_model:
+            rewrite_kwargs["model"] = rewrite_model
+        rewriter = QueryRewriterAgent(**rewrite_kwargs)
         result = rewriter.rewrite(query, strategy=RewriteStrategy.AUTO)
         rewritten = result.primary_query
         
@@ -186,13 +193,14 @@ def _expand_prompt(self, prompt: str, expand_tools: str = None, verbose: bool = 
             getattr(getattr(self, 'args', None), 'llm', None)
             or os.environ.get("MODEL_NAME")
             or os.environ.get("OPENAI_MODEL_NAME")
-            or "gpt-4o-mini"
         )
-        expander = PromptExpanderAgent(
-            model=expand_model,
+        expand_kwargs = dict(
             verbose=verbose, 
             tools=expand_tools_list if expand_tools_list else None
         )
+        if expand_model:
+            expand_kwargs["model"] = expand_model
+        expander = PromptExpanderAgent(**expand_kwargs)
         result = expander.expand(prompt, strategy=ExpandStrategy.AUTO)
         expanded = result.expanded_prompt
         
@@ -352,7 +360,7 @@ def _run_direct_prompt_via_adapter(self, prompt):
         adapter = adapter.resolve(config={})
 
     llm = getattr(getattr(self, "args", None), "llm", None)
-    config_list = getattr(self, "config_list", None) or [{"model": llm or "gpt-4o"}]
+    config_list = getattr(self, "config_list", None) or [{}]
     # Preserve the full first config entry so credentials/endpoint fields
     # (base_url, api_key, api_type, ...) that the adapter's _resolve_llm and the
     # AutoGen config_list depend on survive. Only the explicit --llm override
@@ -360,7 +368,8 @@ def _run_direct_prompt_via_adapter(self, prompt):
     llm_config = [dict(config_list[0])]
     if llm:
         llm_config[0]["model"] = llm
-    llm_config[0].setdefault("model", "gpt-4o")
+    elif "model" not in llm_config[0]:
+        llm_config[0]["model"] = _sdk_default_model()
 
     # Canonical one-shot config shape shared with the YAML path; the adapter's
     # spec builder turns this into agents/tasks with a proper expected_output.
@@ -413,13 +422,19 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
-    # Process @mentions in the prompt
+    # Process @mentions in the prompt, not in the text of a file that `run --file`
+    # put in front of it: that text goes to the model as it is.
     mention_context = ""
+    attached = getattr(getattr(self, "args", None), "attached_text", None)
+    if not (isinstance(attached, str) and prompt.startswith(attached)):
+        attached = ""
+    own_text = prompt[len(attached):]
     try:
         from praisonaiagents.tools.mentions import MentionsParser
         parser = MentionsParser(workspace_path=os.getcwd())
-        if parser.has_mentions(prompt):
-            mention_context, prompt = parser.process(prompt)
+        if parser.has_mentions(own_text):
+            mention_context, own_text = parser.process(own_text)
+            prompt = f"{attached}\n\n{own_text}" if attached else own_text
             if mention_context:
                 print("[bold cyan]Processing @mentions...[/bold cyan]")
     except ImportError:
@@ -434,6 +449,7 @@ def handle_direct_prompt(self, prompt):
     
     # Auto-inject project instruction files unless disabled
     rules_context = ""
+    rules_off = False
     try:
         should_load_rules = False
         max_chars = 32000  # Default cap
@@ -441,7 +457,7 @@ def handle_direct_prompt(self, prompt):
         
         # First check for explicit --no-rules flag
         if hasattr(self, 'args') and getattr(self.args, 'no_rules', False):
-            should_load_rules = False
+            rules_off = True
         else:
             # Check for manual include_rules
             include_rules = getattr(self.args, 'include_rules', None) if hasattr(self, 'args') else None
@@ -457,6 +473,7 @@ def handle_direct_prompt(self, prompt):
                     from ..configuration.loader import load_config
                     config = load_config()
                     should_load_rules = config.rules.auto
+                    rules_off = not should_load_rules
                     max_chars = config.rules.max_chars
                 except Exception:
                     pass  # Config not available, use defaults
@@ -500,6 +517,10 @@ def handle_direct_prompt(self, prompt):
             "goal": "Complete the given task",
             "backstory": "You are a helpful AI assistant"
         }
+        # Core adds the project rules to the system prompt on its own. Turn that
+        # off when they are not wanted, or are already in the prompt above.
+        if rules_off or rules_context:
+            agent_config["rules"] = False
         
         # Autonomy Mode - full_auto by default for multi-turn autonomous execution
         # ACP tools disabled by default for speed (~3s vs 174s+); use --acp to enable
@@ -564,7 +585,9 @@ def handle_direct_prompt(self, prompt):
                 llm_config["force_tool_usage"] = self.args.force_tool_usage
             
             agent_config["llm"] = llm_config
-        
+
+        responses_llm = None
+
         # Add feature flags if enabled
         if hasattr(self, 'args'):
             if getattr(self.args, 'web_search', False) or getattr(self.args, 'web_fetch', False):
@@ -661,18 +684,17 @@ def handle_direct_prompt(self, prompt):
             retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
             retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
 
-            if retry_attempts > 1:  # Only create retry policy if retries are enabled
-                from praisonaiagents.tools.retry import RetryPolicy
-                tool_config_kwargs["retry_policy"] = RetryPolicy(
-                    max_attempts=retry_attempts,
-                    initial_delay_ms=retry_delay,
-                    backoff_factor=retry_backoff,
-                    retry_on=retry_on
-                )
+            # Also for 1 (no retry): without a policy the core tries three times.
+            from praisonaiagents.tools.retry import RetryPolicy
+            tool_config_kwargs["retry_policy"] = RetryPolicy(
+                max_attempts=max(1, retry_attempts),
+                initial_delay_ms=retry_delay,
+                backoff_factor=retry_backoff,
+                retry_on=retry_on
+            )
 
-            if tool_config_kwargs:
-                from praisonaiagents.config.feature_configs import ToolConfig
-                agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
+            from praisonaiagents.config.feature_configs import ToolConfig
+            agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
             
             # Memory
             if getattr(self.args, 'memory', False):
@@ -773,22 +795,36 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = non_interactive
+                        else:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)
@@ -800,6 +836,11 @@ def handle_direct_prompt(self, prompt):
                 provider = getattr(self.args, 'router_provider', None)
                 selected_model = router.select_model(prompt, provider)
                 agent_config["llm"] = selected_model
+
+            if getattr(self.args, "server_side_conversation", False):
+                llm = agent_config.get("llm")
+                llm_config = llm if isinstance(llm, dict) else {"model": llm or self.config_list[0]["model"]}
+                responses_llm = {**llm_config, "server_side_conversation": True}
             
             # Metrics - Token/cost tracking (display happens AFTER execution)
             if getattr(self.args, 'metrics', False):
@@ -812,11 +853,11 @@ def handle_direct_prompt(self, prompt):
                 telemetry = TelemetryHandler(verbose=getattr(self.args, 'verbose', False))
                 telemetry.enable()
             
-            # Sandbox - Secure command execution (display only, actual sandboxing is in tool approval)
+            # Sandbox - not enforced on this path; say so rather than imply protection
             sandbox_mode = getattr(self.args, 'sandbox', None)
             if sandbox_mode and sandbox_mode != 'off':
-                print(f"[bold green]🔒 Sandbox Mode: {sandbox_mode.upper()}[/bold green]")
-                print("[dim]Commands will be validated before execution[/dim]")
+                print("[bold yellow]⚠ --sandbox is not enforced here; commands run uncontained. "
+                      "Use `praisonai code` with PRAISON_SHELL=sandboxed for OS-level containment.[/bold yellow]")
             
             # Auto Memory - Automatic memory extraction (handled post-processing, not as Agent param)
             if getattr(self.args, 'auto_memory', False):
@@ -892,7 +933,8 @@ def handle_direct_prompt(self, prompt):
                                 f"via the {integration.cli_command}_tool. Call the tool for coding/analysis tasks."
                             ),
                             tools=[integration.as_tool()],
-                            llm=agent_config.get('llm') or os.environ.get("MODEL_NAME", "gpt-4o-mini"),
+                            llm=(responses_llm or agent_config.get('llm') or
+                                 os.environ.get("MODEL_NAME", _sdk_default_model())),
                         )
                         result = manager.start(prompt)
                         ext_console.print(f"\n[bold green]Manager delegation result:[/bold green]")
@@ -926,7 +968,7 @@ def handle_direct_prompt(self, prompt):
                 
                 agents = handoff_handler.create_agents_with_handoff(
                     handoff_handler.parse_agent_names(self.args.handoff),
-                    llm=agent_config.get('llm'),
+                    llm=responses_llm or agent_config.get('llm'),
                     context_policy=getattr(self.args, 'handoff_policy', None),
                     timeout_seconds=getattr(self.args, 'handoff_timeout', None),
                     max_concurrent=getattr(self.args, 'handoff_max_concurrent', None),
@@ -935,7 +977,7 @@ def handle_direct_prompt(self, prompt):
                 )
                 if agents:
                     # Use first agent with handoff chain
-                    result = agents[0].start(prompt)
+                    result = self._execute_agent_with_budget_handling(agents[0], "start", prompt)
                     
                     # Post-process with guardrail if enabled
                     if getattr(self.args, 'guardrail', None):
@@ -1006,6 +1048,8 @@ def handle_direct_prompt(self, prompt):
             flow = FlowDisplayHandler(verbose=getattr(self.args, 'verbose', False))
             flow.display_workflow_start("Direct Prompt", ["DirectAgent"])
         
+        if responses_llm is not None:
+            agent_config["llm"] = responses_llm
         agent = PraisonAgent(**agent_config)
 
         # Reasoning effort (mapped from --thinking on `run`/`code`) → core
@@ -1031,7 +1075,7 @@ def handle_direct_prompt(self, prompt):
                 "retrieval_policy": getattr(self.args, 'rag_policy', 'auto'),
                 "top_k": getattr(self.args, 'rag_top_k', 5),
                 "hybrid": getattr(self.args, 'rag_hybrid', False),
-                "rerank": getattr(self.args, 'rag_rerank', False),
+                "rerank": getattr(self.args, 'rag_rerank', False) or None,  # no flag: keep the agent's setting
             }
             
             auto_rag = AutoRagAgent(agent=agent, **auto_rag_config)
@@ -1275,6 +1319,9 @@ def handle_direct_prompt(self, prompt):
                 "backstory": f"You are an expert at {final_instruction.lower()}. You take research content and transform it into polished, detailed output."
             }
             
+            if rules_off:
+                final_agent_config["rules"] = False
+            
             # Use same LLM config
             if agent_config.get("llm"):
                 final_agent_config["llm"] = agent_config["llm"]
@@ -1294,7 +1341,7 @@ def handle_direct_prompt(self, prompt):
 Now, {final_instruction.lower()}:"""
             
             final_agent = PraisonAgent(**final_agent_config)
-            result = final_agent.start(final_prompt)
+            result = self._execute_agent_with_budget_handling(final_agent, "start", final_prompt)
             print(f"\n[bold green]✅ Final agent processing complete[/bold green]\n")
         
         # Save output if --save is enabled
@@ -1322,11 +1369,18 @@ Now, {final_instruction.lower()}:"""
                     "model": model_name or 'unknown',
                     "request_count": agent_metrics.get('llm_calls', 0),
                 }
-                print(json.dumps(metrics_out))
+                metrics_json = json.dumps(metrics_out)
             except Exception as exc:
-                print(f"[metrics-json] warning: could not extract metrics: {exc}", file=sys.stderr)
-                # CRITICAL: Always emit JSON when --metrics-json is set
-                print(json.dumps({"cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "model": "unknown", "request_count": 0}))
+                sys.stderr.write(f"[metrics-json] warning: could not extract metrics: {exc}\n")
+                metrics_json = json.dumps({
+                    "cost_usd": 0.0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "model": "unknown",
+                    "request_count": 0,
+                })
+            sys.stdout.write(metrics_json + "\n")
+            sys.stdout.flush()
         
         return result
     elif _availability_flag("CREWAI_AVAILABLE") or _availability_flag("AUTOGEN_AVAILABLE"):

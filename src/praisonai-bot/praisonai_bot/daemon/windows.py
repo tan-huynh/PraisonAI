@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
-import sys
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -26,7 +24,8 @@ GATEWAY_FATAL_CONFIG_EXIT_CODE = 78
 
 def _python_executable() -> str:
     """Get the Python executable path."""
-    return shutil.which("python3") or shutil.which("python") or sys.executable
+    from . import service_python
+    return service_python()
 
 
 def _startup_folder() -> str:
@@ -65,8 +64,9 @@ def _startup_script_path() -> str:
 
 def _generate_startup_script(config_path: str) -> str:
     """Generate a startup script for the bot."""
+    from . import service_config_path
     python = _python_executable()
-    abs_config = os.path.abspath(config_path)
+    abs_config = service_config_path(config_path)
     
     return f"""@echo off
 REM PraisonAI Bot Startup Script
@@ -161,6 +161,10 @@ def _create_startup_folder_entry(config_path: str) -> Dict[str, Any]:
 
 def install(config_path: str = "bot.yaml", **kwargs: Any) -> Dict[str, Any]:
     """Install the bot as a Windows service/startup item."""
+    from . import check_service_python
+    error = check_service_python(config_path)
+    if error:
+        return {"ok": False, "error": error}
     # Try Scheduled Task first (more robust)
     task_result = _create_scheduled_task(config_path)
     if task_result["ok"]:

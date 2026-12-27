@@ -30,11 +30,19 @@ def _event(event_type: StreamEventType) -> StreamEvent:
     )
 
 
+def _buffer_for(event_type: StreamEventType) -> EventBuffer:
+    """TOOL_CALL_END is sent for a call that is still open on the wire."""
+    buffer = EventBuffer()
+    if event_type is StreamEventType.TOOL_CALL_END:
+        buffer.open_tool_call("call-1", "f", "m1")
+    return buffer
+
+
 def test_every_event_type_has_a_declared_disposition():
     undeclared = [
         t.name
         for t in StreamEventType
-        if not stream_event_to_agui_events(_event(t), "m1", EventBuffer())
+        if not stream_event_to_agui_events(_event(t), "m1", _buffer_for(t))
         and t not in NOT_WIRE_VISIBLE
     ]
     assert not undeclared, (
@@ -83,8 +91,8 @@ def test_tool_call_delta_id_survives_id_less_chunks():
     buffer = EventBuffer()
 
     start = StreamEvent(
-        type=StreamEventType.TOOL_CALL_START,
-        tool_call={"id": "call-42", "name": "f", "arguments": {}},
+        type=StreamEventType.DELTA_TOOL_CALL,
+        tool_call={"index": 0, "id": "call-42", "name": "f", "arguments": ""},
     )
     (start_out := stream_event_to_agui_events(start, "m1", buffer))
     assert any(getattr(e, "tool_call_id", None) == "call-42" for e in start_out)
@@ -99,3 +107,44 @@ def test_tool_call_delta_id_survives_id_less_chunks():
     end = StreamEvent(type=StreamEventType.TOOL_CALL_END, tool_call={})
     end_out = stream_event_to_agui_events(end, "m1", buffer)
     assert [e.tool_call_id for e in end_out] == ["call-42"]
+
+
+def test_first_token_content_is_answer_text():
+    """The SDK sends the opening chunk as FIRST_TOKEN; it must not be dropped."""
+    buffer = EventBuffer()
+    first = stream_event_to_agui_events(
+        StreamEvent(type=StreamEventType.FIRST_TOKEN, content="Hello"), "m1", buffer
+    )
+    rest = stream_event_to_agui_events(
+        StreamEvent(type=StreamEventType.DELTA_TEXT, content=" world"), "m1", buffer
+    )
+    deltas = [e.delta for e in first + rest if hasattr(e, "delta")]
+    assert "".join(deltas) == "Hello world"
+    assert type(first[0]).__name__ == "TextMessageStartEvent"
+
+
+def test_streamed_tool_call_starts_before_args_and_is_not_replayed():
+    """Streamed tool deltas open the call first; execution start doesn't resend args."""
+    buffer = EventBuffer()
+    out = []
+    for tc in (
+        {"index": 0, "id": "call-7", "name": "f", "arguments": '{"x":'},
+        {"index": 0, "id": None, "name": None, "arguments": "1}"},
+    ):
+        out += stream_event_to_agui_events(
+            StreamEvent(type=StreamEventType.DELTA_TOOL_CALL, tool_call=tc), "m1", buffer
+        )
+    out += stream_event_to_agui_events(
+        StreamEvent(
+            type=StreamEventType.TOOL_CALL_START,
+            tool_call={"id": "call-7", "name": "f", "arguments": {"x": 1}},
+        ),
+        "m1",
+        buffer,
+    )
+    kinds = [type(e).__name__ for e in out]
+    assert kinds == [
+        "ToolCallStartEvent", "ToolCallArgsEvent", "ToolCallArgsEvent", "ToolCallEndEvent",
+    ]
+    assert {e.tool_call_id for e in out} == {"call-7"}
+    assert "".join(e.delta for e in out if hasattr(e, "delta")) == '{"x":1}'

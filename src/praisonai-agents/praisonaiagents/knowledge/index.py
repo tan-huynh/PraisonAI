@@ -8,10 +8,11 @@ Implementations are provided by the wrapper layer.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
 import math
+from ._factory_registry import FactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -97,43 +98,24 @@ class IndexProtocol(Protocol):
         """Get index statistics."""
         ...
 
-class IndexRegistry:
+class IndexRegistry(FactoryRegistry[IndexProtocol]):
     """Registry for index types."""
     
-    def __init__(self):
-        """Initialize a new registry instance."""
-        self._indices: Dict[str, Callable[..., IndexProtocol]] = {}
+    _kind = "index"
+    _logger = logger
     
     @classmethod
     def default(cls) -> "IndexRegistry":
         """Get a default global registry instance for convenience."""
         if not hasattr(cls, '_default_instance'):
-            with cls._init_lock:
+            with cls._lock:
                 if not hasattr(cls, '_default_instance'):
                     cls._default_instance = cls()
         return cls._default_instance
     
-    def register(self, name: str, factory: Callable[..., IndexProtocol]) -> None:
-        """Register an index factory."""
-        self._indices[name] = factory
-    
-    def get(self, name: str, **kwargs) -> Optional[IndexProtocol]:
-        """Get an index by name."""
-        if name in self._indices:
-            try:
-                return self._indices[name](**kwargs)
-            except Exception as e:
-                logger.warning(f"Failed to initialize index '{name}': {e}")
-                return None
-        return None
-    
     def list_indices(self) -> List[str]:
         """List all registered index names."""
-        return list(self._indices.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered indices."""
-        self._indices.clear()
+        return self._names()
 
 def get_index_registry() -> IndexRegistry:
     """Get the global index registry instance."""
@@ -170,13 +152,15 @@ class KeywordIndex:
         metadatas = metadatas or [{} for _ in texts]
         ids = ids or [str(uuid.uuid4()) for _ in texts]
         
-        total_len = sum(len(doc["text"].split()) for doc in self._documents.values())
-        
         for text, metadata, doc_id in zip(texts, metadatas, ids):
             terms = self._tokenize(text)
             term_freq = {}
             for term in terms:
                 term_freq[term] = term_freq.get(term, 0) + 1
+            
+            # Re-adding an ID replaces the document, so drop its old counts first
+            if doc_id in self._documents:
+                self._remove_term_counts(self._documents[doc_id])
             
             self._documents[doc_id] = {
                 "text": text,
@@ -188,11 +172,8 @@ class KeywordIndex:
             # Update document frequency
             for term in set(terms):
                 self._term_doc_freq[term] = self._term_doc_freq.get(term, 0) + 1
-            
-            total_len += len(terms)
         
-        self._total_docs = len(self._documents)
-        self._avg_doc_len = total_len / self._total_docs if self._total_docs > 0 else 0
+        self._update_totals()
         
         return ids
     
@@ -249,7 +230,7 @@ class KeywordIndex:
         to_delete = []
         
         if ids:
-            to_delete = [id_ for id_ in ids if id_ in self._documents]
+            to_delete = [id_ for id_ in dict.fromkeys(ids) if id_ in self._documents]
         elif filter:
             for doc_id, doc in self._documents.items():
                 match = True
@@ -261,23 +242,28 @@ class KeywordIndex:
                     to_delete.append(doc_id)
         
         for doc_id in to_delete:
-            doc = self._documents[doc_id]
-            # Update term frequencies
-            for term in doc["terms"]:
-                if term in self._term_doc_freq:
-                    self._term_doc_freq[term] -= 1
-                    if self._term_doc_freq[term] <= 0:
-                        del self._term_doc_freq[term]
-            del self._documents[doc_id]
+            self._remove_term_counts(self._documents.pop(doc_id))
             deleted += 1
         
+        self._update_totals()
+        
+        return deleted
+    
+    def _remove_term_counts(self, doc: Dict[str, Any]) -> None:
+        """Take one document's terms out of the document frequencies."""
+        for term in doc["terms"]:
+            if term in self._term_doc_freq:
+                self._term_doc_freq[term] -= 1
+                if self._term_doc_freq[term] <= 0:
+                    del self._term_doc_freq[term]
+    
+    def _update_totals(self) -> None:
+        """Recompute the document count and average length from stored documents."""
         self._total_docs = len(self._documents)
         if self._total_docs > 0:
             self._avg_doc_len = sum(d["length"] for d in self._documents.values()) / self._total_docs
         else:
             self._avg_doc_len = 0
-        
-        return deleted
     
     def stats(self) -> IndexStats:
         """Get index statistics."""
@@ -319,10 +305,6 @@ class KeywordIndex:
             score += idf * tf_norm
         
         return score
-
-# Initialize IndexRegistry class lock for thread safety
-import threading
-IndexRegistry._init_lock = threading.Lock()
 
 # Register the keyword index by default
 def _register_default_indices():

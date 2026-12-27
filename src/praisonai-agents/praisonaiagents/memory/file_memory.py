@@ -23,10 +23,14 @@ import sys
 import hashlib
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
+from praisonaiagents.utils.safe_path import safe_child
 import threading
+import weakref
+from collections import Counter
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass, asdict, field
 
 # fcntl is Unix-only; on Windows, skip file locking (acceptable for single-process usage)
@@ -37,6 +41,87 @@ else:
     _HAS_FCNTL = False
 
 logger = get_logger(__name__)
+
+_store_locks = weakref.WeakValueDictionary()
+_store_locks_guard = threading.Lock()
+
+
+class _StoreLock:
+    """Reentrant lock on one store, held against other threads and other processes."""
+
+    def __init__(self, path):
+        from ..session.store import FileLock
+        self._thread_lock = threading.RLock()
+        self._file_lock = FileLock(str(path / ".store"))
+        self._timeout = self._file_lock.timeout
+        self.depth = 0
+
+    def acquire(self):
+        self._thread_lock.acquire()
+        try:
+            if not self.depth:
+                # A lock file that stays busy or cannot be opened is logged. The call
+                # then goes on without it, and the next one waits only briefly.
+                self._file_lock.timeout = self._timeout if self._file_lock.acquire() else 0.1
+            self.depth += 1
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def release(self):
+        self.depth -= 1
+        try:
+            if not self.depth:
+                self._file_lock.release()
+        finally:
+            self._thread_lock.release()
+
+
+def _shared_store_lock(path):
+    """Share in-process transactions for instances targeting the same store."""
+    key = os.path.normcase(str(path.resolve()))
+    with _store_locks_guard:
+        lock = _store_locks.get(key)
+        if lock is None:
+            lock = _StoreLock(path)
+            _store_locks[key] = lock
+        return lock
+
+
+def _match_terms(text: str) -> Set[str]:
+    """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
+
+    Korean attaches particles to words ("서울에") and Chinese and Japanese use
+    no spaces, so a query word is usually only part of a written word. The
+    bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
+    Text without those scripts yields exactly ``set(text.split())``.
+    """
+    terms: Set[str] = set()
+    for word in text.split():
+        terms.add(word)
+        for run in CJK_RUN_RE.findall(word):
+            terms.update(cjk_terms(run))
+    return terms
+
+
+class _Transaction:
+    """``with memory._lock:`` holds the store and first loads what others wrote to it."""
+
+    def __init__(self, memory, store_lock):
+        self._memory = weakref.ref(memory)
+        self._store_lock = store_lock
+
+    def __enter__(self):
+        self._store_lock.acquire()
+        try:
+            if self._store_lock.depth == 1:
+                self._memory()._load_changed()
+        except BaseException:
+            self._store_lock.release()
+            raise
+
+    def __exit__(self, *exc_info):
+        self._store_lock.release()
 
 
 @dataclass
@@ -126,6 +211,15 @@ class FileMemory:
             raise ValueError("user_id must not contain path separators or parent references")
         safe = user_id.strip()
         return safe or "default"
+
+    def _episodic_file(self, date: str) -> Path:
+        """Map a YYYY-MM-DD date to its episodic file, rejecting anything else."""
+        try:
+            # Normalise so "2026-3-5" lands in the same file recent reads look for
+            date = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            raise ValueError(f"date must be YYYY-MM-DD, got {date!r}") from None
+        return safe_child(self.episodic_path, date, ".json")
     
     def __init__(
         self,
@@ -168,10 +262,11 @@ class FileMemory:
         self.summaries_file = self.user_path / "summaries.json"
         
         # Load or create config
+        self._loaded_files: Dict[Path, Any] = {}
         self.config = self._load_config(config)
         
-        # Initialize thread-safe memory stores with lock for in-memory data protection
-        self._lock = threading.RLock()  # Reentrant lock for nested operations
+        # Every access to the stores below goes through this lock
+        self._lock = _Transaction(self, _shared_store_lock(self.user_path))
         self._short_term: List[MemoryItem] = []
         self._long_term: List[MemoryItem] = []
         self._entities: Dict[str, EntityItem] = {}
@@ -203,7 +298,8 @@ class FileMemory:
             elif event_type == "search":
                 emitter.memory_search(agent_name, query, result_count, memory_type, top_score)
         except Exception:
-            pass  # Silent fail - tracing should never break memory operations
+            # Tracing must never break memory operations.
+            logger.debug("Could not emit memory %s trace event", event_type, exc_info=True)
     
     def _generate_id(self, content: str) -> str:
         """Generate a unique ID for content."""
@@ -232,6 +328,8 @@ class FileMemory:
                 return data
         except (json.JSONDecodeError, IOError) as e:
             self._log(f"Error reading {filepath}: {e}", logging.WARNING)
+            if isinstance(e, OSError):
+                self._loaded_files.pop(filepath, None)  # not read: try again at the next access
             return default if default is not None else []
 
     
@@ -322,6 +420,8 @@ class FileMemory:
             raise TimeoutError("Memory batch deadline expired before preparation")
 
         memory_type = normalized[0][0]
+        if memory_type == "short_term" and self.config["short_term_limit"] <= 0:
+            raise ValueError("Short-term memory has no capacity for this atomic batch")
         filepath = (
             self.short_term_file
             if memory_type == "short_term"
@@ -425,37 +525,48 @@ class FileMemory:
     
     def _load_all(self):
         """Load all memory data from files."""
-        # Load short-term
-        short_data = self._read_json(self.short_term_file, [])
-        self._short_term = [MemoryItem.from_dict(item) for item in short_data]
-        
-        # Load long-term
-        long_data = self._read_json(self.long_term_file, [])
-        self._long_term = [MemoryItem.from_dict(item) for item in long_data]
-        
-        # Load entities
-        entities_data = self._read_json(self.entities_file, {})
-        self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
-        
-        # Load summaries
-        self._summaries = self._read_json(self.summaries_file, [])
-        
-        self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+        self._loaded_files.clear()
+        with self._lock:
+            self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+    
+    def _load_changed(self):
+        """Load each file that changed since this instance last read it (lock held)."""
+        if self._changed(self.short_term_file):
+            self._short_term = [MemoryItem.from_dict(item) for item in self._read_json(self.short_term_file, [])]
+        if self._changed(self.long_term_file):
+            self._long_term = [MemoryItem.from_dict(item) for item in self._read_json(self.long_term_file, [])]
+        if self._changed(self.entities_file):
+            entities_data = self._read_json(self.entities_file, {})
+            self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
+        if self._changed(self.summaries_file):
+            self._summaries = self._read_json(self.summaries_file, [])
+    
+    def _changed(self, filepath: Path) -> bool:
+        """Whether ``filepath`` is not the version seen last; remembers the current one."""
+        try:
+            stat = filepath.stat()
+            version = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except FileNotFoundError:
+            version = None
+        if filepath in self._loaded_files and self._loaded_files[filepath] == version:
+            return False
+        self._loaded_files[filepath] = version
+        return True
     
     def _save_short_term(self):
         """Save short-term memory to file."""
         data = [item.to_dict() for item in self._short_term]
-        self._write_json(self.short_term_file, data)
+        return self._write_json(self.short_term_file, data)
     
     def _save_long_term(self):
         """Save long-term memory to file."""
         data = [item.to_dict() for item in self._long_term]
-        self._write_json(self.long_term_file, data)
+        return self._write_json(self.long_term_file, data)
     
     def _save_entities(self):
         """Save entities to file."""
         data = {k: v.to_dict() for k, v in self._entities.items()}
-        self._write_json(self.entities_file, data)
+        return self._write_json(self.entities_file, data)
     
     def _save_summaries(self):
         """Save summaries to file."""
@@ -497,26 +608,75 @@ class FileMemory:
                 importance=importance
             )
             
-            self._short_term.append(item)
-            
-            # Enforce limit (rolling buffer)
+            previous_items = self._short_term
             limit = self.config["short_term_limit"]
-            if len(self._short_term) > limit:
-                # Before removing, check if should promote to long-term
-                if self.config["auto_promote"]:
-                    self._auto_promote_to_long_term()
-                
-                # Remove oldest items
-                self._short_term = self._short_term[-limit:]
-            
-            self._save_short_term()
-            self._log(f"Added short-term memory: {content[:50]}...")
-            
-            # Emit trace event
-            self._emit_memory_event("store", "short_term", len(content), metadata=metadata)
-            
+            if limit <= 0:
+                if not self.config["auto_promote"] or importance < self.config["importance_threshold"]:
+                    raise ValueError("Short-term memory has no capacity for this item")
+                # Promote eligible retained records before clearing the old
+                # short-term file when switching to zero capacity.
+                self._short_term = previous_items + [item]
+                try:
+                    retained_ids = self._auto_promote_to_long_term()
+                    if item.id not in retained_ids:
+                        raise ValueError("Long-term memory has no capacity for this item")
+                except Exception:
+                    self._short_term = previous_items
+                    raise
+
+                self._short_term = []
+                try:
+                    if previous_items and self._save_short_term() is False:
+                        raise OSError("Could not clear the previous short-term memory")
+                except OSError as exc:
+                    # The new item is already durable in long-term. Do not
+                    # report a failed insert and cause it to be written twice.
+                    self._short_term = previous_items
+                    logger.warning("Stored memory in long-term, but short-term cleanup is pending: %s", exc)
+                stored_type = "long_term"
+            else:
+                self._short_term = previous_items + [item]
+                promoted_ids = set()
+                try:
+                    if len(self._short_term) > limit:
+                        if self.config["auto_promote"]:
+                            try:
+                                promoted_ids = self._auto_promote_to_long_term()
+                            except OSError as exc:
+                                # Make room only by discarding records that
+                                # could not have been promoted. Preserve the
+                                # new insert and eligible existing records.
+                                required = len(self._short_term) - limit
+                                threshold = self.config["importance_threshold"]
+                                candidates = [
+                                    i for i, existing in enumerate(previous_items)
+                                    if existing.importance < threshold
+                                ][:required]
+                                if len(candidates) != required:
+                                    raise
+                                excluded = set(candidates)
+                                self._short_term = [
+                                    existing for i, existing in enumerate(self._short_term)
+                                    if i not in excluded
+                                ]
+                                logger.warning("Could not auto-promote short-term memory: %s", exc)
+                        self._short_term = self._short_term[-limit:]
+                    if self._save_short_term() is False:
+                        raise OSError("Failed to persist short-term memory")
+                    stored_type = "short_term"
+                except OSError:
+                    self._short_term = previous_items
+                    if item.id not in promoted_ids:
+                        raise
+                    stored_type = "long_term"
+                except Exception:
+                    self._short_term = previous_items
+                    raise
+
+            self._log(f"Added {stored_type} memory: {content[:50]}...")
+            self._emit_memory_event("store", stored_type, len(content), metadata=metadata)
             return item.id
-    
+
     def get_short_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
         """Get short-term memories, most recent first."""
         with self._lock:
@@ -534,20 +694,34 @@ class FileMemory:
             MemoryItem.from_dict(i)
             for i in self._read_json(self.long_term_file, [])
         ]
+        previous_items = self._long_term
         threshold = self.config["importance_threshold"]
+        existing_ids = {item.id for item in previous_items}
         promoted = []
-        
         for item in self._short_term:
-            if item.importance >= threshold:
-                # Check if not already in long-term
-                existing_ids = {m.id for m in self._long_term}
-                if item.id not in existing_ids:
-                    self._long_term.append(item)
-                    promoted.append(item.id)
-        
+            if item.importance >= threshold and item.id not in existing_ids:
+                promoted.append(item)
+                existing_ids.add(item.id)
+
         if promoted:
-            self._save_long_term()
-            self._log(f"Auto-promoted {len(promoted)} items to long-term memory")
+            # Apply the long-term limit to the proposed view before committing it.
+            limit = self.config["long_term_limit"]
+            items = previous_items + promoted
+            if len(items) > limit:
+                items.sort(key=lambda item: (item.importance, item.created_at), reverse=True)
+                items = items[:limit]
+            self._long_term = items
+            try:
+                if self._save_long_term() is False:
+                    raise OSError("Failed to persist auto-promoted long-term memory")
+            except Exception:
+                self._long_term = previous_items
+                raise
+            retained = {item.id for item in items}
+            promoted_ids = {item.id for item in promoted if item.id in retained}
+            self._log(f"Auto-promoted {len(promoted_ids)} items to long-term memory")
+            return promoted_ids
+        return set()
     
     # -------------------------------------------------------------------------
     #                          Long-Term Memory
@@ -585,16 +759,30 @@ class FileMemory:
                 importance=importance
             )
             
+            previous_items = self._long_term[:]
             self._long_term.append(item)
             
             # Enforce limit
             limit = self.config["long_term_limit"]
             if len(self._long_term) > limit:
-                # Remove lowest importance items
-                self._long_term.sort(key=lambda x: x.importance, reverse=True)
+                # Remove lowest importance items. Break equal-importance ties by
+                # recency (newer first) so a freshly appended turn is not
+                # discarded in favour of an older equally-weighted one — raw
+                # conversation turns all share the default importance, and a
+                # later agent must still be able to prefetch the newest facts.
+                self._long_term.sort(
+                    key=lambda x: (x.importance, x.created_at), reverse=True
+                )
                 self._long_term = self._long_term[:limit]
             
-            self._save_long_term()
+            try:
+                saved = self._save_long_term()
+            except Exception:
+                self._long_term = previous_items
+                raise
+            if saved is False:
+                self._long_term = previous_items
+                raise OSError("Failed to persist long-term memory")
             self._log(f"Added long-term memory: {content[:50]}...")
             
             # Emit trace event
@@ -603,9 +791,11 @@ class FileMemory:
             return item.id
     
     def get_long_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
-        """Get long-term memories, sorted by importance."""
+        """Get long-term memories, sorted by importance, newest first on ties."""
         with self._lock:
-            items = sorted(self._long_term, key=lambda x: x.importance, reverse=True)
+            items = sorted(
+                self._long_term, key=lambda x: (x.importance, x.created_at), reverse=True
+            )
             if limit:
                 items = items[:limit]
             return items
@@ -641,6 +831,8 @@ class FileMemory:
                 k: EntityItem.from_dict(v)
                 for k, v in self._read_json(self.entities_file, {}).items()
             }
+            from copy import deepcopy
+            previous_entities = deepcopy(self._entities)
             entity_id = self._generate_id(f"{name}:{entity_type}")
             
             # Check if entity exists
@@ -663,7 +855,14 @@ class FileMemory:
                 )
                 self._entities[entity_id] = entity
             
-            self._save_entities()
+            try:
+                saved = self._save_entities()
+            except Exception:
+                self._entities = previous_entities
+                raise
+            if saved is False:
+                self._entities = previous_entities
+                raise OSError("Failed to persist entity memory")
             self._log(f"Added/updated entity: {name} ({entity_type})")
             
             return entity_id
@@ -714,10 +913,7 @@ class FileMemory:
         if date is None:
             date = datetime.now().strftime("%Y-%m-%d")
         
-        episodic_file = self.episodic_path / f"{date}.json"
-        
-        # Load existing episodic memories for this date
-        episodes = self._read_json(episodic_file, [])
+        episodic_file = self._episodic_file(date)
         
         # Create new item
         item = MemoryItem(
@@ -726,8 +922,11 @@ class FileMemory:
             metadata=metadata or {}
         )
         
-        episodes.append(item.to_dict())
-        self._write_json(episodic_file, episodes)
+        # Read-modify-write under the store lock so concurrent adds are not lost
+        with self._lock:
+            episodes = self._read_json(episodic_file, [])
+            episodes.append(item.to_dict())
+            self._write_json(episodic_file, episodes)
         
         self._log(f"Added episodic memory for {date}: {content[:50]}...")
         
@@ -749,7 +948,7 @@ class FileMemory:
             List of episodic memories
         """
         if date:
-            episodic_file = self.episodic_path / f"{date}.json"
+            episodic_file = self._episodic_file(date)
             data = self._read_json(episodic_file, [])
             return [MemoryItem.from_dict(item) for item in data]
         
@@ -774,7 +973,8 @@ class FileMemory:
             try:
                 file_date = datetime.strptime(episodic_file.stem, "%Y-%m-%d")
                 if file_date < cutoff_date:
-                    episodic_file.unlink()
+                    with self._lock:
+                        episodic_file.unlink(missing_ok=True)
                     removed += 1
             except ValueError:
                 continue
@@ -792,7 +992,8 @@ class FileMemory:
         self,
         query: str,
         memory_types: Optional[List[str]] = None,
-        limit: int = 10
+        limit: int = 10,
+        **kwargs
     ) -> List[Dict[str, Any]]:
         """
         Search across all memory types.
@@ -801,6 +1002,8 @@ class FileMemory:
             query: Search query
             memory_types: List of types to search (short_term, long_term, entity, episodic)
             limit: Maximum results
+            **kwargs: Accepted and ignored, as in the other search methods. This
+                store is one directory per instance and does not filter by user
             
         Returns:
             List of matching memories with scores
@@ -810,7 +1013,11 @@ class FileMemory:
         
         results = []
         query_lower = query.lower()
-        query_words = set(query_lower.split())
+        query_words = _match_terms(query_lower)
+        single_cjk = {
+            word for word in query_words
+            if len(word) == 1 and CJK_RUN_RE.fullmatch(word)
+        }
         
         def score_match(text: str) -> float:
             """Simple relevance scoring."""
@@ -821,8 +1028,11 @@ class FileMemory:
                 return 1.0
             
             # Word overlap
-            text_words = set(text_lower.split())
+            text_words = _match_terms(text_lower)
             overlap = len(query_words & text_words)
+            if single_cjk:
+                # Stored runs have bigrams, so check singleton query terms directly.
+                overlap += sum(word in text_lower for word in single_cjk - text_words)
             if overlap > 0:
                 return overlap / len(query_words) * 0.8
             
@@ -1062,6 +1272,10 @@ class FileMemory:
             True if memory was found and deleted, False otherwise
         """
         with self._lock:
+            self._short_term = [
+                MemoryItem.from_dict(item)
+                for item in self._read_json(self.short_term_file, [])
+            ]
             for i, item in enumerate(self._short_term):
                 if item.id == memory_id:
                     del self._short_term[i]
@@ -1081,6 +1295,10 @@ class FileMemory:
             True if memory was found and deleted, False otherwise
         """
         with self._lock:
+            self._long_term = [
+                MemoryItem.from_dict(item)
+                for item in self._read_json(self.long_term_file, [])
+            ]
             for i, item in enumerate(self._long_term):
                 if item.id == memory_id:
                     del self._long_term[i]
@@ -1100,6 +1318,10 @@ class FileMemory:
             True if entity was found and deleted, False otherwise
         """
         with self._lock:
+            self._entities = {
+                key: EntityItem.from_dict(value)
+                for key, value in self._read_json(self.entities_file, {}).items()
+            }
             # Find entity by name using existing helper
             entity = self._find_entity_by_name(name)
             if entity:
@@ -1142,16 +1364,17 @@ class FileMemory:
                 for i in range(30)
             ]
         
-        for check_date in dates_to_check:
-            episodic_file = self.episodic_path / f"{check_date}.json"
-            if episodic_file.exists():
-                data = self._read_json(episodic_file, [])
-                for i, item in enumerate(data):
-                    if item.get("id") == memory_id:
-                        del data[i]
-                        self._write_json(episodic_file, data)
-                        self._log(f"Deleted episodic memory: {memory_id}")
-                        return True
+        with self._lock:
+            for check_date in dates_to_check:
+                episodic_file = self._episodic_file(check_date)
+                if episodic_file.exists():
+                    data = self._read_json(episodic_file, [])
+                    for i, item in enumerate(data):
+                        if item.get("id") == memory_id:
+                            del data[i]
+                            self._write_json(episodic_file, data)
+                            self._log(f"Deleted episodic memory: {memory_id}")
+                            return True
         
         return False
     
@@ -1290,7 +1513,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_short_term."""
-        return self.add_short_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_short_term(
+            text, metadata, importance=0.5 if importance is None else float(importance)
+        )
     
     def store_long_term(
         self,
@@ -1299,7 +1525,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_long_term."""
-        return self.add_long_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_long_term(
+            text, metadata, importance=0.8 if importance is None else float(importance)
+        )
     
     def search_short_term(
         self,
@@ -1389,7 +1618,7 @@ class FileMemory:
         sessions_path = self.user_path / "sessions"
         sessions_path.mkdir(parents=True, exist_ok=True)
         
-        session_file = sessions_path / f"{name}.json"
+        session_file = safe_child(sessions_path, name, ".json")
         
         # Take snapshots under lock for consistent session data
         with self._lock:
@@ -1428,7 +1657,7 @@ class FileMemory:
             Session data including conversation history
         """
         sessions_path = self.user_path / "sessions"
-        session_file = sessions_path / f"{name}.json"
+        session_file = safe_child(sessions_path, name, ".json")
         
         if not session_file.exists():
             raise FileNotFoundError(f"Session '{name}' not found")
@@ -1480,7 +1709,7 @@ class FileMemory:
     def delete_session(self, name: str) -> bool:
         """Delete a saved session."""
         sessions_path = self.user_path / "sessions"
-        session_file = sessions_path / f"{name}.json"
+        session_file = safe_child(sessions_path, name, ".json")
         
         if session_file.exists():
             session_file.unlink()
@@ -1504,24 +1733,31 @@ class FileMemory:
         
         Args:
             llm_func: Optional LLM function for summarization.
-                      Should accept (prompt: str) -> str
-            max_items: Max items to keep after compression
+                      Should accept (prompt: str) -> str. May be called again
+                      if concurrent turnover removes selected records.
+            max_items: Max snapshot items to keep after compression. Records
+                       added while summarizing are also retained.
             
         Returns:
-            The generated summary
+            The persisted summary, or an empty string if no compression commits.
         """
         # Check length and gather content under lock
         with self._lock:
+            self._short_term = [
+                MemoryItem.from_dict(item)
+                for item in self._read_json(self.short_term_file, [])
+            ]
             if len(self._short_term) <= max_items:
                 return ""  # No compression needed
             
             # Gather content to compress while holding lock
-            items_to_compress = self._short_term[:-max_items]
-            content_list = [item.content for item in items_to_compress]
+            items_to_compress = self._short_term[:-max_items] if max_items else self._short_term[:]
         
         # Generate summary OUTSIDE lock (LLM call may be slow)
-        if llm_func:
-            prompt = f"""Summarize the following conversation context into key points.
+        while items_to_compress:
+            content_list = [item.content for item in items_to_compress]
+            if llm_func:
+                prompt = f"""Summarize the following conversation context into key points.
 Preserve important facts, decisions, and context.
 Be concise but comprehensive.
 
@@ -1529,26 +1765,56 @@ Context to summarize:
 {chr(10).join(f'- {c}' for c in content_list)}
 
 Summary:"""
-            summary = llm_func(prompt)
-        else:
-            # Simple concatenation if no LLM
-            summary = "Compressed context: " + " | ".join(content_list[:5]) + "..."
+                summary = llm_func(prompt)
+            else:
+                # Simple concatenation if no LLM
+                summary = "Compressed context: " + " | ".join(content_list) + "..."
         
-        # Add summary as a high-importance long-term memory (add_long_term has its own lock)
-        self.add_long_term(
-            content=f"[Session Summary] {summary}",
-            metadata={"type": "compression_summary", "items_compressed": len(items_to_compress)},
-            importance=0.9
-        )
+            # Commit a still-current snapshot under the shared store lock. The LLM
+            # stays outside it; overlapping calls must not commit duplicate summaries.
+            with self._lock:
+                current = self._read_json(self.short_term_file, [])
+                # A survivor is a selected record still present with unchanged
+                # content. Evicted records (turnover) and same-id replacements
+                # (import_data) are both excluded so we never summarize stale
+                # content and then delete the record that replaced it.
+                available = Counter((item["id"], item["content"]) for item in current)
+                survivors = []
+                for item in items_to_compress:
+                    key = (item.id, item.content)
+                    if available[key]:
+                        survivors.append(item)
+                        available[key] -= 1
+                if len(survivors) != len(items_to_compress):
+                    # Summarize the survivors afresh, never records added during
+                    # this call. Every retry drops at least one record, so retries
+                    # are finite; a peer that consumed the whole snapshot
+                    # produces no duplicate.
+                    items_to_compress = survivors
+                    continue
+                summary_id = self.add_long_term(
+                    content=f"[Session Summary] {summary}",
+                    metadata={"type": "compression_summary", "items_compressed": len(items_to_compress)},
+                    importance=0.9,
+                )
+                retained = self._read_json(self.long_term_file, [])
+                if not any(item["id"] == summary_id for item in retained):
+                    return ""
+                # Remove sources only after verifying their summary survived retention.
+                remaining = Counter((item.id, item.content) for item in items_to_compress)
+                self._short_term = []
+                for item in self._read_json(self.short_term_file, []):
+                    key = (item["id"], item["content"])
+                    if remaining[key]:
+                        remaining[key] -= 1
+                    else:
+                        self._short_term.append(MemoryItem.from_dict(item))
+                self._save_short_term()
         
-        # Keep only recent items under lock
-        with self._lock:
-            self._short_term = self._short_term[-max_items:]
-            self._save_short_term()
+            self._log(f"Compressed {len(items_to_compress)} items into summary")
         
-        self._log(f"Compressed {len(items_to_compress)} items into summary")
-        
-        return summary
+            return summary
+        return ""
     
     def auto_compress_if_needed(
         self,
@@ -1568,7 +1834,9 @@ Summary:"""
         limit = self.config["short_term_limit"]
         threshold = int(limit * threshold_percent)
         
-        if len(self._short_term) >= threshold:
+        with self._lock:
+            used = len(self._short_term)
+        if used >= threshold:
             return self.compress(llm_func=llm_func, max_items=int(limit * 0.3))
         
         return None
@@ -1597,8 +1865,9 @@ Summary:"""
         checkpoints_path = self.user_path / "checkpoints"
         checkpoints_path.mkdir(parents=True, exist_ok=True)
         
-        checkpoint_id = name or f"checkpoint_{int(time.time())}"
-        checkpoint_file = checkpoints_path / f"{checkpoint_id}.json"
+        from uuid import uuid4
+        checkpoint_id = name or f"checkpoint_{int(time.time())}_{uuid4().hex}"
+        checkpoint_file = safe_child(checkpoints_path, checkpoint_id, ".json")
         
         checkpoint_data = {
             "id": checkpoint_id,
@@ -1608,12 +1877,15 @@ Summary:"""
             "file_snapshots": {}
         }
         
-        # Optionally snapshot files
+        # Optionally snapshot files (only inside the working directory)
+        from praisonaiagents.tools.path_safety import resolve_within_root
         if include_files:
             for file_path in include_files:
                 try:
                     path = Path(file_path)
-                    if path.exists() and path.is_file():
+                    if resolve_within_root(file_path) is None:
+                        self._log(f"Skipped {file_path}: outside the working directory", logging.WARNING)
+                    elif path.exists() and path.is_file():
                         checkpoint_data["file_snapshots"][file_path] = path.read_text(encoding="utf-8")
                 except Exception as e:
                     self._log(f"Could not snapshot file {file_path}: {e}", logging.WARNING)
@@ -1635,7 +1907,7 @@ Summary:"""
             True if restored successfully
         """
         checkpoints_path = self.user_path / "checkpoints"
-        checkpoint_file = checkpoints_path / f"{checkpoint_id}.json"
+        checkpoint_file = safe_child(checkpoints_path, checkpoint_id, ".json")
         
         if not checkpoint_file.exists():
             self._log(f"Checkpoint '{checkpoint_id}' not found", logging.ERROR)
@@ -1647,10 +1919,13 @@ Summary:"""
         if "memory_export" in checkpoint_data:
             self.import_data(checkpoint_data["memory_export"])
         
-        # Optionally restore files
+        # Optionally restore files (only inside the working directory)
+        from praisonaiagents.tools.path_safety import resolve_within_root
         if restore_files and "file_snapshots" in checkpoint_data:
             for file_path, content in checkpoint_data["file_snapshots"].items():
                 try:
+                    if resolve_within_root(file_path) is None:
+                        raise ValueError("outside the working directory")
                     Path(file_path).write_text(content, encoding="utf-8")
                     self._log(f"Restored file: {file_path}")
                 except Exception as e:
@@ -1686,7 +1961,7 @@ Summary:"""
     def delete_checkpoint(self, checkpoint_id: str) -> bool:
         """Delete a checkpoint."""
         checkpoints_path = self.user_path / "checkpoints"
-        checkpoint_file = checkpoints_path / f"{checkpoint_id}.json"
+        checkpoint_file = safe_child(checkpoints_path, checkpoint_id, ".json")
         
         if checkpoint_file.exists():
             checkpoint_file.unlink()

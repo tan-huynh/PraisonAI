@@ -13,7 +13,7 @@ Design principles:
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol
 import time
 import logging
 
@@ -299,7 +299,7 @@ def create_text_printer_callback(flush: bool = True) -> StreamCallback:
         A StreamCallback that prints DELTA_TEXT content
     """
     def printer(event: StreamEvent) -> None:
-        if event.type == StreamEventType.DELTA_TEXT and event.content:
+        if event.type == StreamEventType.DELTA_TEXT and event.content and not event.is_reasoning:
             print(event.content, end="", flush=flush)
         elif event.type == StreamEventType.STREAM_END:
             print()  # Newline at end
@@ -341,6 +341,25 @@ _tool_progress_sink: "_contextvars.ContextVar[Optional[StreamCallback]]" = (
 )
 
 
+def _forward_tool_progress(
+    sink: Optional[StreamCallback],
+    output: Optional[str],
+    progress: Optional[float],
+    metadata: Optional[Dict[str, Any]],
+) -> bool:
+    if sink is None:
+        return False
+    md: Dict[str, Any] = dict(metadata) if metadata else {}
+    if progress is not None:
+        md["progress"] = progress
+    try:
+        sink(StreamEvent(type=StreamEventType.TOOL_PROGRESS, content=output, metadata=md or None))
+    except Exception as e:  # never break tool execution on a progress failure
+        logger.debug("emit_tool_progress sink failed: %s", e)
+        return False
+    return True
+
+
 def emit_tool_progress(
     output: Optional[str] = None,
     *,
@@ -361,22 +380,37 @@ def emit_tool_progress(
     Returns:
         ``True`` if the progress was forwarded to an active sink, else ``False``.
     """
+    return _forward_tool_progress(
+        _tool_progress_sink.get(), output, progress, metadata
+    )
+
+
+def mcp_progress_callback(
+    tool_name: str,
+) -> Optional[Callable[[float, Optional[float], Optional[str]], Awaitable[None]]]:
+    """Capture this tool's stream sink for MCP's transport callback."""
     sink = _tool_progress_sink.get()
     if sink is None:
-        return False
-    md: Dict[str, Any] = dict(metadata) if metadata else {}
-    if progress is not None:
-        md["progress"] = progress
-    try:
-        sink(StreamEvent(
-            type=StreamEventType.TOOL_PROGRESS,
-            content=output,
-            metadata=md or None,
-        ))
-    except Exception as e:  # never break tool execution on a progress failure
-        logger.debug("emit_tool_progress sink failed: %s", e)
-        return False
-    return True
+        return None
+
+    last_emit = float("-inf")
+
+    async def report(current: float, total: Optional[float], message: Optional[str]) -> None:
+        nonlocal last_emit
+        now = time.monotonic()
+        if now - last_emit < 0.1:
+            return
+        last_emit = now
+        ratio = current / total if isinstance(current, (int, float)) and total else None
+        _forward_tool_progress(
+            sink,
+            output=message,
+            progress=ratio,
+            metadata={"source": "mcp", "tool": tool_name, "mcp_progress": current,
+                      "mcp_total": total},
+        )
+
+    return report
 
 
 def emit_todo_update(
@@ -429,3 +463,9 @@ def tool_progress_channel(sink: Optional[StreamCallback]):
         yield
     finally:
         _tool_progress_sink.reset(token)
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+StreamCallbackProtocol = StreamCallback
+AsyncStreamCallbackProtocol = AsyncStreamCallback

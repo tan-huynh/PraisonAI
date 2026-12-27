@@ -7,6 +7,14 @@ do not require live network access or a browser.
 import pytest
 
 
+@pytest.fixture
+def public_dns(monkeypatch):
+    """Treat example.com hosts as public without needing live DNS."""
+    monkeypatch.setattr(
+        "praisonaiagents.tools.url_safety.is_safe_http_url", lambda url: True
+    )
+
+
 class TestParseWWWAuthenticate:
     def test_none_returns_empty(self):
         from praisonaiagents.mcp.oauth_discovery import parse_www_authenticate
@@ -31,7 +39,7 @@ class TestHttpsGuard:
         with pytest.raises(ValueError):
             _require_https("http://evil.example.com/.well-known/x")
 
-    def test_allows_https(self):
+    def test_allows_https(self, public_dns):
         from praisonaiagents.mcp.oauth_discovery import _require_https
         _require_https("https://api.example.com/.well-known/x")
 
@@ -50,7 +58,7 @@ class TestWellKnownCandidates:
 
 
 class TestEndpointHttpsValidation:
-    def test_rejects_plaintext_advertised_endpoints(self, monkeypatch):
+    def test_rejects_plaintext_advertised_endpoints(self, monkeypatch, public_dns):
         from praisonaiagents.mcp import oauth_discovery
 
         monkeypatch.setattr(
@@ -64,10 +72,10 @@ class TestEndpointHttpsValidation:
                 "token_endpoint": "http://auth.example.com/token",
             },
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="insecure transport"):
             oauth_discovery.discover_oauth_metadata("https://api.example.com/mcp")
 
-    def test_accepts_all_https_endpoints(self, monkeypatch):
+    def test_accepts_all_https_endpoints(self, monkeypatch, public_dns):
         from praisonaiagents.mcp import oauth_discovery
 
         monkeypatch.setattr(
@@ -87,32 +95,71 @@ class TestEndpointHttpsValidation:
 
 
 class TestRedirectRevalidation:
-    def test_rejects_redirect_to_plaintext(self, monkeypatch):
+    def test_rejects_redirect_before_requesting_it(self, monkeypatch):
+        import http.server
+        import threading
+
         from praisonaiagents.mcp import oauth_discovery
 
-        class _Hop:
-            url = "http://internal.local/.well-known/x"
+        monkeypatch.delenv("ALLOW_LOCAL_CRAWL", raising=False)
+        requested = []
 
-        class _Resp:
-            url = "http://internal.local/.well-known/x"
-            history = [_Hop()]
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "http://10.0.0.5/.well-known/x")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
-            def raise_for_status(self):
+            def log_message(self, *a):
                 pass
 
-            def json(self):
-                return {}
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with pytest.raises(ValueError):
+                oauth_discovery._get_json(
+                    f"http://127.0.0.1:{server.server_port}/.well-known/x", timeout=5
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        # The private redirect target was refused before any connection.
+        assert requested == ["/.well-known/x"]
 
-        class _Requests:
-            @staticmethod
-            def get(*a, **k):
-                return _Resp()
+    def test_rejects_plaintext_final_document(self, monkeypatch, public_dns):
+        import httpx
+        from praisonaiagents.mcp import oauth_discovery
+        from praisonaiagents.tools import url_safety
 
-        monkeypatch.setitem(
-            __import__("sys").modules, "requests", _Requests()
-        )
+        resp = httpx.Response(200, json={}, request=httpx.Request("GET", "http://api.example.com/m"))
+        monkeypatch.setattr(url_safety, "safe_fetch", lambda *a, **k: resp)
+        with pytest.raises(ValueError, match="insecure"):
+            oauth_discovery._get_json("https://api.example.com/m")
+
+
+class TestPrivateHostGuard:
+    @pytest.mark.parametrize("url", [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.5/admin",
+        "https://[::ffff:169.254.169.254]/",
+        "https://0177.0.0.1/",
+    ])
+    def test_rejects_internal_https_hosts(self, url, monkeypatch):
+        from praisonaiagents.mcp.oauth_discovery import _require_https
+        monkeypatch.delenv("ALLOW_LOCAL_CRAWL", raising=False)
         with pytest.raises(ValueError):
-            oauth_discovery._get_json("https://api.example.com/.well-known/x")
+            _require_https(url)
+
+    def test_registration_rejects_internal_endpoint(self, monkeypatch):
+        from praisonaiagents.mcp.oauth_registration import register_client
+        monkeypatch.delenv("ALLOW_LOCAL_CRAWL", raising=False)
+        with pytest.raises(ValueError):
+            register_client(
+                "https://10.0.0.5/register",
+                redirect_uris=["http://127.0.0.1:19876/mcp/oauth/callback"],
+            )
 
 
 class TestRegistrationGuard:
@@ -144,6 +191,31 @@ class TestProviderTokenReuse:
         provider = MCPOAuthProvider("example", url, storage=storage)
         assert provider.get_valid_token() == "tok123"
         assert provider.ensure_authenticated() == "tok123"
+
+    def test_refresh_redirect_keeps_saved_tokens(self, storage, monkeypatch, public_dns):
+        from praisonaiagents.mcp.oauth_provider import MCPOAuthProvider
+
+        url = "https://api.example.com/mcp"
+        tokens = {
+            "access_token": "old",
+            "refresh_token": "r1",
+            "token_endpoint": "https://auth.example.com/token",
+        }
+        storage.set_tokens("example", tokens, server_url=url)
+        storage.set_client_info("example", {"client_id": "c1"}, server_url=url)
+
+        import httpx
+        from praisonaiagents.tools import url_safety
+
+        resp = httpx.Response(
+            307, content=b'{"detail": "redirect"}',
+            request=httpx.Request("POST", tokens["token_endpoint"]),
+        )
+        monkeypatch.setattr(url_safety, "safe_fetch", lambda *a, **k: resp)
+
+        provider = MCPOAuthProvider("example", url, storage=storage)
+        assert provider._try_refresh(storage.get_for_url("example", url)) is False
+        assert storage.get_for_url("example", url)["tokens"]["access_token"] == "old"
 
     def test_expired_token_without_refresh_returns_none(self, storage):
         import time

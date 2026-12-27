@@ -12,7 +12,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 
 | Mode | Entry | Heavy deps? |
 |------|-------|-------------|
-| LLM fine-tuning | `praisonai train llm` / `python -m praisonai_train.train.llm.trainer` | Yes — lazy; `pip install "praisonai-train[llm]"` or `praisonai_train/setup/setup_conda_env.sh` |
+| LLM fine-tuning | `praisonai train llm` / `python -m praisonai_train.train.llm.trainer` | Yes — lazy; `pip install "praisonai-train[cuda]"` (`[llm]` is the old alias) or `praisonai_train/setup/setup_conda_env.sh` |
 | Agent training | `praisonai train agents` (LLM-as-judge / `--human`) | No — only `praisonaiagents` |
 
 ## Owned by `praisonai-train` (`praisonai_train/`)
@@ -29,7 +29,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 | `praisonai_train/setup/*` | Conda training-env installer + `config.yaml` template |
 | `praisonai_train/cli/commands/train.py` | Typer group: `llm`, `agents`, `list`, `show`, `apply` |
 | `praisonai_train/cli/output/console.py` | Fallback output controller (delegates to code tier when co-installed) |
-| `praisonai_train/_code_bridge.py` / `_wrapper_bridge.py` | Lazy cross-tier access (never PyPI deps) |
+| `praisonai_train/_code_bridge.py` | Lazy cross-tier access (never PyPI deps) |
 
 ### Console script
 
@@ -62,8 +62,8 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 ## Stays in `praisonai` wrapper
 
 - `praisonai/inc/config.py::generate_config` — legacy training-config generator (shared with `agents_generator` / `inbuilt_tools`; candidate for a later C10.x move)
-- `praisonai` pyproject extra `train = ["praisonai-train[llm]"]`
-- Wrapper base dep: `praisonai-train>=0.0.1`
+- `praisonai` pyproject extra `train = ["praisonai-train[cuda]"]`
+- Wrapper base dep: `praisonai-train>=0.3.3`
 
 ## Install matrix
 
@@ -72,7 +72,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 | `pip install praisonai` | ✅ (via routing) | ✅ | full stack |
 | `pip install praisonai-code` only | hidden from `--help` | — | `train_package_available()` false |
 | `pip install praisonai-train` only | — | ✅ | agent training works; `train llm` legacy dispatch needs praisonai-code |
-| `pip install "praisonai[train]"` / `"praisonai-train[llm]"` | ✅ | ✅ | pulls ML stack for fine-tuning |
+| `pip install "praisonai[train]"` / `"praisonai-train[cuda]"` | ✅ | ✅ | pulls ML stack for fine-tuning |
 
 ## Publish order
 
@@ -81,6 +81,6 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 ## Gates
 
 - `src/praisonai/tests/unit/test_c10_train_backward_compat.py` — module/class identity, lazy imports, routing
-- `scripts/check_c10_train_imports.sh` — import-direction gate
+- `scripts/check_c10_c14_imports.sh train` — import-direction gate
 - `src/praisonai-train/tests/unit/train/` — unit tests (run standalone with `PYTHONPATH=../praisonai-agents`)
 - Standalone smoke in `.github/workflows/test-optimized.yml` (venv: agents + train only)

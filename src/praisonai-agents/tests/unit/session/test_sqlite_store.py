@@ -21,6 +21,14 @@ def tmp_dir():
         yield d
 
 
+@pytest.fixture(autouse=True)
+def _own_state_dir(tmp_path, monkeypatch):
+    # The spill dir lives under the state root, not session_dir. Without this,
+    # a developer's real ~/.praisonai/state/session_spill is listed on load and
+    # test_get_by_gateway_session_no_scan fails on that machine only.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+
 def _seed(store, session_id, messages, **top):
     from praisonaiagents.session.store import SessionData, SessionMessage
 
@@ -332,6 +340,53 @@ class TestArchivedRecall:
         hits = reopened.search("zx-9271-alpha")
         assert [h.session_id for h in hits] == ["old"]
 
+    @pytest.mark.parametrize("store_cls", [DefaultSessionStore, SqliteSessionStore])
+    def test_compaction_summary_not_scored(self, tmp_dir, store_cls):
+        # Issue #5051: the synthetic summary paraphrases archived turns that are
+        # already scored verbatim, so compaction count must not change rank.
+        from praisonaiagents.session.store import SessionData, SessionMessage
+
+        store = store_cls(session_dir=tmp_dir)
+        turn = ("user", "deploy token zx-9271-alpha")
+        self._seed_with_archive(store, "plain", archived=[turn], active=[])
+        compacted = SessionData(session_id="compacted")
+        compacted.archived_messages.append(SessionMessage(role=turn[0], content=turn[1]))
+        compacted.messages.append(
+            SessionMessage(
+                role="system",
+                content="[Session Summary]\nuser: deploy token zx-9271-alpha",
+                metadata={"compaction": True, "compacted_count": 1},
+            )
+        )
+        store._save_session(compacted)
+
+        hits = {h.session_id: h for h in store.search("zx-9271-alpha")}
+        assert hits["plain"].score == hits["compacted"].score
+        hit = hits["compacted"]
+        anchor = next(m for m in hit.messages if m["index"] == hit.anchor_index)
+        assert anchor["archived"]
+
+    def test_summary_only_matches_do_not_exhaust_candidates(self, tmp_dir):
+        # Unscored summaries must not be indexed, or they spend the bounded
+        # candidate allowance and hide a real match (Issue #5051, Greptile P1).
+        from praisonaiagents.session.store import SessionData, SessionMessage
+
+        store = SqliteSessionStore(session_dir=tmp_dir)
+        for i in range(6):
+            data = SessionData(session_id=f"compacted-{i}")
+            data.archived_messages.append(SessionMessage(role="user", content="hello"))
+            data.messages.append(
+                SessionMessage(
+                    role="system",
+                    content="[Session Summary]\n" + "pelican " * 20,
+                    metadata={"compaction": True},
+                )
+            )
+            store._save_session(data)
+        self._seed_with_archive(store, "real", archived=[], active=[("user", "a pelican flew by")])
+
+        assert [h.session_id for h in store.search("pelican", limit=1)] == ["real"]
+
 
 class TestIndexedSessionRoute:
     """Indexed gateway/agent routing lookups (Issue #2956)."""
@@ -393,6 +448,34 @@ class TestIndexedSessionRoute:
 
         store.delete_session("s1")
         assert store.get_by_gateway_session("gw-1") is None
+
+    def test_route_retained_on_clear(self, tmp_dir):
+        # Issue #5521: clearing active turns must NOT deindex the retained
+        # session. The JSON transcript, gateway/agent bindings and archive all
+        # survive a clear, so the warm route index must survive too. Deindexing
+        # belongs to delete_session, not clear_session.
+        store = SqliteSessionStore(session_dir=tmp_dir)
+        store.add_message("s", "user", "pelican notes")
+        store.set_gateway_info("s", gateway_session_id="gateway", agent_id="agent")
+        assert store.get_by_gateway_session("gateway") is not None  # warm index
+
+        assert store.clear_session("s")
+        assert store.get_session("s").gateway_session_id == "gateway"
+        assert store.get_by_gateway_session("gateway") is not None
+        assert store.list_sessions_by_gateway_agent("agent") == ["s"]
+
+    def test_archived_recall_retained_on_clear(self, tmp_dir):
+        # Issue #5521: an actual compaction archives early turns; clearing the
+        # active window afterwards must leave archived recall intact, matching
+        # DefaultSessionStore (which keeps the archive on clear).
+        store = SqliteSessionStore(session_dir=tmp_dir, active_window=3)
+        store.add_message("s", "user", "the special value was zx-9271-alpha")
+        for i in range(8):
+            store.add_message("s", "user", f"later message {i}")
+        assert [h.session_id for h in store.search("zx-9271-alpha")] == ["s"]
+
+        assert store.clear_session("s")
+        assert [h.session_id for h in store.search("zx-9271-alpha")] == ["s"]
 
     def test_route_backfills_content_indexed_but_unrouted(self, tmp_dir):
         # Migration case: a store upgraded from a prior release already has the

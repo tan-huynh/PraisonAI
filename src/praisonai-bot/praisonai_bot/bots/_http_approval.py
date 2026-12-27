@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import secrets
+import sys
 import time
 import uuid
 from typing import Any, Dict, Iterable, Optional
@@ -34,6 +34,7 @@ from ._approval_base import (
     DurableApprovalMixin,
     is_authorized_actor,
     normalize_approvers,
+    visible,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,11 +79,7 @@ class HTTPApproval(DurableApprovalMixin):
         self._host = host
         self._port = port
         self._timeout = timeout
-        if allowed_approvers is None:
-            _env = os.environ.get("HTTP_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "HTTP_APPROVERS")
         self._pending: Dict[str, Optional[Dict[str, Any]]] = {}
         self._server_started = False
         self._runner: Optional[Any] = None
@@ -100,7 +97,14 @@ class HTTPApproval(DurableApprovalMixin):
             return
 
         from aiohttp import web
+        from praisonaiagents.agent.launch_security import require_bind_token
 
+        # The per-approval token exists only with an allowlist; without a list that
+        # names somebody, only a loopback bind is allowed.
+        require_bind_token(
+            self._host, "per-approval" if self._allowed_approvers else None,
+            server="HTTPApproval", hint="Pass allowed_approvers=[...] (or HTTP_APPROVERS)",
+        )
         app = web.Application()
         app.router.add_get("/approve/{request_id}", self._handle_page)
         app.router.add_post("/approve/{request_id}/decide", self._handle_decide)
@@ -207,10 +211,8 @@ class HTTPApproval(DurableApprovalMixin):
 
         args_html = ""
         for k, v in arguments.items():
-            val_str = html_module.escape(str(v))
-            if len(val_str) > 200:
-                val_str = val_str[:197] + "..."
-            key_str = html_module.escape(str(k))
+            val_str = html_module.escape(visible(v))
+            key_str = html_module.escape(visible(k))
             args_html += f"<tr><td><code>{key_str}</code></td><td><code>{val_str}</code></td></tr>"
 
         risk_colors = {
@@ -225,6 +227,7 @@ class HTTPApproval(DurableApprovalMixin):
 body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; background: #1a1a2e; color: #eee; }}
 h1 {{ color: #fff; }} table {{ width: 100%; border-collapse: collapse; margin: 16px 0; }}
 td {{ padding: 8px; border-bottom: 1px solid #333; }} code {{ background: #2a2a4a; padding: 2px 6px; border-radius: 3px; }}
+td code {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
 .risk {{ display: inline-block; padding: 4px 12px; border-radius: 4px; font-weight: bold; color: #fff; background: {risk_color}; }}
 .buttons {{ display: flex; gap: 12px; margin-top: 24px; }}
 .btn {{ padding: 12px 32px; border: none; border-radius: 6px; font-size: 16px; cursor: pointer; font-weight: bold; }}
@@ -284,7 +287,11 @@ async function decide(d) {{
         if token:
             url = f"{url}?token={token}"
         logger.info(f"HTTPApproval: Waiting for decision at {url}")
-        print(f"\n🔗 Open this URL to approve/deny:\n   {url}\n")
+        link = f"\n🔗 Open this URL to approve/deny:\n   {url}\n"
+        print(link)
+        if sys.stdout is not sys.__stdout__ and sys.__stderr__:
+            # A captured stdout, as in `praisonai chat`, may be seen by nobody.
+            print(link, file=sys.__stderr__)
 
         # Poll for decision
         deadline = time.monotonic() + self._timeout

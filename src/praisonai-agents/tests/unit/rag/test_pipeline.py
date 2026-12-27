@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 class TestDefaultCitationFormatter:
     """Tests for DefaultCitationFormatter."""
@@ -33,6 +35,21 @@ class TestDefaultCitationFormatter:
         assert citations[0].source == "paper.pdf"
         assert citations[0].score == 0.95
     
+    def test_citations_use_the_same_source_labels_as_context(self):
+        from praisonaiagents.knowledge.models import SearchResultItem
+        from praisonaiagents.rag.pipeline import DefaultCitationFormatter
+
+        item = SearchResultItem(text="paper", filename="paper.pdf", source="/docs/paper.pdf")
+        results = [
+            item,
+            {"text": "guide", "source": "docs/guide.md", "metadata": {"source": None}},
+            {"text": "notes", "filename": "raw.md", "metadata": {"filename": "notes.md"}},
+            {"text": "anonymous"},
+        ]
+        citations = DefaultCitationFormatter().format(results, start_id=3)
+        assert [c.source for c in citations] == ["paper.pdf", "docs/guide.md", "notes.md", "Source 6"]
+        assert item.metadata == {}
+
     def test_format_multiple_results(self):
         """Test formatting multiple results."""
         from praisonaiagents.rag.pipeline import DefaultCitationFormatter
@@ -148,6 +165,182 @@ class TestRAGPipeline:
         results = rag._retrieve("test")
         
         assert len(results) == 3
+        mock_knowledge.search.assert_called_once()
+        _, search_kwargs = mock_knowledge.search.call_args
+        assert search_kwargs.get("limit") == 3
+
+    def test_rag_retrieve_passes_limit_above_store_default(self):
+        """top_k above the vector-store default must reach the store as limit (#7976)."""
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"Result {i}", "score": 0.9, "metadata": {}}
+            for i in range(40)
+        ]
+
+        config = RAGConfig(top_k=40)
+        rag = RAG(knowledge=mock_knowledge, config=config)
+        pack = rag.retrieve("alpha")
+
+        assert pack.metadata["num_results"] == 40
+        assert pack.metadata["top_k"] == 40
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 40
+
+    def test_rag_rerank_requests_wider_candidate_pool(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"chunk-{i}", "score": 0.5 + i * 0.01, "metadata": {}}
+            for i in range(12)
+        ]
+        mock_reranker = MagicMock()
+        mock_reranker.rerank.side_effect = lambda **kw: kw["results"]
+
+        config = RAGConfig(top_k=3, rerank=True)
+        rag = RAG(knowledge=mock_knowledge, config=config, reranker=mock_reranker)
+        rag.retrieve("q")
+
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 12
+        rerank_kw = mock_reranker.rerank.call_args.kwargs
+        assert len(rerank_kw["results"]) == 12
+
+    def test_query_top_k_override_does_not_duplicate_kwargs(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"r{i}", "score": 0.9, "metadata": {}} for i in range(20)
+        ]
+        mock_llm = MagicMock()
+        mock_llm.get_response.return_value = "ok"
+
+        rag = RAG(
+            knowledge=mock_knowledge,
+            config=RAGConfig(top_k=5),
+            llm=mock_llm,
+        )
+        rag.query("q", top_k=20)
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 20
+
+    def test_store_without_limit_and_rerank_still_works(self):
+        """A custom store is asked again without the options it does not take."""
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        class Store:
+            def search(self, query, user_id=None, agent_id=None):
+                return [{"text": f"{user_id} {i}", "score": 0.9, "metadata": {}} for i in range(9)]
+
+        pack = RAG(knowledge=Store(), config=RAGConfig(top_k=4)).retrieve("q", user_id="ann", rerank=True)
+        assert pack.metadata["num_results"] == 4 and "ann 0" in pack.context
+
+    def test_a_type_error_inside_the_store_is_not_hidden(self):
+        from praisonaiagents.rag.pipeline import RAG
+
+        knowledge = MagicMock()
+        knowledge.search.side_effect = TypeError("unsupported operand")
+        with pytest.raises(TypeError, match="unsupported operand"):
+            RAG(knowledge=knowledge).retrieve("q")
+        assert knowledge.search.call_count == 1
+
+    def test_rerank_false_forwarded_to_knowledge_search(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = []
+        mock_knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": True},
+        }
+
+        rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5, rerank=True))
+        rag._retrieve("q", rerank=False)
+        assert mock_knowledge.search.call_args.kwargs.get("rerank") is False
+
+    @staticmethod
+    def _backend_rerank_rag(default_rerank, llm=None):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        knowledge = MagicMock()
+        knowledge.search.return_value = [
+            {"text": f"r{i}", "score": 0.9, "metadata": {}} for i in range(40)
+        ]
+        knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": default_rerank},
+        }
+        return RAG(knowledge=knowledge, config=RAGConfig(top_k=5), llm=llm), knowledge
+
+    @pytest.mark.parametrize("method", ["query", "retrieve", "get_citations", "stream"])
+    def test_omitted_rerank_keeps_the_backend_default(self, method):
+        rag, knowledge = self._backend_rerank_rag(True, llm=MagicMock())
+        result = getattr(rag, method)("q")
+        if method == "stream":
+            list(result)
+        assert "rerank" not in knowledge.search.call_args.kwargs
+        assert knowledge.search.call_args.kwargs["limit"] == 20
+        if method in ("query", "retrieve"):
+            assert result.metadata["reranked"] is True
+            assert result.metadata["num_results"] == 5
+
+    def test_stream_keeps_the_search_options_from_the_model(self):
+        llm = MagicMock()
+        rag, knowledge = self._backend_rerank_rag(True, llm=llm)
+        list(rag.stream("q", top_k=7, rerank=False))
+        assert knowledge.search.call_args.kwargs["limit"] == 7
+        assert llm.mock_calls and not any({"top_k", "rerank"} & set(call.kwargs) for call in llm.mock_calls)
+
+    @pytest.mark.parametrize("method", ["query", "retrieve"])
+    @pytest.mark.parametrize("rerank", [True, False])
+    def test_metadata_follows_a_per_call_rerank(self, method, rerank):
+        rag, knowledge = self._backend_rerank_rag(not rerank, llm=MagicMock())
+        result = getattr(rag, method)("q", rerank=rerank)
+        assert knowledge.search.call_args.kwargs["rerank"] is rerank
+        assert result.metadata["reranked"] is rerank
+
+    @pytest.mark.parametrize("config, call, sent", [
+        ({}, {}, None), ({"rerank": True}, {}, True), ({}, {"rerank": False}, False), ({"rerank": False}, {}, False),
+    ])
+    def test_auto_rag_agent_keeps_the_backend_rerank_default(self, config, call, sent):
+        from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
+
+        rag, knowledge = self._backend_rerank_rag(True)
+        agent = MagicMock(rag=rag)
+        AutoRagAgent(agent=agent, retrieval_policy="always", **config).chat("q", **call)
+        assert knowledge.search.call_args.kwargs.get("rerank") is sent
+
+    @pytest.mark.parametrize("config, reranked", [({}, True), ({"rerank": False}, False)])
+    @pytest.mark.parametrize("load", [False, True])
+    def test_auto_rag_agent_can_turn_the_local_reranker_off(self, config, reranked, load):
+        from praisonaiagents.agents.auto_rag_agent import AutoRagAgent, AutoRagConfig
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        knowledge, reranker = MagicMock(), MagicMock()
+        knowledge.search.return_value = [{"text": "r", "score": 0.9, "metadata": {}}]
+        rag = RAG(knowledge=knowledge, config=RAGConfig(rerank=True), reranker=reranker)
+        settings = AutoRagConfig.from_dict(config) if load else AutoRagConfig(**config)
+        AutoRagAgent(agent=MagicMock(rag=rag), config=settings).chat("q", force_retrieval=True)
+        assert reranker.rerank.called is reranked
+
+    def test_backend_rerank_requests_a_wider_pool(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = []
+        mock_knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": True},
+        }
+
+        rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5, rerank=True))
+        rag._retrieve("q", top_k=5, rerank=True)
+        assert mock_knowledge.search.call_args.kwargs["limit"] == 20
     
     def test_rag_build_prompt(self):
         """Test RAG prompt building."""
@@ -261,6 +454,87 @@ class TestRAGPipeline:
         
         assert len(chunks) > 0
         assert "Word1" in "".join(chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["stream", "astream", "sync_fallback"])
+async def test_stream_filters_reach_knowledge_but_not_the_llm(path):
+    from praisonaiagents.rag.pipeline import RAG
+
+    class SyncLLM:
+        def stream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    class AsyncLLM:
+        async def astream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "selected passage", "metadata": {}}]
+    rag = RAG(knowledge=knowledge, llm=AsyncLLM() if path == "astream" else SyncLLM())
+    options = {"filters": {"category": "manual"}, "temperature": 0.2}
+    if path == "stream":
+        chunks = list(rag.stream("question", **options))
+    else:
+        chunks = [chunk async for chunk in rag.astream("question", **options)]
+
+    assert knowledge.search.call_args.kwargs["filters"] == {"category": "manual"}
+    assert "selected passage" in "".join(chunks)
+
+
+def _named_search_options():
+    """Options named by retrieve(), Knowledge.search() and the store protocol, without the scope ids."""
+    import inspect
+    from praisonaiagents.knowledge.knowledge import Knowledge
+    from praisonaiagents.knowledge.protocols import KnowledgeStoreProtocol
+    from praisonaiagents.rag.pipeline import RAG
+
+    names = {
+        name
+        for method in (RAG.retrieve, Knowledge.search, KnowledgeStoreProtocol.search)
+        for name, parameter in inspect.signature(method).parameters.items()
+        if parameter.kind is not parameter.VAR_KEYWORD
+    }
+    return sorted(names - {"self", "query", "user_id", "agent_id", "run_id"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", _named_search_options())
+async def test_every_call_sends_a_search_option_to_the_store_only(option):
+    from praisonaiagents.rag.pipeline import RAG
+
+    sent = []
+
+    class SyncLLM:
+        def get_response(self, prompt, **kwargs):
+            sent.append(kwargs)
+            return "answer"
+
+        def stream(self, messages, **kwargs):
+            sent.append(kwargs)
+            yield "answer"
+
+    class AsyncLLM:
+        async def astream(self, messages, **kwargs):
+            sent.append(kwargs)
+            yield "answer"
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "passage", "metadata": {}}]
+    rag, async_rag = (RAG(knowledge=knowledge, llm=llm) for llm in (SyncLLM(), AsyncLLM()))
+    options = {option: {"category": "manual"} if option == "filters" else 1}
+
+    rag.query("q", **options)
+    await rag.aquery("q", **options)
+    list(rag.stream("q", **options))
+    [chunk async for chunk in rag.astream("q", **options)]
+    [chunk async for chunk in async_rag.astream("q", **options)]
+
+    assert len(sent) == 5
+    assert not [kwargs for kwargs in sent if option in kwargs]
+    searches = [call.kwargs for call in knowledge.search.call_args_list]
+    assert len(searches) == 5 and all(kwargs == searches[0] for kwargs in searches)
+    assert searches[0]["limit" if option == "top_k" else option] == options[option]
 
 
 class TestRAGAsync:

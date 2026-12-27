@@ -1,9 +1,11 @@
 /**
  * CLI command: sandbox
- * Safe command execution with restrictions
+ * Filters a command, then runs it on the host. Not isolation (see SECURITY.md).
  */
 
 import { SandboxExecutor, createSandboxExecutor, CommandValidator, type SandboxMode } from '../features/sandbox-executor';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
   const subcommand = args[0] || 'help';
@@ -28,8 +30,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
 async function handleExec(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const mode = (options.mode as SandboxMode) || 'basic';
@@ -60,8 +61,7 @@ async function handleExec(args: string[], options: Record<string, unknown>, isJs
 async function handleCheck(args: string[], isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const validator = new CommandValidator();
@@ -77,14 +77,15 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
       console.log(`  Reason: ${result.reason}`);
     }
   }
+  if (!result.valid) process.exitCode = 1;
 }
 
 async function handleMode(args: string[], isJson: boolean): Promise<void> {
   const modes: Record<SandboxMode, string> = {
     disabled: 'No execution allowed',
-    basic: 'Basic validation, blocks dangerous patterns',
-    strict: 'Minimal environment, restricted PATH',
-    'network-isolated': 'No network access (proxy blocked)'
+    strict: 'Refuses deny-listed commands and patterns, no shell; runs on the host',
+    basic: 'As strict, but through a shell, so * and ~ work; runs on the host (default)',
+    'network-isolated': 'As basic, refuses network tools, unsets proxies; runs on the host with network access'
   };
 
   if (isJson) {
@@ -100,40 +101,28 @@ async function handleMode(args: string[], isJson: boolean): Promise<void> {
 function showHelp(isJson: boolean): void {
   const help = {
     command: 'sandbox',
-    description: 'Safe command execution with restrictions',
+    description: 'Filter a command, then run it on the host (not isolation; see SECURITY.md)',
     subcommands: {
-      exec: 'Execute a command in sandbox',
+      exec: 'Filter a command, then run it on the host',
       check: 'Check if a command would be allowed',
       mode: 'List available sandbox modes'
     },
     flags: {
-      '--mode': 'Sandbox mode (disabled, basic, strict, network-isolated)',
+      '--mode': 'Filter mode (disabled, basic, strict, network-isolated)',
       '--timeout': 'Execution timeout in ms (default: 30000)',
       '--json': 'Output in JSON format'
     },
     examples: [
       'praisonai-ts sandbox exec "ls -la"',
-      'praisonai-ts sandbox exec "npm install" --mode strict',
+      'praisonai-ts sandbox exec "ls *.ts" --mode basic',
       'praisonai-ts sandbox check "rm -rf /"',
       'praisonai-ts sandbox mode'
     ]
   };
 
-  if (isJson) {
-    console.log(JSON.stringify(help, null, 2));
-  } else {
-    console.log('Sandbox - Safe command execution\n');
-    console.log('Subcommands:');
-    for (const [cmd, desc] of Object.entries(help.subcommands)) {
-      console.log(`  ${cmd.padEnd(12)} ${desc}`);
-    }
-    console.log('\nFlags:');
-    for (const [flag, desc] of Object.entries(help.flags)) {
-      console.log(`  ${flag.padEnd(12)} ${desc}`);
-    }
-    console.log('\nExamples:');
-    for (const ex of help.examples) {
-      console.log(`  ${ex}`);
-    }
-  }
+  printPlainHelp(isJson, help, 'Sandbox - command filter (runs on the host)', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Flags:', entries: help.flags },
+    { label: 'Examples:', items: help.examples }
+  ]);
 }

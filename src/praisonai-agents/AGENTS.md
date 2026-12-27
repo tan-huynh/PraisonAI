@@ -51,15 +51,25 @@ Each feature runs 3 ways: **CLI, YAML, Python**.
 │   │   └── pyproject.toml         # Package config
 │   │
 │   ├── praisonai/                 # Wrapper (praisonai)
-│   │   ├── praisonai/             # Bot/channel CLI, integrations, heavy impls
+│   │   ├── praisonai/             # Integrations, serve, dashboard, back-compat shims
 │   │   └── pyproject.toml
 │   │
 │   ├── praisonai-code/            # Agentic terminal CLI (praisonai_code)
 │   │   ├── praisonai_code/        # run, chat, code, runtime, cli_backends
 │   │   └── pyproject.toml
 │   │
-│   └── praisonai-ts/              # TypeScript SDK
-│       └── src/
+│   ├── praisonai-bot/             # Bots, gateway, channel CLI (praisonai_bot)
+│   ├── praisonai-train/           # LLM fine-tuning, agent training (praisonai_train)
+│   ├── praisonai-browser/         # Browser automation (praisonai_browser)
+│   ├── praisonai-mcp/             # MCP server host (praisonai_mcp)
+│   ├── praisonai-sandbox/         # Isolated execution backends (praisonai_sandbox)
+│   ├── praisonai-deploy/          # Deployment providers (praisonai_deploy)
+│   │
+│   ├── praisonai-ts/              # TypeScript SDK (npm: praisonai)
+│   │   └── src/
+│   ├── praisonai-rust/            # Rust SDK — see its own AGENTS.md
+│   ├── praisonai-desktop/         # Desktop app
+│   └── praisonai-mobile/          # Mobile app (Tauri v2 + TypeScript + praisonai-ts)
 │
 ├── examples/                      # Main examples directory
 │   ├── python/                # Python examples (primary)
@@ -67,7 +77,8 @@ Each feature runs 3 ways: **CLI, YAML, Python**.
 │   ├── js/                    # JavaScript/TypeScript examples
 │   └── cookbooks/             # End-to-end recipes
 │
-/Users/praison/PraisonAI-tools/    # External tools/plugins
+/Users/praison/PraisonAI-Tools/    # Agent-callable tools
+/Users/praison/PraisonAI-Plugins/  # Lifecycle integrations
 /Users/praison/PraisonAIDocs/      # Documentation (Mintlify)
     └── docs/
         ├── agents/
@@ -99,11 +110,14 @@ Each feature runs 3 ways: **CLI, YAML, Python**.
 │ run • chat • code   │ bots • gateway •    │ LLM fine-tune •     │
 │ • doctor            │ BotOS • CLI         │ agent training      │
 ├─────────────────────┴─────────────────────┴─────────────────────┤
+│ praisonai-browser • praisonai-mcp • praisonai-sandbox •         │
+│ praisonai-deploy   (Tier 2 siblings of the three above)         │
+├─────────────────────────────────────────────────────────────────┤
 │                    praisonaiagents (Core SDK)                   │
 │  Protocols • Hooks • Adapters • Base Classes • Decorators       │
 ├─────────────────────────────────────────────────────────────────┤
-│                   praisonai-tools (External)                    │
-│  Optional Tools • Plugins • Community Extensions                │
+│             PraisonAI-Tools and PraisonAI-Plugins (external)    │
+│             Agent-callable tools and lifecycle plugins         │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -128,11 +142,13 @@ The **agentic terminal CLI** (`run`, `chat`, `code`, warm runtime, CLI backends,
 | C4 | `cli/features/*` (158 feature handlers; bot features excepted) |
 | C5 | `cli/main.py`, `app.py`, `configuration/`, `session/`, `utils/`, schema modules |
 
-**Intentionally retained in the wrapper (not shims):**
+**What the wrapper still owns (after C9–C14):**
 
-- **Commands:** `gateway`, `bot`, `pairing`, `identity`, `onboard`, `kanban`, `dashboard`, `claw`
-- **Features:** `gateway`, `bots_cli`, `onboard`, `approval`, `serve`
-- **Domains:** `praisonai.gateway.*`, `praisonai.bots.*`, integrations, endpoints
+- **Commands** (`_WRAPPER_RESIDENT_COMMANDS` in `praisonai_code/cli/app.py`): `dashboard`, `flow`, `n8n`, `replay`, `managed`, `langfuse`, `langextract`, `examples`, `standardise`, `docs`, `schedule`, `batch`, `rag`, `knowledge`, `realtime`, `profile`, `audit`, `app`, `context`, `recipe`, `validate`
+- **Features:** `serve` and the integration features
+- **Domains:** integrations, endpoints, `framework_adapters/`, dashboard
+
+**Moved out of the wrapper; only shims remain there:** `bot`, `gateway`, `pairing`, `identity`, `onboard`, `kanban`, `claw`, `mint_link` (now `praisonai_bot.cli.commands.*`); features `gateway`, `bots_cli`, `onboard`, `approval`; packages `praisonai.bots` and `praisonai.gateway` (`alias_package` → `praisonai_bot`). Fix these in `praisonai-bot`, not in the wrapper shim.
 
 **Backward-compat shim patterns** (old `praisonai.*` paths must keep working):
 
@@ -143,7 +159,7 @@ The **agentic terminal CLI** (`run`, `chat`, `code`, warm runtime, CLI backends,
 | Package `__getattr__` + submodule alias | `runtime/`, `cli_backends/` | Submodules identical; package object differs |
 | `features/__init__.py` `__path__` extension | Extracted features; five bot features stay local | Handler imports via `__getattr__` |
 
-**Typer lazy-load:** `praisonai_code.cli.app._WRAPPER_COMMANDS` lists bot/channel commands that resolve via **`praisonai.cli.commands.*`** (wrapper), not `praisonai_code.cli.commands.*`.
+**Typer lazy-load:** each command name is routed by a resident set in `praisonai_code/cli/app.py` (see §2.4). `_WRAPPER_COMMANDS` is kept as an alias of `_WRAPPER_RESIDENT_COMMANDS`.
 
 **Monorepo bootstrap:** `praisonai._bootstrap.ensure_praisonai_code()` adds sibling `src/praisonai-code` to `sys.path` so `PYTHONPATH=src/praisonai-agents:src/praisonai` works without an explicit code entry.
 
@@ -175,7 +191,7 @@ unittest.mock.patch("praisonai.cli.commands.run.X")   # same module object
 
 **Do not** recreate `src/praisonai/praisonai_code/` — it shadows the real package.
 
-**PyPI publish order:** `praisonaiagents` → `praisonai-code` → `praisonai` (see `src/praisonai/scripts/bump_and_release.py` and `.github/workflows/pypi-release.yml`). Gateway/bots changes release via wrapper only; agentic CLI changes also bump `praisonai-code`.
+**PyPI publish order:** `praisonaiagents` → `praisonai-code` → `praisonai-bot` → `praisonai-train` → `praisonai-browser` → `praisonai-mcp` → `praisonai-sandbox` → `praisonai-deploy` → `praisonai` (see `src/praisonai/scripts/bump_and_release.py` and `.github/workflows/pypi-release.yml`). A change releases with the package that owns the code: gateway/bots changes bump `praisonai-bot`, agentic CLI changes bump `praisonai-code`. A green release run with `dry_run=true` publishes nothing — check PyPI.
 
 #### C6 integration gate (#2519)
 
@@ -197,7 +213,7 @@ C6 is the **sign-off step** after C0–C5 file moves: no further moves, only reg
 | Install target | Agentic CLI (`run`, `chat`, `code`, …) | Bot/gateway (`bot`, `gateway`, `pairing`, …) |
 |----------------|----------------------------------------|---------------------------------------------|
 | `pip install praisonai` | Yes (via `praisonai-code` dep + shims) | Yes |
-| `pip install praisonai-code` only | Yes — agentic hot path (`run`, `chat`, `code`, warm runtime) without wrapper import | No — wrapper-only commands hidden when `praisonai` absent |
+| `pip install praisonai-code` only | Yes — agentic hot path (`run`, `chat`, `code`, warm runtime) without wrapper import | Requires `praisonai-bot`. Help shows install hints for unavailable package commands. |
 
 **C7 (hot path complete):** Core agentic CLI imports no longer require the `praisonai`
 wrapper at module level. Remaining lazy wrapper imports (~211, regression-gated) are optional commands
@@ -213,6 +229,10 @@ and features (capabilities, bots, framework adapters) — use
 | 2 | `praisonai-code` | `run`/`chat`/`code`, Typer, runtime, llm, tool resolution |
 | 2b | `praisonai-bot` | Bots, gateway, channel CLI, OS daemon |
 | 2c | `praisonai-train` | LLM fine-tuning (Unsloth), agent training, `train` CLI |
+| 2d | `praisonai-browser` | Browser automation, `browser` CLI (C11) |
+| 2e | `praisonai-mcp` | MCP server host, `mcp` CLI (C12) |
+| 2f | `praisonai-sandbox` | Isolated execution backends: docker, subprocess, sandlock, remote (C13) |
+| 2g | `praisonai-deploy` | Deployment providers, `deploy` CLI (C14) |
 | 3 | `praisonai` | `framework_adapters/`, capabilities, serve orchestration, dashboard |
 | 1-TS | `praisonai-ts` | TypeScript/JavaScript SDK (`npm: praisonai`); canonical path `src/praisonai-ts/` |
 
@@ -226,7 +246,7 @@ and features (capabilities, bots, framework adapters) — use
 `praisonai_bot.cli.commands.*` (`bot`, `gateway`, `pairing`, …); `_TRAIN_RESIDENT_COMMANDS` loads
 from `praisonai_train.cli.commands.*` (`train`, C10); `_WRAPPER_RESIDENT_COMMANDS` loads from
 `praisonai.cli.commands.*` (`dashboard`, `flow`, …). Commands implemented in `praisonai_code`
-(`serve`, …) stay local; bridge internal wrapper imports.
+(`serve`, …) stay local; bridge internal wrapper imports. `_DEPLOY_RESIDENT_COMMANDS` (`deploy`), `_BROWSER_RESIDENT_COMMANDS` (`browser`) and `_MCP_RESIDENT_COMMANDS` (`mcp`) load from their own packages the same way.
 
 Full boundary doc: [`src/praisonai/tests/C7.1_BOUNDARIES.md`](../praisonai/tests/C7.1_BOUNDARIES.md).
 
@@ -239,7 +259,7 @@ Python guidelines in this file do **not** replace the TypeScript SDK guide. For 
 3. Verify with `cd src/praisonai-ts && npm install && npm run build && npm test`.
 4. After merge, maintainers sync the npm mirror: `gh workflow run "Sync to praisonai-js" --repo MervinPraison/PraisonAI`.
 
-[MervinPraison/praisonai-js](https://github.com/MervinPraison/praisonai-js) is the public npm checkout; direction is **monorepo → praisonai-js** only. Claude merge gate and `@claude` review TS changes under `src/praisonai-ts/` using the TS AGENTS.md criteria (lightweight, type-safe, Python parity where applicable).
+[MervinPraison/praisonai-js](https://github.com/MervinPraison/praisonai-js) is the public npm checkout; direction is **monorepo → praisonai-js** only. Owner-dispatched Claude reviews use the TS AGENTS.md criteria for changes in `src/praisonai-ts/`, including lightweight design, type safety and Python parity where applicable.
 
 ---
 
@@ -249,33 +269,37 @@ Python guidelines in this file do **not** replace the TypeScript SDK guide. For 
 
 | Module | Size | Purpose |
 |--------|------|---------|
-| `agent/` | 1.7M | Agent class, protocols, handoff, autonomy |
-| `memory/` | 784K | Memory protocols, adapters, file memory |
-| `context/` | 840K | Context management, artifacts, fast context |
-| `tools/` | 816K | Tool SDK, decorators, registry, protocols |
-| `llm/` | 756K | LLM client, model router |
-| `workflows/` | 472K | Workflow engine, patterns (Route, Parallel, Loop) |
-| `mcp/` | 404K | Model Context Protocol integration |
-| `eval/` | 384K | Evaluation framework |
-| `agents/` | 376K | Multi-agent orchestration (AgentTeam, AgentFlow) |
-| `knowledge/` | 300K | Knowledge/RAG protocols, vector stores |
-| `rag/` | 264K | RAG protocols, retriever, reranker |
-| `config/` | 252K | Feature configs (ExecutionConfig, OutputConfig, etc.) |
-| `session/` | 224K | Session management, persistence |
-| `plugins/` | 204K | Plugin manager, registry |
-| `hooks/` | 184K | Hook system, middleware, events |
-| `storage/` | 136K | Storage protocols, adapters |
-| `scheduler/` | 132K | Schedule models, store, parser, runner |
-| `trace/` | 116K | Trace protocols, context events |
-| `approval/` | 92K | Human-in-the-loop approval protocols |
-| `bots/` | 80K | BotOS protocols, config |
-| `policy/` | 76K | Policy engine |
-| `gateway/` | 60K | Gateway protocols |
-| `sandbox/` | 56K | Code execution sandbox |
-| `bus/` | 48K | Event bus |
-| `streaming/` | 44K | Streaming events, callbacks |
-| `conditions/` | 40K | Conditional logic protocols |
-| `db/` | 32K | Database adapter protocols |
+| `agent/` | 2.0M | Agent class, mixins, protocols, handoff, autonomy |
+| `tools/` | 1.1M | Tool SDK, decorators, registry, protocols, legacy bundled tools |
+| `llm/` | 848K | LLM client, adapters, model router, error classifier |
+| `gateway/` | 560K | Gateway protocols and config |
+| `context/` | 552K | Context management, artifacts, fast context |
+| `memory/` | 500K | Memory protocols, adapters, file memory |
+| `workflows/` | 448K | Workflow engine, patterns (Route, Parallel, Loop) |
+| `session/` | 432K | Session management, persistence |
+| `eval/` | 348K | Evaluation framework, CHL evaluators |
+| `bots/` | 304K | BotOS protocols, config |
+| `agents/` | 300K | Multi-agent orchestration (AgentTeam, AgentFlow) |
+| `mcp/` | 296K | Model Context Protocol integration |
+| `knowledge/` | 256K | Knowledge/RAG protocols, vector stores |
+| `config/` | 252K | Feature configs, presets, `agent_init.py` resolvers |
+| `runtime/` | 236K | Turn context, run journal, portable runs |
+| `scheduler/` | 204K | Schedule models, store, parser, runner |
+| `skills/` | 200K | Agent Skills loading and tools |
+| `telemetry/` | 180K | Telemetry (opt-out via env) |
+| `plugins/` | 164K | Plugin manager, registry |
+| `rag/` | 148K | RAG protocols, retriever, reranker |
+| `ui/` | 148K | A2A, AG-UI, A2UI surfaces |
+| `hooks/` | 140K | Hook system, middleware, events |
+| `permissions/` | 120K | Permission modes, allowlists |
+| `process/` | 112K | Task process orchestration |
+| `compaction/` | 108K | Context compaction |
+| `approval/` | 104K | Human-in-the-loop approval protocols |
+| `trace/` | 92K | Trace protocols, context events |
+| `storage/` | 88K | Storage protocols, adapters |
+| `local/` | 84K | Local model runtimes (see the workstream note above) |
+
+Sizes are a snapshot (2026-11, 67 subpackages); refresh with `du -sh praisonaiagents/*/`. Smaller modules (`policy/`, `sandbox/`, `bus/`, `streaming/`, `conditions/`, `db/`, …) are not listed.
 
 ### 3.2 Protocol-First Design
 
@@ -306,21 +330,19 @@ grep -r "class.*Protocol" praisonaiagents/ --include="*.py"
 dependencies = [
     "pydantic>=2.10.0",    # Type validation
     "rich",                # Terminal UI
-    "openai>=2.0.0",       # OpenAI client
+    "openai>=1.68.2",      # OpenAI client
     "posthog>=3.0.0",      # Telemetry
-    "aiohttp>=3.8.0"       # Async HTTP
+    "PyYAML>=6.0",         # YAML agents/workflows
+    "aiohttp>=3.8.0",      # Async HTTP
+    "croniter>=6.0",       # Scheduler: every recurring schedule becomes cron
+    "tomli>=1.1.0; python_version < '3.11'",  # config.toml on 3.10
+    "tzdata; sys_platform == 'win32'",
 ]
-
-# Optional (lazy loaded)
-[project.optional-dependencies]
-memory = ["chromadb>=1.0.0", "litellm>=1.81.0"]
-knowledge = ["mem0ai>=0.1.0", "chromadb>=1.0.0", "markitdown[all]>=0.1.0"]
-mcp = ["mcp>=1.20.0", "fastapi>=0.115.0", "uvicorn>=0.34.0"]
-llm = ["litellm>=1.81.0"]
-api = ["fastapi>=0.115.0", "uvicorn>=0.34.0"]
-auth = ["PyJWT>=2.8.0", "passlib[bcrypt]>=1.7.4"]
-mongodb = ["pymongo>=4.6.3", "motor>=3.4.0"]
 ```
+
+Optional extras (lazy loaded; versions live in `pyproject.toml`, the source of truth): `sandbox`, `mcp`, `parallel-search`, `memory`, `knowledge`, `graph`, `llm`, `decisions`, `api`, `os`, `telemetry`, `mongodb`, `dakera`, `auth`, `autonomy`, `search`, `crawl`, `a2ui`, `all`.
+
+A new required dependency needs a strong reason (a feature that silently does nothing without it); otherwise add an extra.
 
 ---
 
@@ -331,7 +353,7 @@ mongodb = ["pymongo>=4.6.3", "motor>=3.4.0"]
 ```
 Core SDK (praisonaiagents)     praisonai-code (terminal CLI)    Wrapper (praisonai)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━    ━━━━━━━━━━━━━━━━━━━
-✅ Protocols                   ✅ run/chat/code/doctor/setup      ✅ Bot/gateway CLI
+✅ Protocols                   ✅ run/chat/code/doctor/setup      ✅ Classic CLI compatibility
 ✅ Hooks                        ✅ runtime, cli_backends           ✅ Integrations
 ✅ Adapters                     ✅ Typer app, moved commands       ✅ Heavy implementations
 ✅ Base classes                 ✅ Depends on agents only           ✅ Optional deps
@@ -431,6 +453,16 @@ Observability Hooks:
 - Metrics collection via optional adapters
 ```
 
+**Rules enforced by guard tests (do not weaken the guards):**
+
+| Rule | Guard |
+|------|-------|
+| Every SDK exception also subclasses `PraisonAIError` (`praisonaiagents/errors.py`), keeping its built-in base: `class XError(ValueError, PraisonAIError)` | `tests/unit/test_g25_error_base_*.py` |
+| Log through the module logger (`logger = get_logger(__name__)`); never call the root logger (`logging.info(...)`) | `tests/unit/named_loggers/test_no_root_logger_calls.py` |
+| No new silent `except Exception: pass`; log at debug or narrow the type | `tests/unit/test_silent_except_ratchet.py` (count may only go down) |
+| Importing the SDK must not overwrite the host's environment; use `os.environ.setdefault` | `tests/unit/test_telemetry_env_setdefault.py` |
+| A failed LLM call must surface the same way on every chat path (sync, async, stream) | `tests/unit/contract/test_chat_path_contract.py` |
+
 ### 4.9 Naming Conventions
 
 ```python
@@ -513,7 +545,7 @@ from praisonaiagents import Agent, MemoryConfig, HooksConfig
 agent = Agent(
     name="assistant",
     llm="gpt-4o-mini",
-    memory=MemoryConfig(provider="chroma", use_long_term=True),
+    memory=MemoryConfig(backend="chroma"),
     hooks=HooksConfig(on_tool_call=my_tool_logger, middleware=[my_validator]),
     guardrail=my_guardrail
 )
@@ -523,6 +555,8 @@ agent = Agent(
 
 Agent parameters are consolidated into Config objects following the pattern:
 `False=disabled, True=defaults, Config=custom`
+
+The resolution of each parameter is a pure function `resolve_agent_<param>()` in `praisonaiagents/config/agent_init.py`. Add or change parameter resolution there, not inline in `Agent.__init__`, and keep the names in the single sorted `from ..config.agent_init import (...)` in `agent/agent.py`.
 
 **Consolidated Parameters (use these):**
 
@@ -538,7 +572,9 @@ Agent parameters are consolidated into Config objects following the pattern:
 | `caching=CachingConfig(...)` | `cache`, `prompt_caching` |
 | `web=WebConfig(...)` | `web_search`, `web_fetch` |
 
-**Deprecated standalone params still work** (backward compatible) but emit `DeprecationWarning`.
+**Still accepted, with a `DeprecationWarning`:** `allow_delegation`, `allow_code_execution`, `auto_save`, `verification_hooks`. `code_execution_mode` and `rate_limiter` are still accepted too.
+
+**Removed — these raise `TypeError` naming the replacement:** `verbose`, `markdown`, `stream`, `metrics` (use `output=`); `self_reflect`, `max_reflect`, `min_reflect` (use `reflection=`); `system_template`, `prompt_template`, `response_template`, `use_system_prompt` (use `templates=`); `cache`, `prompt_caching` (use `caching=`); `web_search`, `web_fetch` (use `web=`); `max_iter`, `max_retry_limit`, `max_execution_time` (use `execution=`); `user_id` (use `memory=`); `temperature`, `max_tokens` (set on the model: `model={"model": ..., "temperature": ...}`).
 
 > **📢 Deprecation Notice:** `ExecutionConfig.context_compaction` currently defaults to `False` during a deprecation period. In the next release, it will default to `True` for automatic proactive context overflow protection. To opt out explicitly, set `context_compaction=False`. To use the new behavior early, set `context_compaction=True`.
 
@@ -606,7 +642,32 @@ class MyTool(BaseTool):
 > [!IMPORTANT]
 > **Agents only recognize parameters.** When creating tools, always expose all options as function parameters—agents cannot discover env vars or config files.
 
+> [!IMPORTANT]
+> **Vendor / third-party API tools:** New integrations (external APIs, datasets, SaaS wrappers) belong in **[PraisonAI-Tools](https://github.com/MervinPraison/PraisonAI-Tools)** as optional pip plugins — **not** as new `praisonaiagents/tools/*_tools.py` files in this repo. Core `praisonaiagents/tools/` holds SDK primitives (decorator, registry, schedule, shell, trust, subagent) and a small set of **legacy** bundled tools kept for backward compatibility. Do not treat legacy search tools (e.g. Tavily/Exa) as precedent for adding new vendor modules here. See §6.1.1 for the full routing test.
+
+#### 6.1.1 Tool routing — third-party connectors → PraisonAI-Tools (MUST)
+
+New agent-callable third-party connectors (external HTTP/API, SaaS, DB) go to **[PraisonAI-Tools](https://github.com/MervinPraison/PraisonAI-Tools)**, NOT `praisonaiagents/tools/`. Core keeps only tool *protocols, base classes, decorator, registry, resolver, trust/fencing* — not connectors.
+
+**Decision test** — keep in core only if **both** left-column conditions hold; route out if **any** right-column condition holds:
+
+| Keep in core `praisonaiagents/tools/` | Route to PraisonAI-Tools |
+|---|---|
+| Local-state only (filesystem, shell, Python, AST, todo, schedule) **or** framework plumbing (delegation, subagent, session, artifact, memory, clarify) | Calls a third-party/remote API or SaaS |
+| …using only stdlib or already-required core deps | Needs service-specific auth or SDK; is a vendor connector (search, data, CRM, DB, messaging) |
+
+A macro/FX data client (e.g. FXMacroData) → **PraisonAI-Tools**, even on stdlib `urllib`, because it depends on an external service + credentials.
+
+> [!WARNING]
+> Legacy in-repo connectors (`tavily_tools.py`, `exa_tools.py`, `github_tools.py`, etc.) are backward-compat precedent, **not** a licence to add more. "Same shape as Tavily/Exa" is a *consistency* check, not a *routing* one — do not approve a new connector into core on precedent alone.
+
+Connectors in PraisonAI-Tools are used via `Agent(tools=[...])`. Placement/registration alone does **not** fence results — fencing requires the tool name in `EXTERNAL_TOOL_NAMES` or `ToolTrustLevel.EXTERNAL`. Register with `add_external_tool(tool_name)` to fence untrusted results.
+
 ### 6.2 Hooks & Middleware
+
+Put reusable lifecycle integrations in [PraisonAI-Plugins](https://github.com/MervinPraison/PraisonAI-Plugins). These integrations subscribe to events such as agent startup, before or after a tool call, and session completion. Core owns the shared event contracts, registration, and dispatch. Reuse an existing event before extending the hook API. An integration the agent selects and calls belongs in [PraisonAI-Tools](https://github.com/MervinPraison/PraisonAI-Tools) under §6.1.1.
+
+External lifecycle plugins register through `praisonai.plugins`. Optional sandbox backends in PraisonAI-Plugins register through `praisonai.sandbox`. The in-tree sandbox registry and maintained built-in backends belong to `praisonai-sandbox`.
 
 ```python
 from praisonaiagents.hooks import add_hook, before_tool, after_tool
@@ -652,7 +713,7 @@ agent = Agent(
 **Schedule expression formats:**
 - Keywords: `"hourly"`, `"daily"`, `"weekly"`
 - Intervals: `"*/30m"`, `"*/6h"`, `"*/10s"`
-- Cron: `"cron:0 7 * * *"` (requires optional `croniter`)
+- Cron: `"cron:0 7 * * *"` (`croniter` is a core dependency)
 - One-shot: `"at:2026-03-01T09:00:00"`
 - Relative: `"in 20 minutes"`
 
@@ -783,10 +844,11 @@ def test_new_feature():
 
 ```
 tests/
-├── unit/                  # Fast, isolated tests
+├── unit/                  # Fast, isolated tests (no network, no real keys)
 ├── integration/           # Cross-module tests
-├── e2e/                  # End-to-end tests
-└── fixtures/             # Test data
+├── live/                  # Real provider calls (opt-in)
+├── smoke/                 # Quick end-to-end smoke
+└── fixtures/              # Test data
 ```
 
 ### 9.3 Run Tests
@@ -802,29 +864,33 @@ pytest tests/unit/
 pytest --cov=praisonaiagents tests/
 ```
 
-### 9.4 Real Agentic Test (MANDATORY)
+### 9.4 Test Isolation (MUST)
 
-Every feature MUST include a real agentic test — not just smoke tests.
+Most red tests on `main` have been leaked state, not code bugs. A unit test:
 
-A **real agentic test** means the agent actually runs and calls the LLM:
+- Must pass alone **and** in the full run (`pytest tests/unit -n 6`). Check both.
+- Must not read the developer's machine: set `PRAISONAI_HOME` to `tmp_path`, `monkeypatch.chdir(tmp_path)`, and do not depend on API-key or `OPENAI_BASE_URL` env vars being absent or present.
+- Must not open the network or spend money. The `conftest.py` egress guard blocks unmarked connections; do not bypass it.
+- Must not write into the checkout (no files in cwd).
+- Must restore any global it changes (registries, module caches, warning filters).
 
-```python
-# ✅ REAL agentic test — agent runs end-to-end
-from praisonaiagents import Agent
-agent = Agent(name="test", instructions="You are a helpful assistant")
-result = agent.start("Say hello in one sentence")
-print(result)  # Must produce actual LLM output
+Local run that matches review practice:
 
-# ❌ SMOKE test only — NOT sufficient alone
-agent = Agent(name="test")  # Just object construction
-assert agent.name == "test"  # No LLM call
+```bash
+env -u OPENAI_API_BASE -u OPENAI_BASE_URL OPENAI_API_KEY=sk-test PYTHONPATH=. \
+  python -m pytest tests/unit -p no:cacheprovider -n 6 -q
 ```
 
-**Rules:**
-- Both smoke AND real agentic tests are required
-- Agent MUST call `agent.start()` with a real prompt
-- Agent MUST call the LLM and produce a text response
-- Print full output so developers can verify end-to-end behavior
+### 9.5 Agent and Provider Validation
+
+For changes to agent behavior, exercise the public entry point (for example, `Agent.start()`)
+with a deterministic provider fixture. Assert the user-visible result or the expected
+tool and hook behavior. For packaging, compatibility, and infrastructure fixes, test
+the affected import, command, artifact, or workflow directly.
+
+When a change depends on real provider behavior, use a marked live test with
+`PRAISONAI_LIVE_TESTS=1` and configured credentials in an explicitly enabled run.
+Record the provider, tested behavior, and result. Keep default CI offline.
 
 ---
 
@@ -837,9 +903,12 @@ For every feature/change:
 - [ ] **Lazy imports**: Heavy deps imported inside functions
 - [ ] **Naming**: Follow conventions (add_*, get_*, XConfig)
 - [ ] **Tests**: TDD — write failing tests first
-- [ ] **Real agentic test**: Agent must call LLM end-to-end (§9.4)
-- [ ] **CLI**: Add corresponding CLI command/option
-- [ ] **YAML**: Ensure YAML config parity with Python API
+- [ ] **Agent behavior**: Exercise changed behavior through a public entry point with a deterministic provider fixture. Use opt-in live checks for real provider behavior (§9.5).
+- [ ] **Isolated tests**: pass alone and in the full run; no machine state (§9.4)
+- [ ] **Errors and logs**: `PraisonAIError` base, module logger, no silent except (§4.8)
+- [ ] **No feature removed**: delegate, shim or alias; grep every package before a rename or move
+- [ ] **CLI**: Preserve or update the existing CLI path when affected.
+- [ ] **YAML**: Preserve YAML parity for supported configuration.
 - [ ] **Docs**: Update Mintlify documentation
 - [ ] **Examples**: Add to examples/ directory
 - [ ] **Multi-agent safe**: No shared mutable state
@@ -887,6 +956,9 @@ from praisonaiagents import Workflow, Route, Parallel, Loop
 | Event bus | `praisonaiagents/bus/bus.py` |
 | Workflow engine | `praisonaiagents/workflows/workflows.py` |
 | Policy engine | `praisonaiagents/policy/engine.py` |
+| Agent param resolvers | `praisonaiagents/config/agent_init.py` |
+| Error base class | `praisonaiagents/errors.py` |
+| Chat-path contract tests | `tests/unit/contract/test_chat_path_contract.py` |
 | Scheduler module | `praisonaiagents/scheduler/` |
 | Schedule tools | `praisonaiagents/tools/schedule_tools.py` |
 | Agentic CLI (Typer) | `praisonai_code/cli/app.py` |
@@ -1001,7 +1073,7 @@ Tokens are resolved in order: `explicit token=` > env var > empty string.
 | BotOS class | `praisonai_bot/bots/botos.py` (shim: `praisonai/bots/botos.py`) |
 | Platform registry | `praisonai_bot/bots/_registry.py` |
 | Unit tests | `tests/unit/test_botos_protocol.py` |
-| Integration tests | `tests/unit/test_botos_integration.py` |
+| Integration tests | `tests/integration/test_botos_integration.py` |
 
 ### 12.6 Extending Platforms
 
@@ -1092,7 +1164,7 @@ PraisonAI's reliability engineering rests on three pillars — **C**ontext, **H*
 | Loop convergence | iterations to threshold | ≤ N |
 | Doom-loop safety | guard fires on repeat fixture | required |
 
-> **Evaluator status.** The `ContextEvaluator` / `HarnessEvaluator` / `LoopEvaluator` classes named in the rubric are **planned follow-ups** (PA-CHL-001–004), not yet in the repo. Until they land, the equivalent checks are covered by existing modules:
+> **Evaluator status.** The three evaluators exist: `ContextEvaluator` (`eval/context_eval.py`), `HarnessEvaluator` (`eval/harness_eval.py`) and `LoopEvaluator` (`eval/loop_eval.py`). Supporting modules:
 >
 > - **Context** — `context/tokens.py` and `eval/tokens.py` (`estimate_tokens` / `count_tokens`) for budget; `compaction/compactor.py` (`ContextCompactor`) for compaction/retention.
 > - **Harness** — `runtime/turn_context.py` for turn-context parity; `examples/runtime/example_harness.py` and `tests/` for harness/artifact checks.

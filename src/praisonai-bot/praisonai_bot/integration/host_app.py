@@ -68,6 +68,20 @@ class _ConfiguredShim:
 _CONFIGURED = _ConfiguredShim()
 
 
+# aiui's Theme page (the built-in ``theme-picker`` record). It is how a viewer
+# picks light/dark/preset in the dashboard and how the command palette reaches
+# that choice, so a ``pages=`` whitelist never hides it.
+THEME_PAGE_ID = "theme-picker"
+
+
+def _whitelist_with_theme_page(pages: Sequence[str]) -> List[str]:
+    """``pages`` as a list, with aiui's Theme page kept visible."""
+    out = list(pages)
+    if THEME_PAGE_ID not in out:
+        out.append(THEME_PAGE_ID)
+    return out
+
+
 def is_legacy_host() -> bool:
     """True when callback-only ``@aiui.reply`` mode is requested."""
     return os.environ.get("PRAISONAI_HOST_LEGACY", "").strip().lower() in (
@@ -89,7 +103,8 @@ def configure_host(
     agent_kwargs: Optional[Dict[str, Any]] = None,
     gateway: Any = None,
     modules: Optional[Sequence[str]] = None,
-    style: str = "dashboard",
+    style: str = "app",
+    layout: Optional[str] = None,
     context_paths: Optional[Sequence[str]] = None,
     no_context: bool = False,
     context_cwd: Optional[str] = None,
@@ -109,10 +124,19 @@ def configure_host(
     datastore_mod = import_wrapper_module("praisonai.ui._aiui_datastore")
     aiui.set_datastore(datastore_mod.PraisonAISessionDataStore())
     aiui.set_style(style)
+    # With no layout, aiui picks: create_app() opens Chat + Canvas, and
+    # ``aiui run`` (aiui >= 0.3.169) opens the plain Chat layout. Only call
+    # set_layout for an explicit layout: it overrides the YAML ``layout:`` key,
+    # so calling it by default would hide the user's choice. Layouts:
+    # chat-canvas, chat, workbench, command, guided, mission.
+    if style == "app" and layout and hasattr(aiui, "set_layout"):
+        aiui.set_layout(layout)
     aiui.set_branding(title=title, logo=logo)
 
     if pages is not None:
-        aiui.set_pages(list(pages))
+        # The whitelist picks which feature pages show; it must not take away
+        # the viewer's light/dark choice (aiui's Theme page).
+        aiui.set_pages(_whitelist_with_theme_page(pages))
 
     dashboard_opts: Dict[str, Any] = {"sidebar": sidebar, "page_header": page_header}
     if modules:
@@ -181,7 +205,7 @@ def configure_host(
                         name=kwargs.pop("name", "PraisonAI"),
                         instructions=instructions,
                         llm=kwargs.pop(
-                            "llm", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")
+                            "llm", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")
                         ),
                         **kwargs,
                     )
@@ -190,7 +214,7 @@ def configure_host(
 
     # Register L3 dashboard pages
     try:
-        from praisonai_bot.integration.pages import workflow_runs, bot_health
+        from praisonai_bot.integration.pages import workflow_runs, bot_health  # noqa: F401 (registers the pages)
     except ImportError:
         pass  # L3 pages are optional
 
@@ -271,6 +295,28 @@ def build_host_app(**configure_kwargs):
     return create_host_app()
 
 
+# Sidebar pages of the full dashboard. `praisonai dashboard` (claw) and
+# `praisonai ui` both use this list, so the two show the same app.
+DASHBOARD_PAGES = [
+    "chat",
+    "channels",
+    "agents",
+    "skills",
+    "memory",
+    "knowledge",
+    "cron",
+    "guardrails",
+    "sessions",
+    "usage",
+    "kanban",        # ADD
+    "jobs-board",    # ADD
+    "config",
+    "connect",       # connect editors and agents to the MCP server (aiui >= 0.3.172)
+    "logs",
+    "debug",
+]
+
+
 @dataclass
 class UIPreset:
     """UI configuration preset for standardizing UI app creation."""
@@ -288,6 +334,11 @@ class UIPreset:
     agent_factory: Optional[Callable] = None
     realtime_manager: Optional[Any] = None  # For OpenAIRealtimeManager
     agent_loader: Optional[Callable] = None  # For loading agents from YAML
+    # The app shell layout. The bundled UIs run under ``aiui run``, which opens
+    # the plain Chat layout unless the app picks one, so they ask for Chat +
+    # Canvas (tables and code the agent writes open beside the chat). None
+    # leaves the choice to aiui; AIUI_LAYOUT still overrides either.
+    layout: Optional[str] = "chat-canvas"
 
 
 def build_ui_app(preset: UIPreset):
@@ -303,6 +354,7 @@ def build_ui_app(preset: UIPreset):
         page_header=preset.page_header,
         theme=preset.theme,
         agent_kwargs=preset.agent_kwargs,
+        layout=preset.layout,
     )
     
     # Set up starters if provided
@@ -384,7 +436,7 @@ def build_ui_app(preset: UIPreset):
                     
                     client = AsyncOpenAI(api_key=api_key)
                     stream = await client.chat.completions.create(
-                        model=os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+                        model=os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
                         messages=[
                             {"role": "system", "content": preset.agent_kwargs.get("instructions", "You are a helpful assistant.")},
                             {"role": "user", "content": str(message)},

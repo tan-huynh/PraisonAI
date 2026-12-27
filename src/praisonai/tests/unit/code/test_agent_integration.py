@@ -3,8 +3,40 @@ Integration tests for praisonai.code agent tools.
 """
 
 import os
+import subprocess
 import sys
 import tempfile
+from textwrap import dedent
+
+
+def test_code_package_defers_tool_imports():
+    script = dedent("""\
+        import sys
+        import praisonai
+
+        tool_modules = {
+            "praisonai.code.agent_tools",
+            "praisonai.code.tools",
+            "praisonaiagents.tools.shell_tools",
+        }
+        deferred = tool_modules | {"praisonai.code.diff", "praisonai.code.utils"}
+        had_subprocess = "subprocess" in sys.modules
+        import praisonai.code as code
+
+        assert deferred.isdisjoint(sys.modules), deferred.intersection(sys.modules)
+        assert ("subprocess" in sys.modules) == had_subprocess
+        assert set(code.__all__) <= set(dir(code))
+
+        from praisonai.code import DiffResult
+
+        assert code.DiffResult is DiffResult
+        assert "praisonai.code.diff" in sys.modules
+        assert tool_modules.isdisjoint(sys.modules), tool_modules.intersection(sys.modules)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
 
 
 class TestAgentTools:
@@ -234,3 +266,13 @@ def multiply(a, b):
             # Run the file to verify it's valid Python
             result = code_execute_command(f"{sys.executable} calculator.py")
             assert "5" in result  # add(2, 3) = 5
+
+
+def test_code_tools_report_their_workspace(tmp_path, monkeypatch):
+    """The agent's read rules resolve paths where the code tools resolve them."""
+    from praisonai.code import agent_tools
+
+    monkeypatch.setattr(agent_tools, "_workspace_root", None)
+    agent_tools.set_workspace(str(tmp_path))
+    for tool in (agent_tools.code_read_file, agent_tools.code_list_files):
+        assert tool.read_root() == str(tmp_path)

@@ -18,10 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union, TYPE_CHECKING
 
 from praisonaiagents.gateway.config import DeliveryConfig
-from praisonaiagents.gateway.protocols import (
-    EventType,
-    GatewayEvent,
-)
+from praisonaiagents.gateway.protocols import GatewayEvent
 
 if TYPE_CHECKING:
     from .server import WebSocketGateway
@@ -40,7 +37,8 @@ class SqlitePushStore:
     guarantee survives a gateway restart without any external service. Each
     row records the recipient ``client_id`` alongside the event so pending
     deliveries can be reconstructed on startup; each is evicted on ack or once
-    older than ``message_ttl``.
+    older than ``message_ttl``. Exhausted deliveries are marked terminal and
+    retained until the existing TTL cleanup.
     """
 
     def __init__(self, path: Union[str, Path] = _DEFAULT_SQLITE_PATH) -> None:
@@ -61,23 +59,38 @@ class SqlitePushStore:
 
     def _init_schema(self) -> None:
         with self._lock, closing(self._connect()) as conn:
-            conn.execute("""
+            conn.execute("BEGIN IMMEDIATE")
+            schema = """
                 CREATE TABLE IF NOT EXISTS push_delivery (
-                    event_id TEXT PRIMARY KEY,
-                    client_id TEXT,
+                    event_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL DEFAULT '',
                     ts REAL NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    dead_lettered_at REAL,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(event_id, client_id)
                 )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_push_ts ON push_delivery(ts)")
-            # Backfill the recipient column for stores created before the
-            # durable-recipient fix so pre-existing rows still load cleanly.
-            cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(push_delivery)").fetchall()
+            """
+            conn.execute(schema)
+            # Existing stores key only by event. Preserve the recipient, retry
+            # budget and terminal status when switching to a per-recipient key.
+            columns = {
+                row[1]: row for row in conn.execute("PRAGMA table_info(push_delivery)")
             }
-            if "client_id" not in cols:
-                conn.execute("ALTER TABLE push_delivery ADD COLUMN client_id TEXT")
+            if not columns.get("client_id") or not columns["client_id"][5]:
+                client = "COALESCE(client_id, '')" if "client_id" in columns else "''"
+                terminal = "dead_lettered_at" if "dead_lettered_at" in columns else "NULL"
+                retries = "retry_count" if "retry_count" in columns else "0"
+                conn.execute("ALTER TABLE push_delivery RENAME TO push_delivery_legacy")
+                conn.execute(schema)
+                conn.execute(
+                    "INSERT INTO push_delivery "
+                    "(event_id, client_id, ts, payload, dead_lettered_at, retry_count) "
+                    f"SELECT event_id, {client}, ts, payload, {terminal}, {retries} "
+                    "FROM push_delivery_legacy"
+                )
+                conn.execute("DROP TABLE push_delivery_legacy")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_push_ts ON push_delivery(ts)")
             conn.commit()
 
     def put(
@@ -92,15 +105,36 @@ class SqlitePushStore:
             conn.execute(
                 "INSERT OR REPLACE INTO push_delivery(event_id, client_id, ts, payload) "
                 "VALUES (?, ?, ?, ?)",
-                (event_id, client_id, ts, json.dumps(payload)),
+                (event_id, client_id or "", ts, json.dumps(payload)),
             )
             conn.commit()
 
-    def delete(self, event_id: str) -> None:
-        """Remove an event once acknowledged or expired."""
+    def delete(self, event_id: str, client_id: str) -> None:
+        """Remove one recipient's acknowledged delivery."""
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
-                "DELETE FROM push_delivery WHERE event_id = ?", (event_id,)
+                "DELETE FROM push_delivery WHERE event_id = ? AND client_id = ?",
+                (event_id, client_id),
+            )
+            conn.commit()
+
+    def mark_dead_letter(self, event_id: str, client_id: str) -> None:
+        """Persist a terminal state for the stored recipient of this event."""
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE push_delivery SET dead_lettered_at = ? "
+                "WHERE event_id = ? AND client_id = ? AND dead_lettered_at IS NULL",
+                (time.time(), event_id, client_id),
+            )
+            conn.commit()
+
+    def record_retry(self, event_id: str, client_id: str, retry_count: int) -> None:
+        """Save the spent retry budget of a live delivery."""
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE push_delivery SET retry_count = ? "
+                "WHERE event_id = ? AND client_id = ? AND dead_lettered_at IS NULL",
+                (retry_count, event_id, client_id),
             )
             conn.commit()
 
@@ -108,33 +142,39 @@ class SqlitePushStore:
         """Delete events older than ``cutoff`` (unless still in ``keep``)."""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT event_id FROM push_delivery WHERE ts < ?", (cutoff,)
+                "SELECT DISTINCT event_id FROM push_delivery WHERE ts < ?", (cutoff,)
             ).fetchall()
             purged = 0
             for (eid,) in rows:
                 if keep and eid in keep:
                     continue
-                conn.execute(
-                    "DELETE FROM push_delivery WHERE event_id = ?", (eid,)
+                cursor = conn.execute(
+                    "DELETE FROM push_delivery WHERE event_id = ? AND ts < ?",
+                    (eid, cutoff),
                 )
-                purged += 1
+                purged += cursor.rowcount
             conn.commit()
             return purged
 
     def load_all(self) -> List[tuple]:
-        """Return all persisted ``(client_id, GatewayEvent)`` (for crash replay).
+        """Return the live persisted ``(client_id, GatewayEvent)`` for crash replay.
 
         ``client_id`` is ``None`` for rows persisted without a recipient (e.g.
         via ``store_message`` outside a tracked delivery, or legacy rows).
         """
+        return [(client_id, event) for client_id, event, _ in self.load_pending()]
+
+    def load_pending(self) -> List[tuple[Optional[str], GatewayEvent, int]]:
+        """Load live events along with the retry budget already spent."""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT client_id, payload FROM push_delivery ORDER BY ts ASC"
+                "SELECT client_id, payload, retry_count FROM push_delivery "
+                "WHERE dead_lettered_at IS NULL ORDER BY ts ASC"
             ).fetchall()
-        events: List[tuple] = []
-        for client_id, payload in rows:
+        events: List[tuple[Optional[str], GatewayEvent, int]] = []
+        for client_id, payload, retry_count in rows:
             try:
-                events.append((client_id, GatewayEvent.from_dict(json.loads(payload))))
+                events.append((client_id or None, GatewayEvent.from_dict(json.loads(payload)), retry_count))
             except Exception:  # pragma: no cover - defensive
                 continue
         return events
@@ -148,6 +188,7 @@ class PendingDelivery:
     sent_at: float = field(default_factory=time.time)
     retry_count: int = 0
     next_retry_at: float = 0.0
+    retry_count_dirty: bool = False
 
 
 class DeliveryGuaranteeManager:
@@ -195,7 +236,7 @@ class DeliveryGuaranteeManager:
             return
         try:
             now = time.time()
-            for client_id, event in self._sqlite_store.load_all():
+            for client_id, event, retry_count in self._sqlite_store.load_pending():
                 self._message_store[event.event_id] = event
                 if not client_id:
                     continue
@@ -203,7 +244,7 @@ class DeliveryGuaranteeManager:
                     PendingDelivery(
                         event=event,
                         sent_at=event.timestamp or now,
-                        retry_count=0,
+                        retry_count=retry_count,
                         next_retry_at=now,
                     )
                 )
@@ -319,10 +360,10 @@ class DeliveryGuaranteeManager:
 
         # Evict from the durable store so acked events are not reloaded and
         # redelivered after a restart.
-        if self._sqlite_store is not None and not still_pending:
+        if self._sqlite_store is not None:
             try:
                 await asyncio.get_event_loop().run_in_executor(
-                    None, self._sqlite_store.delete, event_id,
+                    None, self._sqlite_store.delete, event_id, client_id,
                 )
             except Exception as e:  # pragma: no cover - defensive
                 logger.error("SQLite push store delete failed: %s", e)
@@ -341,23 +382,27 @@ class DeliveryGuaranteeManager:
     async def get_unacknowledged(
         self, client_id: str, limit: int = 100,
     ) -> List[GatewayEvent]:
-        """Get pending unacknowledged messages for a client."""
+        """Get unacknowledged messages that are still eligible for delivery."""
         with self._lock:
             client_pending = self._pending_acks.get(client_id, {})
-            entries = sorted(
-                client_pending.values(), key=lambda p: p.sent_at,
-            )[:limit]
+            # A delivery with no retries yet can still be drained by a poll
+            # client, even when the sweeper's retry budget is configured as 0.
+            eligible = (
+                pending for pending in client_pending.values()
+                if pending.retry_count == 0 or pending.retry_count < self._config.max_retries
+            )
+            entries = sorted(eligible, key=lambda pending: pending.sent_at)[:limit]
             return [p.event for p in entries]
 
     async def retry_unacknowledged(self, client_id: str) -> int:
-        """Redeliver all unacknowledged messages to a client."""
+        """Redeliver unacknowledged messages and count accepted frames."""
         events = await self.get_unacknowledged(client_id)
         count = 0
         for event in events:
             event_dict = event.to_dict()
             event_dict["_redelivered"] = True
-            await self._gateway._send_to_client(client_id, event_dict)
-            count += 1
+            if await self._gateway._send_to_client(client_id, event_dict):
+                count += 1
         return count
 
     async def purge_acknowledged(self, max_age_seconds: int = 86400) -> int:
@@ -421,6 +466,37 @@ class DeliveryGuaranteeManager:
     # Internal
     # ------------------------------------------------------------------
 
+    async def _mark_dead_letter(self, client_id: str, event_id: str, pending: PendingDelivery) -> None:
+        with self._lock:
+            if self._pending_acks.get(client_id, {}).get(event_id) is not pending:
+                return
+
+        if self._sqlite_store is not None:
+            await asyncio.to_thread(self._sqlite_store.mark_dead_letter, event_id, client_id)
+
+        with self._lock:
+            client_pending = self._pending_acks.get(client_id)
+            if client_pending is None or client_pending.get(event_id) is not pending:
+                return
+            del client_pending[event_id]
+            if not client_pending:
+                del self._pending_acks[client_id]
+
+        logger.warning(
+            "Dead letter: event %s for client %s after %d retries",
+            event_id, client_id, pending.retry_count,
+        )
+
+    async def _flush_retry_count(self, client_id: str, event_id: str, pending: PendingDelivery) -> None:
+        if self._sqlite_store is None:
+            return
+        try:
+            await asyncio.to_thread(self._sqlite_store.record_retry, event_id, client_id, pending.retry_count)
+        except sqlite3.Error as exc:
+            logger.warning("Failed to save the retry count for %s: %s", event_id, exc)
+        else:
+            pending.retry_count_dirty = False
+
     async def _run_sweeper(self) -> None:
         """Background task that retries unacknowledged messages."""
         while True:
@@ -430,30 +506,51 @@ class DeliveryGuaranteeManager:
 
                 retry_targets: List[tuple] = []  # (client_id, event_id, PendingDelivery)
                 dead_letters: List[tuple] = []
+                dirty_counts: List[tuple] = []
 
                 with self._lock:
                     for cid, client_pending in list(self._pending_acks.items()):
                         for eid, pending in list(client_pending.items()):
+                            if now - pending.sent_at >= self._config.message_ttl:
+                                dead_letters.append((cid, eid, pending))
+                                continue
+                            if pending.retry_count_dirty:
+                                dirty_counts.append((cid, eid, pending))
+                                continue
                             if now < pending.next_retry_at:
                                 continue
                             if pending.retry_count >= self._config.max_retries:
-                                dead_letters.append((cid, eid))
+                                dead_letters.append((cid, eid, pending))
                             else:
                                 retry_targets.append((cid, eid, pending))
 
+                for cid, eid, pending in dirty_counts:
+                    await self._flush_retry_count(cid, eid, pending)
+
                 # Process retries
                 for cid, eid, pending in retry_targets:
+                    with self._lock:
+                        if self._pending_acks.get(cid, {}).get(eid) is not pending:
+                            continue
                     event_dict = pending.event.to_dict()
                     event_dict["_redelivered"] = True
                     event_dict["_retry_count"] = pending.retry_count + 1
-                    await self._gateway._send_to_client(cid, event_dict)
+                    if not await self._gateway._send_to_client(cid, event_dict):
+                        # A missing or unavailable WebSocket did not attempt
+                        # delivery. Keep the event available to HTTP polling.
+                        continue
 
                     with self._lock:
+                        if self._pending_acks.get(cid, {}).get(eid) is not pending:
+                            continue
                         pending.retry_count += 1
                         backoff = self._config.ack_timeout * (
                             self._config.retry_backoff ** pending.retry_count
                         )
                         pending.next_retry_at = now + backoff
+                    if self._sqlite_store is not None:
+                        pending.retry_count_dirty = True
+                        await self._flush_retry_count(cid, eid, pending)
 
                     logger.debug(
                         "Retry %d for event %s to client %s",
@@ -461,16 +558,8 @@ class DeliveryGuaranteeManager:
                     )
 
                 # Process dead letters
-                for cid, eid in dead_letters:
-                    with self._lock:
-                        client_pending = self._pending_acks.get(cid, {})
-                        client_pending.pop(eid, None)
-                        if not client_pending and cid in self._pending_acks:
-                            del self._pending_acks[cid]
-                    logger.warning(
-                        "Dead letter: event %s for client %s after %d retries",
-                        eid, cid, self._config.max_retries,
-                    )
+                for cid, eid, pending in dead_letters:
+                    await self._mark_dead_letter(cid, eid, pending)
 
                 # Periodic purge of old acknowledged messages
                 await self.purge_acknowledged(self._config.message_ttl)

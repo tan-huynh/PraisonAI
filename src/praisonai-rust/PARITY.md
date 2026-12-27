@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 421 | **Rust Features:** 667 | **Parity:** 68.2%
+> **Python Features:** 435 | **Rust Features:** 732 | **Parity:** 66.0%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -14,11 +14,11 @@
 
 | Metric | Count |
 |--------|-------|
-| Python Core Features | 421 |
-| Rust Features | 667 |
-| **Actual Gap Count** | **134** |
+| Python Core Features | 435 |
+| Rust Features | 732 |
+| **Actual Gap Count** | **148** |
 | Language Limitations (N/A) | 4 |
-| **Parity** | **68.2%** |
+| **Parity** | **66.0%** |
 
 ## Implemented Features
 
@@ -44,6 +44,9 @@
 - ✅ `AgentAppProtocol`
 - ✅ `AgentBuilder`
 - ✅ `AgentConfig`
+- ✅ `AgentEvent`
+- ✅ `AgentEventStream`
+- ✅ `AgentFailure`
 - ✅ `AgentFlow`
 - ✅ `AgentManager`
 - ✅ `AgentMetrics`
@@ -51,12 +54,18 @@
 - ✅ `AgentOSProtocol`
 - ✅ `AgentPluginProtocol`
 - ✅ `AgentProtocol`
+- ✅ `AgentRunRecorder`
 - ✅ `AgentTeam`
 - ✅ `AgentTeamBuilder`
+- ✅ `AgentTool`
 - ✅ `Agents`
+- ✅ `AnthropicProvider`
 - ✅ `ApiStats`
 - ✅ `ApprovalCallback`
 - ✅ `ApprovalDecision`
+- ✅ `ApprovalGate`
+- ✅ `ApprovalRequest`
+- ✅ `Approver`
 - ✅ `ArrayMode`
 - ✅ `AsyncDisplayCallback`
 - ✅ `AsyncGuardrail`
@@ -84,12 +93,14 @@
 - ✅ `BotUser`
 - ✅ `BotsChatMessage`
 - ✅ `BotsChatProtocol`
+- ✅ `BoundHandoff`
 - ✅ `BudgetAllocation`
 - ✅ `BudgetLevel`
 - ✅ `CACHING_PRESETS`
 - ✅ `CONTEXT_PRESETS`
 - ✅ `CachingConfig`
 - ✅ `CachingPreset`
+- ✅ `CallbackApprover`
 - ✅ `Chunking`
 - ✅ `ChunkingConfig`
 - ✅ `ChunkingStrategy`
@@ -143,6 +154,7 @@
 - ✅ `DefaultsConfig`
 - ✅ `DictCondition`
 - ✅ `DisplayCallback`
+- ✅ `DisplayError`
 - ✅ `DisplayEvent`
 - ✅ `DisplayEventType`
 - ✅ `DisplayType`
@@ -151,6 +163,7 @@
 - ✅ `EmbeddingAgent`
 - ✅ `EmbeddingAgentBuilder`
 - ✅ `EmbeddingConfig`
+- ✅ `EmbeddingProvider`
 - ✅ `EmbeddingResult`
 - ✅ `EmbeddingUsage`
 - ✅ `Error`
@@ -170,6 +183,7 @@
 - ✅ `ExpressionCondition`
 - ✅ `FailoverConfig`
 - ✅ `FailoverManager`
+- ✅ `FailoverProvider`
 - ✅ `FailoverStatus`
 - ✅ `FastContext`
 - ✅ `FastContextConfig`
@@ -192,12 +206,14 @@
 - ✅ `GatewayMessage`
 - ✅ `GatewayProtocol`
 - ✅ `GatewaySessionProtocol`
+- ✅ `GeminiProvider`
 - ✅ `Guardrail`
 - ✅ `GuardrailAction`
 - ✅ `GuardrailChain`
 - ✅ `GuardrailConfig`
 - ✅ `GuardrailPreset`
 - ✅ `GuardrailResult`
+- ✅ `GuardrailVerdict`
 - ✅ `GuardrailsAction`
 - ✅ `GuardrailsConfig`
 - ✅ `GuardrailsResult`
@@ -212,10 +228,13 @@
 - ✅ `HandoffInputData`
 - ✅ `HandoffResult`
 - ✅ `HandoffTimeoutError`
+- ✅ `HandoffTool`
+- ✅ `Hook`
 - ✅ `HookDecision`
 - ✅ `HookDefinition`
 - ✅ `HookEvent`
 - ✅ `HookInput`
+- ✅ `HookOutcome`
 - ✅ `HookPluginProtocol`
 - ✅ `HookRegistry`
 - ✅ `HookResult`
@@ -231,6 +250,17 @@
 - ✅ `InMemoryVectorStore`
 - ✅ `IndexStats`
 - ✅ `IndexType`
+- ✅ `JobListOptions`
+- ✅ `JobListResponse`
+- ✅ `JobProgress`
+- ✅ `JobResultResponse`
+- ✅ `JobStatus`
+- ✅ `JobStatusResponse`
+- ✅ `JobSubmitRequest`
+- ✅ `JobSubmitRequestBuilder`
+- ✅ `JobSubmitResponse`
+- ✅ `JobsClient`
+- ✅ `JobsError`
 - ✅ `JsonFileExporter`
 - ✅ `Judge`
 - ✅ `JudgeConfig`
@@ -253,9 +283,15 @@
 - ✅ `LengthGuardrail`
 - ✅ `LineRange`
 - ✅ `LlmConfig`
+- ✅ `LlmErrorKind`
+- ✅ `LlmEvent`
+- ✅ `LlmEventStream`
+- ✅ `LlmFailure`
+- ✅ `LlmGuardrail`
 - ✅ `LlmMessage`
 - ✅ `LlmProtocol`
 - ✅ `LlmProvider`
+- ✅ `LlmRequest`
 - ✅ `LlmResponse`
 - ✅ `Loop`
 - ✅ `MCP`
@@ -266,6 +302,7 @@
 - ✅ `MCPContent`
 - ✅ `MCPPrompt`
 - ✅ `MCPPromptArgument`
+- ✅ `MCPRemoteTool`
 - ✅ `MCPResource`
 - ✅ `MCPServer`
 - ✅ `MCPTool`
@@ -293,6 +330,7 @@
 - ✅ `MultiAgentOutputConfig`
 - ✅ `MultiAgentOutputPreset`
 - ✅ `MultiAgentPlanningConfig`
+- ✅ `NO_CONTEXT_ANSWER`
 - ✅ `OCRAgent`
 - ✅ `OCRAgentBuilder`
 - ✅ `OCRConfig`
@@ -302,9 +340,12 @@
 - ✅ `ObsCollector`
 - ✅ `OnError`
 - ✅ `OpenAiProvider`
+- ✅ `OpenAiResponsesProvider`
 - ✅ `OptimizerStrategy`
+- ✅ `Output`
 - ✅ `OutputConfig`
 - ✅ `OutputPreset`
+- ✅ `OutputSchema`
 - ✅ `PARITY_AUTONOMY_PRESETS`
 - ✅ `PARITY_WORKING_FRAMES`
 - ✅ `PARITY_WORKING_PHASES`
@@ -335,6 +376,7 @@
 - ✅ `PerformanceReport`
 - ✅ `PerformanceResult`
 - ✅ `Pipeline`
+- ✅ `PlainValue`
 - ✅ `Plan`
 - ✅ `PlanStep`
 - ✅ `PlanStorage`
@@ -417,6 +459,7 @@
 - ✅ `Role`
 - ✅ `Route`
 - ✅ `RoutingConditionProtocol`
+- ✅ `RunOutput`
 - ✅ `RunnableAgentProtocol`
 - ✅ `SandboxConfig`
 - ✅ `SandboxProtocol`
@@ -428,6 +471,7 @@
 - ✅ `SearchResultItem`
 - ✅ `SecurityConfig`
 - ✅ `SecurityPolicy`
+- ✅ `SerializedError`
 - ✅ `Session`
 - ✅ `SessionConfig`
 - ✅ `SessionData`
@@ -450,6 +494,7 @@
 - ✅ `StepStatus`
 - ✅ `StreamCallback`
 - ✅ `StreamCollector`
+- ✅ `StreamConverter`
 - ✅ `StreamEvent`
 - ✅ `StreamEventType`
 - ✅ `StreamHandler`
@@ -480,6 +525,7 @@
 - ✅ `ToolCall`
 - ✅ `ToolCallData`
 - ✅ `ToolCallFunction`
+- ✅ `ToolCallRecord`
 - ✅ `ToolCallResult`
 - ✅ `ToolDefinition`
 - ✅ `ToolPluginProtocol`
@@ -497,6 +543,7 @@
 - ✅ `Tracer`
 - ✅ `TransportConfig`
 - ✅ `TransportType`
+- ✅ `TypedError`
 - ✅ `Usage`
 - ✅ `ValidationError`
 - ✅ `VectorRecord`
@@ -519,6 +566,7 @@
 - ✅ `WebSearchProvider`
 - ✅ `Workflow`
 - ✅ `WorkflowContext`
+- ✅ `WorkflowRun`
 - ✅ `WorkflowStepExecutionPreset`
 - ✅ `add_approval_callback`
 - ✅ `add_display_callback`
@@ -527,7 +575,9 @@
 - ✅ `aembedding`
 - ✅ `aembeddings`
 - ✅ `apply_config_defaults`
+- ✅ `arguments`
 - ✅ `async_display_callbacks`
+- ✅ `async_trait`
 - ✅ `build_context`
 - ✅ `callback_count`
 - ✅ `clean_display_content`
@@ -537,11 +587,13 @@
 - ✅ `clear_all_callbacks`
 - ✅ `clear_display_callbacks`
 - ✅ `clear_error_logs`
+- ✅ `connect_plugins`
 - ✅ `cosine_similarity`
 - ✅ `create_context_agent`
 - ✅ `create_context_agent_with_config`
 - ✅ `credit_card_rule`
 - ✅ `deduplicate_chunks`
+- ✅ `delegation_chain`
 - ✅ `detect_memory_backend`
 - ✅ `detect_url_scheme`
 - ✅ `disable_performance_mode`
@@ -557,6 +609,7 @@
 - ✅ `display_self_reflection`
 - ✅ `display_tool_call`
 - ✅ `display_working_status`
+- ✅ `drop_incomplete_tool_turns`
 - ✅ `email_rule`
 - ✅ `embed`
 - ✅ `embedding`
@@ -566,6 +619,7 @@
 - ✅ `enable_telemetry`
 - ✅ `ensure_plugin_dir`
 - ✅ `error_logs`
+- ✅ `estimate_message_tokens`
 - ✅ `estimate_messages_tokens`
 - ✅ `estimate_tokens`
 - ✅ `estimate_tokens_heuristic`
@@ -577,6 +631,8 @@
 - ✅ `execute_callbacks`
 - ✅ `execute_sync_callbacks`
 - ✅ `extract_json`
+- ✅ `find_preset`
+- ✅ `fit`
 - ✅ `format_skill_for_prompt`
 - ✅ `generate_skills_xml`
 - ✅ `get_collector`
@@ -602,6 +658,7 @@
 - ✅ `handoff_filters`
 - ✅ `has_callbacks`
 - ✅ `is_numeric_string`
+- ✅ `is_opted_out`
 - ✅ `is_path_like`
 - ✅ `is_performance_mode`
 - ✅ `is_plugin_enabled`
@@ -611,12 +668,16 @@
 - ✅ `is_research_tool`
 - ✅ `is_restricted_tool`
 - ✅ `is_telemetry_enabled`
+- ✅ `known_model_limit`
 - ✅ `list_plugins`
+- ✅ `load_config`
 - ✅ `load_plugin`
 - ✅ `log_error`
 - ✅ `loop_step`
 - ✅ `make_array_error`
 - ✅ `make_preset_error`
+- ✅ `object_schema`
+- ✅ `optional`
 - ✅ `parallel`
 - ✅ `parallel_step`
 - ✅ `parity_add_approval_callback`
@@ -633,6 +694,7 @@
 - ✅ `phone_rule`
 - ✅ `profanity_rule`
 - ✅ `prompt_with_handoff_instructions`
+- ✅ `provider_for`
 - ✅ `publish`
 - ✅ `record_event`
 - ✅ `register_approval_callback`
@@ -643,6 +705,7 @@
 - ✅ `repeat`
 - ✅ `repeat_step`
 - ✅ `request_approval`
+- ✅ `required`
 - ✅ `resolve`
 - ✅ `resolve_autonomy`
 - ✅ `resolve_autonomy_preset`
@@ -686,8 +749,10 @@
 - ✅ `track_function`
 - ✅ `track_workflow`
 - ✅ `truncate_context`
+- ✅ `try_evaluate_condition`
 - ✅ `validate_config`
 - ✅ `validate_keys`
+- ✅ `validate_tool_name`
 - ✅ `when`
 
 ## N/A (Rust Language Limitations)
@@ -732,6 +797,8 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `ContextCompactionPolicyProtocol`
 - ❌ `CorpusStats`
 - ❌ `CustomToolUseEvent`
+- ❌ `DecisionRoutePlan`
+- ❌ `DecisionTriageRouter`
 - ❌ `DoomLoopDetector`
 - ❌ `EnforcementLevel`
 - ❌ `ErrorContextProtocol`
@@ -784,7 +851,9 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `StopReason`
 - ❌ `StructuredFormatter`
 - ❌ `SuccessCriterion`
+- ❌ `SystemOneResult`
 - ❌ `TerminationReason`
+- ❌ `ToolConfig`
 - ❌ `ToolExecutionError`
 - ❌ `ToolSearchConfig`
 - ❌ `ToolUseEvent`
@@ -797,8 +866,11 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `add_memory_adapter`
 - ❌ `add_memory_factory`
 - ❌ `allow_model_requests`
+- ❌ `asystem_one`
+- ❌ `choice_question`
 - ❌ `collapse`
 - ❌ `configure_structured_logging`
+- ❌ `default_ticket_triage_questions`
 - ❌ `discover_skills`
 - ❌ `get_default_policy`
 - ❌ `get_logger`
@@ -811,6 +883,7 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `has_toolset`
 - ❌ `if_`
 - ❌ `include`
+- ❌ `is_decision_model`
 - ❌ `is_sticky`
 - ❌ `list_memory_adapters`
 - ❌ `list_runtimes`
@@ -818,6 +891,7 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `load_skill`
 - ❌ `merge_run_terminal`
 - ❌ `no_model_requests`
+- ❌ `noul_question`
 - ❌ `parallel_handoffs`
 - ❌ `register_memory_adapter`
 - ❌ `register_memory_factory`
@@ -825,11 +899,16 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `register_runtime`
 - ❌ `register_tool`
 - ❌ `register_toolset`
+- ❌ `require_approval`
 - ❌ `resolve_harness`
 - ❌ `resolve_runtime`
 - ❌ `resolve_toolset`
 - ❌ `resolve_toolsets`
+- ❌ `score_question`
+- ❌ `system_one`
 - ❌ `termination_to_run_status`
+- ❌ `triage_decision`
+- ❌ `triaged_start`
 - ❌ `unregister_toolset`
 - ❌ `validate`
 - ❌ `validate_decision_string`

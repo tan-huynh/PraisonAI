@@ -22,6 +22,8 @@ const BLOCKER_LABELS = [
   'pipeline/blocked:cooldown',
   'pipeline/blocked:stale-final',
   'pipeline/blocked:no-final',
+  'pipeline/blocked:wrong-repo',
+  'pipeline/blocked:merge-gate',
 ];
 const ALL_PIPELINE_LABELS = [...STAGE_LABELS, ...BLOCKER_LABELS];
 
@@ -37,10 +39,21 @@ const LABEL_SPECS = [
   { name: 'pipeline/blocked:cooldown', color: 'fef2c0', description: 'Blocked: post-push or @claude cooldown' },
   { name: 'pipeline/blocked:stale-final', color: 'f9d0c4', description: 'Blocked: FINAL stale after new commits' },
   { name: 'pipeline/blocked:no-final', color: 'ededed', description: 'Blocked: no FINAL @claude trigger yet' },
+  { name: 'pipeline/blocked:merge-gate', color: 'e4e669', description: 'Blocked: merge gate BLOCK on HEAD; fix requested' },
   {
     name: 'pipeline/external-example',
     color: 'bfd4f2',
     description: 'Diff only under examples/tools/external/ — not merge-ready without maintainer-accept-example',
+  },
+  {
+    name: 'pipeline/core-vendor-tool',
+    color: 'c2e0c6',
+    description: 'Adds praisonaiagents/tools/*_tools.py vendor module — route to PraisonAI-Tools (maintainer-accept-core-tools to opt in)',
+  },
+  {
+    name: 'pipeline/blocked:wrong-repo',
+    color: '5319e7',
+    description: 'Blocked: belongs in PraisonAI-Tools / external repo, not core SDK',
   },
 ];
 
@@ -57,6 +70,13 @@ function deriveStage(comments, evalResult) {
 
 function reasonToBlockerLabel(reason) {
   const r = (reason || '').toLowerCase();
+  if (
+    r.includes('vendor tool module in core') ||
+    r.includes('wrong verdict') ||
+    r.includes('external example only')
+  ) {
+    return 'pipeline/blocked:wrong-repo';
+  }
   if (r.includes('ci not green') || r.includes('sdk code changed but no ci')) return 'pipeline/blocked:ci';
   if (
     r.includes('conflict') ||
@@ -66,15 +86,18 @@ function reasonToBlockerLabel(reason) {
   if (
     r.includes('manual') ||
     r.includes('requires manual') ||
+    r.includes('first-time contributor') ||
+    r.includes('maintainer-only author') ||
+    r.includes('auto-merge disabled') ||
     r.includes('sensitive path') ||
     r.includes('no-auto-merge') ||
     r.includes('manual-only label') ||
     r.includes('without test') ||
     r.includes('files changed') ||
     r.includes('possible secret') ||
-    r.includes('agent.py') ||
-    r.includes('external example only')
+    r.includes('agent.py')
   ) return 'pipeline/blocked:manual-review';
+  if (r.includes('merge gate blocked this head')) return 'pipeline/blocked:merge-gate';
   if (r.includes('recent @claude') || r.includes('post-push buffer')) return 'pipeline/blocked:cooldown';
   if (r.includes('stale final')) return 'pipeline/blocked:stale-final';
   if (r.includes('no final claude')) return 'pipeline/blocked:no-final';
@@ -144,9 +167,13 @@ async function syncPipelineLabels(github, owner, repo, prNumber, core) {
   );
   const { stage, blockers, all } = computePipelineLabels(ctx.comments, evalResult);
   const pullFiles = await mergeGate.listPullFiles(github, owner, repo, prNumber);
-  const auxiliary = mergeGate.isExternalExampleOnlyChange(pullFiles)
-    ? [mergeGate.EXTERNAL_EXAMPLE_LABEL]
-    : [];
+  const auxiliary = [];
+  if (mergeGate.isExternalExampleOnlyChange(pullFiles)) {
+    auxiliary.push(mergeGate.EXTERNAL_EXAMPLE_LABEL);
+  }
+  if (mergeGate.shouldTagCoreVendorToolMisroute(pullFiles, ctx.labels)) {
+    auxiliary.push(mergeGate.CORE_VENDOR_TOOL_LABEL);
+  }
   const labelSet = [...all, ...auxiliary];
 
   const current = ctx.labels.filter((l) => l.startsWith(PIPELINE_PREFIX));
@@ -172,12 +199,14 @@ async function syncPipelineLabels(github, owner, repo, prNumber, core) {
 
   core?.info?.(`PR #${prNumber}: stage=${stage} blockers=[${blockers.join(', ')}]`);
 
+  // CI-fix requests are posted only by ci-failure-claude.yml, which uses the
+  // maintainer token. Label sync runs under the App token, whose comments
+  // claude.yml ignores: a request posted from here never reached Claude, yet
+  // its pending label blocked every real request for that PR.
   const ciNotGreen = (evalResult.reasons || []).some((r) =>
     r.toLowerCase().includes('ci not green')
   );
-  if (ciNotGreen || blockers.includes('pipeline/blocked:ci')) {
-    await ciFix.maybeTriggerCiFixClaude(github, owner, repo, prNumber, core);
-  } else {
+  if (!ciNotGreen && !blockers.includes('pipeline/blocked:ci')) {
     await ciFix.maybeClearCiFixLabel(
       github, owner, repo, prNumber, ctx.labels, ctx.headSha, core
     );
@@ -221,6 +250,12 @@ function isUpstreamHeadRepo(pr, owner, repo) {
 
 async function syncOpenPullRequests(github, owner, repo, options, core) {
   const { maxPrs = 20, dispatchMergeGate = true } = options || {};
+  const mergeGate = require('./merge-gate.js');
+  const remaining = await mergeGate.getCoreRateLimitRemaining(github);
+  if (remaining !== null && remaining < mergeGate.MIN_CORE_RATE_LIMIT_REMAINING) {
+    core?.warning?.(`Skip pipeline sync: rate limit low (${remaining} core remaining)`);
+    return 0;
+  }
   await ensurePipelineLabels(github, owner, repo, core);
   let prs;
   if (maxPrs <= 100) {

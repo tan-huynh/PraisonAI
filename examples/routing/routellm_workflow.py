@@ -7,8 +7,8 @@ Prerequisites:
 3. Start RouteLLM server:
    python -m routellm.openai_server \
      --routers mf \
-     --strong-model gpt-4o \
-     --weak-model gpt-4o-mini \
+     --strong-model gpt-6.1-terra \
+     --weak-model gpt-6-luna \
      --port 6060
 """
 
@@ -23,14 +23,14 @@ workflow = AgentFlow(
             name="Analyzer",
             role="Data analyst",
             goal="Analyze data and extract insights",
-            llm="router-mf-0.5",
+            model="router-mf-0.5",
             base_url=ROUTELLM_URL
         ),
         Agent(
             name="Reporter",
             role="Report writer",
             goal="Create clear reports from analysis",
-            llm="router-mf-0.5",
+            model="router-mf-0.5",
             base_url=ROUTELLM_URL
         )
     ]

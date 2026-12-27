@@ -91,6 +91,7 @@ def _get_store():
             return _store_instance
     from ..scheduler import get_default_store
     return get_default_store()
+get_store = _get_store  # public name for other PraisonAI packages (G-22); the private name stays
 
 # ── tools ────────────────────────────────────────────────────────────────────
 
@@ -118,6 +119,7 @@ def schedule_add(
         schedule: When to run. Accepted formats:
             - "hourly", "daily"
             - "*/30m", "*/6h", "*/10s"  (interval)
+            - "every 5 minutes", "every 2 days"  (interval)
             - "cron:0 7 * * *"          (cron expression)
             - "at:2026-03-01T09:00:00"  (one-shot ISO timestamp)
             - "in 20 minutes"           (relative one-shot)
@@ -130,8 +132,9 @@ def schedule_add(
         channel_id: Target chat/channel/group ID on the platform.
         agent_id: Which agent should execute this job. If empty, the
                   executor uses its default agent.
-        session_id: Optional session ID to preserve conversation context.
-                    If set, the agent will have access to prior chat history.
+        session_id: Optional session ID for delivery. Jobs created by this
+                    tool run in an isolated context. A trusted YAML or Python
+                    configuration can bind a main-session job to a conversation.
         accept_suggestion: If set, accept the suggestion with this ID
             after the job is successfully added.
         continuable: When True (default), a delivered result seeds a resumable
@@ -148,8 +151,9 @@ def schedule_add(
             default ``PRAISONAI_SCHEDULE_TIMEZONE`` is used, then UTC.
         once: When True the job is a one-shot — it is removed automatically
             after its single successful fire (maps to ``delete_after_run``).
-            Useful for ``at:`` / ``in ...`` reminders so a spent job does not
-            linger in listings.
+            A failed fire leaves it listed but disabled; a run lost to a crash
+            is recorded as ``abandoned`` and retried once. Useful for ``at:`` /
+            ``in ...`` reminders so a spent job does not linger in listings.
         max_runs: Optional run-count bound for a recurring schedule — fire at
             most this many times, then auto-remove (e.g. "remind me 3 times").
             ``0`` (default) means unbounded. Generalises ``once`` (``max_runs=1``).
@@ -175,6 +179,21 @@ def schedule_add(
 
         sched = parse_schedule(schedule, tz=tz or None)
 
+        if until:
+            # An unparseable ``until`` is treated as already elapsed at fire
+            # time (fail safe), so the job would be retired without ever
+            # running. Reject it here, where the caller can still fix it.
+            from datetime import datetime
+            from ..scheduler.due import localize_wall_clock
+
+            try:
+                end = datetime.fromisoformat(until)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid ISO 8601 timestamp for 'until': {until!r}"
+                ) from exc
+            localize_wall_clock(end, tz or None)  # names an unknown timezone itself
+
         delivery = None
         origin = None
         
@@ -182,12 +201,25 @@ def schedule_add(
             # Special handling for "origin" token - validate we have context
             if deliver == "origin":
                 if channel and channel_id:
+                    origin_account = None
+                    try:
+                        from ..session.context import get_session_context
+
+                        _ctx = get_session_context()
+                        if (
+                            getattr(_ctx, "account", "")
+                            and (not _ctx.platform or _ctx.platform.lower() == channel.lower())
+                        ):
+                            origin_account = _ctx.account
+                    except Exception:
+                        origin_account = None
                     # Store the current channel context as origin
                     origin = DeliveryTarget(
                         channel=channel,
                         channel_id=channel_id,
                         session_id=session_id or None,
                         continuable=continuable,
+                        account=origin_account,
                     )
                 else:
                     return (
@@ -246,6 +278,8 @@ def schedule_add(
         agent_note = f" agent={agent_id}" if agent_id else ""
         timezone_note = f" tz={tz}" if tz else ""
         confirmation = f"Schedule '{name}' added (id: {job.id}, {schedule}{timezone_note}{agent_note}{delivery_note})."
+        if session_id and delivery is None:
+            confirmation += " Note: session_id was ignored because the job has no delivery target."
 
         # ── Suggestion acceptance integration ─────────────────────
         if accept_suggestion:
@@ -432,7 +466,7 @@ def schedule_update(
         changed = []
         if schedule:
             from ..scheduler.parser import parse_schedule
-            job.schedule = parse_schedule(schedule, tz=tz or None)
+            job.schedule = parse_schedule(schedule, tz=tz or job.schedule.tz)
             # A new cadence must be evaluated fresh: a stale ``last_run_at``
             # from the previous schedule would make an ``at:`` one-shot look
             # already-fired (never runs) and would offset ``every``/``cron``

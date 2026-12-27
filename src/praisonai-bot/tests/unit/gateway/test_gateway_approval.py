@@ -31,12 +31,12 @@ def test_auth_rate_limiter():
 async def test_pairing_store():
     store = PairingStore()
     
-    # generate code
-    code = store.generate_code()
+    # generate code (codes are bound to the platform they were issued for)
+    code = store.generate_code(channel_type="test_channel")
     assert len(code) == 8
     
     # generate a few to fill store
-    code2 = store.generate_code()
+    code2 = store.generate_code(channel_type="test_channel")
     
     # simulate user verifying
     device_id = "dev_123"
@@ -95,6 +95,20 @@ async def test_exec_approval_manager():
     
     # No pending
     assert len(mgr.list_pending()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, "false", None])
+async def test_denial_with_allow_always_does_not_grant(approved):
+    mgr = ExecApprovalManager(durable=False)
+    req_id, future = await mgr.register(
+        tool_name="deploy", arguments={"target": "prod"}, risk_level="high", agent_name="ops"
+    )
+    mgr.resolve(req_id, Resolution(approved=approved, allow_always=True, reason="denied"))
+    decision = await future
+    assert decision.approved is False
+    assert decision.allow_always is False
+    assert mgr._is_always_allowed("deploy", {"target": "prod"}, "ops") is False
 
 @pytest.mark.asyncio
 async def test_gateway_approval_backend():

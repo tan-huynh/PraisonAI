@@ -248,10 +248,13 @@ class TestA2AJsonRpc:
             "messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}],
             "a2ui_part": {"messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}]},
         }
-        a2a.agent.chat = MagicMock(return_value="Surface ready.")
-        a2a.agent.chat_history = [
-            {"role": "tool", "content": json.dumps(a2ui_payload)},
-        ]
+        a2a.agent.chat_history = []
+
+        def chat(prompt):
+            a2a.agent.chat_history.append({"role": "tool", "content": json.dumps(a2ui_payload)})
+            return "Surface ready."
+
+        a2a.agent.chat = MagicMock(side_effect=chat)
 
         client = TestClient(app)
         response = client.post("/a2a", json={
@@ -369,7 +372,7 @@ class TestA2AJsonRpc:
         assert data["result"]["id"] == task_id
     
     def test_post_a2a_tasks_get_not_found(self):
-        """tasks/get with nonexistent id → -32000 Task not found."""
+        """tasks/get with nonexistent id → -32001 Task not found."""
         from fastapi.testclient import TestClient
         
         app, _ = _make_app()
@@ -385,10 +388,10 @@ class TestA2AJsonRpc:
         assert response.status_code == 200
         data = response.json()
         assert "error" in data
-        assert data["error"]["code"] == -32000
+        assert data["error"]["code"] == -32001
     
     def test_post_a2a_tasks_cancel(self):
-        """tasks/cancel → cancels existing task."""
+        """tasks/cancel on a completed task → -32002 TaskNotCancelable."""
         from fastapi.testclient import TestClient
         
         app, a2a = _make_app()
@@ -421,8 +424,14 @@ class TestA2AJsonRpc:
         
         assert cancel_resp.status_code == 200
         data = cancel_resp.json()
-        assert "result" in data
-        assert data["result"]["status"]["state"] == "cancelled"
+        assert data["error"]["code"] == -32002
+        
+        # The completed task keeps its terminal state
+        get_resp = client.post("/a2a", json={
+            "jsonrpc": "2.0", "method": "tasks/get", "id": "3",
+            "params": {"id": task_id},
+        })
+        assert get_resp.json()["result"]["status"]["state"] == "completed"
     
     def test_post_a2a_message_stream(self):
         """message/stream → returns SSE streaming response."""

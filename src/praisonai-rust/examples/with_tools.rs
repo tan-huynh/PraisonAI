@@ -1,6 +1,7 @@
 //! Agent with tools example
 //!
-//! Run with: cargo run --example with_tools
+//! Run with: cargo run -p praisonai --example with_tools
+//! With OPENAI_API_KEY set, the agent also answers a question with the tools.
 
 use praisonai::{tool, Agent, Tool};
 
@@ -34,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("tool-agent")
         .instructions("You are a helpful assistant with access to tools.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .tool(weather_tool)
         .tool(add_tool)
         .build()?;
@@ -48,7 +49,17 @@ async fn main() -> anyhow::Result<()> {
     let sum = add_numbers(5, 3).await;
     println!("Direct add call: {}", sum);
 
-    println!("\nTo test with LLM, set OPENAI_API_KEY and call agent.chat()");
+    if std::env::var("OPENAI_API_KEY").is_ok() {
+        let run = agent
+            .execute("What is the weather in Paris, and what is 19 + 23?")
+            .await?;
+        for call in &run.tool_calls {
+            println!("Called {} with {}", call.result.name, call.arguments);
+        }
+        println!("Answer: {}", run.content);
+    } else {
+        println!("\nSet OPENAI_API_KEY to let the agent use the tools");
+    }
 
     Ok(())
 }

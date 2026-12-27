@@ -4,6 +4,8 @@ Policy Engine for PraisonAI Agents.
 Manages and evaluates policies for execution control.
 """
 
+import sys
+
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any
 
@@ -62,6 +64,34 @@ class PolicyEngine:
         """
         self.config = config or PolicyConfig()
         self._policies: Dict[str, Policy] = {}
+        self._add_config_rules()
+    
+    def _add_config_rules(self):
+        """Enforce ``config.rules`` and, with ``learn=True``, the rules file."""
+        # Both rank below every policy added with ``add_policy``, so neither
+        # overrides a deny that the program configured. Saved "always allow"
+        # answers come last.
+        self._add_rules_policy("config_rules", self.config.rules, priority=1 - sys.maxsize)
+        if self.config.learn:
+            self._add_rules_policy(
+                "learned_rules", self.config.load_learned_rules(), priority=-sys.maxsize
+            )
+    
+    def _add_rules_policy(self, name: str, entries: Optional[List[Any]], priority: int = 0):
+        """Add *entries* (rule dicts or ``PolicyRule`` objects) as one policy."""
+        rules = []
+        for entry in entries or []:
+            # PolicyRule objects are kept as they are so ``condition`` survives.
+            if not isinstance(entry, PolicyRule):
+                # Without a resource a rule matches everything, so a misspelled
+                # key must not go unnoticed.
+                resource = entry.get("resource", entry.get("match"))
+                if not isinstance(resource, str) or not resource.strip():
+                    raise ValueError(f"{name}: rule needs a non-empty 'resource' or 'match': {entry!r}")
+                entry = Policy.from_dict({"name": name, "rules": [entry]}).rules[0]
+            rules.append(entry)
+        if rules:
+            self.add_policy(Policy(name=name, rules=rules, priority=priority))
     
     @property
     def policies(self) -> List[Policy]:
@@ -154,6 +184,8 @@ class PolicyEngine:
             return PolicyResult.deny(
                 "No policy matched and strict mode is enabled"
             )
+        if str(self.config.default_action).lower() == "deny":
+            return PolicyResult.deny("No policy matched; default action is deny")
         
         return PolicyResult.allow("No policy matched")
     
@@ -176,6 +208,38 @@ class PolicyEngine:
             f"tool:{tool_name}",
             {"tool_name": tool_name, "tool_input": tool_input or {}}
         )
+    
+    def check_server_tool(
+        self,
+        offered: str,
+        own: str,
+        tool_input: Optional[Dict[str, Any]] = None,
+        own_allows: bool = False
+    ) -> PolicyResult:
+        """
+        Check an MCP tool offered as ``<prefix>_<own>`` under both of its names.
+        
+        What denies either name denies the tool. A rule that covers both names
+        counts for *offered* only, as does an allow unless *own_allows*.
+        """
+        checks = [(name, self.check_tool(name, tool_input)) for name in (offered, own)]
+        allowed = [result for _, result in checks if result.allowed]
+        if len(allowed) != 1:
+            return checks[0][1]
+        name, denied = next(check for check in checks if not check[1].allowed)
+        if name == offered and not own_allows:
+            return denied
+        
+        def covers(rule, n):
+            return rule.matches(f"tool:{n}", {"tool_name": n, "tool_input": tool_input or {}})
+        
+        # The first rule about this name alone decides. Without one, a rule for
+        # both names or the default action denied it, which the allow outweighs.
+        other = own if name == offered else offered
+        rules = (r for policy in self.policies if policy.enabled for r in policy.rules)
+        rule = next((r for r in rules if covers(r, name) and not covers(r, other)), None)
+        result = rule.evaluate(f"tool:{name}", {"tool_name": name, "tool_input": tool_input or {}}) if rule else None
+        return allowed[0] if result is None or result.allowed else result
     
     def check_file(
         self,
@@ -241,7 +305,16 @@ class PolicyEngine:
         }
     
     def load_from_dict(self, data: Dict[str, Any]):
-        """Load policies from a dictionary."""
+        """Load policies from a dictionary.
+
+        ``default_action`` and ``strict_mode`` are read from the top level or
+        from a ``config`` block (the shape ``to_dict`` writes).
+        """
+        settings = {**data, **(data.get("config") or {})}
+        if "default_action" in settings:
+            self.config.default_action = settings["default_action"]
+        if "strict_mode" in settings:
+            self.config.strict_mode = bool(settings["strict_mode"])
         for policy_data in data.get("policies", []):
             policy = Policy.from_dict(policy_data)
             self.add_policy(policy)

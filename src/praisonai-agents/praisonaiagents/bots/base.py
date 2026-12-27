@@ -49,14 +49,22 @@ Example::
 
 from __future__ import annotations
 
+from ..errors import PraisonAIError
 import asyncio
+import contextlib
+import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from .protocols import PlatformCapabilities
+from .protocols import HealthResult, PlatformCapabilities, ProbeResult
+
+logger = logging.getLogger(__name__)
+
+_MAX_INLINE_RETRY_WAIT = 120.0
 
 __all__ = [
     "SendErrorKind",
@@ -71,7 +79,7 @@ __all__ = [
 ]
 
 
-class CapabilityContractError(RuntimeError):
+class CapabilityContractError(RuntimeError, PraisonAIError):
     """A declared ``supports_*`` capability has no backing implementation.
 
     Raised once, early — when an adapter is built/registered — so a
@@ -81,17 +89,16 @@ class CapabilityContractError(RuntimeError):
     """
 
 
-#: Maps each verifiable ``PlatformCapabilities`` flag to the adapter method that
-#: must be overridden (i.e. not left as the ``BasePlatformAdapter`` default) to
-#: back it. A flag set ``True`` with its backing method still inherited from the
-#: base is a broken promise and fails :func:`verify_capability_contract`.
+#: Maps each verifiable ``PlatformCapabilities`` flag to its adapter method.
+#: Setting a flag to ``True`` requires a callable implementation for that method
+#: beyond any ``BasePlatformAdapter`` default.
 #:
-#: Only flags whose backing is a concrete, default-implemented base method are
-#: listed here; purely informational descriptors (e.g.
-#: ``supports_idempotency_token``) carry no method obligation and are omitted.
+#: Purely informational descriptors (e.g. ``supports_idempotency_token``) carry
+#: no method obligation.
 CAPABILITY_BACKING: Dict[str, str] = {
     "supports_edit": "edit_message",
     "supports_delete": "delete_message",
+    "supports_reactions": "add_reaction",
 }
 
 
@@ -469,6 +476,12 @@ class BasePlatformAdapter(ABC):
     typing heartbeat, edit/delete fallbacks, formatting). Override any default
     only when the platform can do better.
 
+    The base also satisfies the runtime surface ``Bot``/``BotOS`` drive
+    (``start`` / ``stop`` / ``send_message`` / ``probe`` / ``health``) with
+    defaults built on those primitives, so a minimal subclass runs under the
+    gateway as-is. ``Bot`` builds adapters with ``token=`` / ``agent=`` /
+    ``config=`` keyword arguments, so a subclass ``__init__`` should accept them.
+
     Declare platform features by setting the class attribute
     :attr:`capabilities` to a :class:`PlatformCapabilities` instance. The
     default delivery path reads capabilities via ``getattr`` so it degrades
@@ -482,7 +495,6 @@ class BasePlatformAdapter(ABC):
     max_retries: int = 3
     #: Base backoff (seconds) for exponential retry when no ``retry_after``.
     retry_base_delay: float = 0.5
-
     # ------------------------------------------------------------------ #
     # Required contract — subclasses MUST implement these four primitives. #
     # ------------------------------------------------------------------ #
@@ -550,19 +562,109 @@ class BasePlatformAdapter(ABC):
         ``start`` should run its inbound source (poll/listen/socket) and only
         return when the channel is stopped cleanly, raising on an unexpected
         drop so the supervisor can reconnect with backoff. Concrete adapters
-        override this with their platform run loop.
+        with a blocking platform loop override this.
+
+        Default: :meth:`connect` (passing ``is_reconnect`` on supervised
+        restarts), raise if it fails so the supervisor backs off, then hold
+        until :meth:`stop` — suitable for push/callback transports whose
+        ``connect`` registers their inbound listener.
         """
-        raise NotImplementedError(
-            "adapter must implement start() to run its inbound loop"
-        )
+        is_reconnect = getattr(self, "_base_started_at", None) is not None
+        # Created before connecting so a stop() racing connect() is not lost.
+        stop_event = self._base_stop_event = asyncio.Event()
+        # Until connect() returns, a stop()'s disconnect may precede the
+        # connection, so teardown is still owed.
+        stopped_early = True
+        try:
+            if not await self.connect(is_reconnect=is_reconnect):
+                raise ConnectionError(f"{type(self).__name__}.connect() failed")
+            stopped_early = stop_event.is_set()
+            self._base_started_at = time.time()
+            self._base_connected = True
+            await stop_event.wait()
+        finally:
+            self._base_connected = False
+            # Cancelled by the supervisor, failed, or stopped mid-connect:
+            # stop() did not (effectively) disconnect, so do it here.
+            if stopped_early or not stop_event.is_set():
+                stop_event.set()
+                with contextlib.suppress(Exception):
+                    await self.disconnect()
 
     async def stop(self) -> None:
         """Signal the inbound loop to stop and tear down the connection.
 
-        Default delegates to :meth:`disconnect`. Adapters with an explicit
-        stop event override this to unblock their run loop first.
+        Default releases the default :meth:`start` wait, then delegates to
+        :meth:`disconnect`. Adapters with their own run loop override this to
+        unblock it first.
         """
+        event = getattr(self, "_base_stop_event", None)
+        if event is not None:
+            event.set()
         await self.disconnect()
+
+    def _base_running(self) -> bool:
+        return getattr(self, "_base_connected", False)
+
+    async def send_message(
+        self,
+        channel_id: Any,
+        content: Union[str, Dict[str, Any]],
+        reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> SendResult:
+        """Runtime send entry point (``Bot.send_message``).
+
+        Default routes through :meth:`deliver` so formatting, chunking, typing
+        and retry apply; ``thread_id`` is forwarded in ``metadata``.
+        """
+        return await self.deliver(
+            channel_id,
+            content,
+            reply_to=reply_to,
+            metadata={"thread_id": thread_id} if thread_id else None,
+        )
+
+    async def probe(self) -> ProbeResult:
+        """Check connectivity/credentials without processing messages.
+
+        Default: ok while the default :meth:`start` is running; otherwise a
+        :meth:`connect` / :meth:`disconnect` round-trip.
+        """
+        platform = getattr(self, "platform_name", "") or ""
+        if self._base_running():
+            return ProbeResult(ok=True, platform=platform)
+        t0 = time.monotonic()
+        error: Optional[str] = None
+        try:
+            ok = bool(await self.connect())
+            if not ok:
+                error = "connect() returned False"
+        except Exception as exc:
+            ok, error = False, str(exc)
+        finally:
+            # Also on failure/cancellation (preflight timeout), so a partially
+            # opened client or listener is released.
+            with contextlib.suppress(Exception):
+                await self.disconnect()
+        return ProbeResult(
+            ok=ok,
+            platform=platform,
+            elapsed_ms=(time.monotonic() - t0) * 1000,
+            error=error,
+        )
+
+    async def health(self) -> HealthResult:
+        """Report health. Default reflects the default run state and uptime."""
+        running = self._base_running()
+        started = getattr(self, "_base_started_at", None)
+        return HealthResult(
+            ok=running,
+            platform=getattr(self, "platform_name", "") or "",
+            is_running=running,
+            uptime_seconds=(time.time() - started) if running and started else None,
+            error=None if running else "not running",
+        )
 
     # ------------------------------------------------------------------ #
     # Identity canonicalization seam.                                     #
@@ -750,7 +852,10 @@ class BasePlatformAdapter(ABC):
             try:
                 await self.send_typing(chat_id)
             except Exception:
-                pass
+                logger.debug(
+                    "Typing indicator failed for chat %s; delivering anyway",
+                    chat_id, exc_info=True,
+                )
 
         if isinstance(content, str):
             formatted = self.format_message(content)
@@ -822,7 +927,12 @@ class BasePlatformAdapter(ABC):
             if attempt < attempts - 1:
                 delay = result.retry_after
                 if delay is None:
-                    delay = self.retry_base_delay * (2 ** attempt)
+                    delay = min(self.retry_base_delay * (2 ** attempt), _MAX_INLINE_RETRY_WAIT)
+                elif delay > _MAX_INLINE_RETRY_WAIT:
+                    # Platform asked for a longer wait than we hold a delivery
+                    # coroutine for: hand back the retryable result (carrying
+                    # ``retry_after``) so the caller can defer it.
+                    return result
                 if delay and delay > 0:
                     await asyncio.sleep(delay)
         return last

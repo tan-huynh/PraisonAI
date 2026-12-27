@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Dict, Any, Optional
 from ..approval import require_approval
-from .subagent_tool import create_subagent_tool
+from .subagent_tool import _get_parent_session_id, create_subagent_tool
 
 logger = logging.getLogger(__name__)
 
@@ -62,21 +62,25 @@ class DelegationTools:
             # blocking past the documented deadline. A non-positive timeout
             # means "no bound".
             if timeout and timeout > 0:
-                import concurrent.futures
+                # Daemon worker: a ThreadPoolExecutor worker is joined at
+                # interpreter exit, so a hung delegate would keep the process alive.
+                from ..agent.tool_execution import _active_turn_cancel
+                from .call_executor import ToolTimeoutError, _run_with_timeout
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(
-                        spawn, task=task_description, agent_name=agent_type
+                parent = (_active_turn_cancel.get() or (None,))[0]
+                session_id = _get_parent_session_id(parent) or ""
+                try:
+                    result = _run_with_timeout(
+                        lambda: spawn(task=task_description, agent_name=agent_type, session_id=session_id),
+                        timeout,
                     )
-                    try:
-                        result = future.result(timeout=timeout)
-                    except concurrent.futures.TimeoutError:
-                        return json.dumps({
-                            "success": False,
-                            "task_description": task_description,
-                            "agent_type": agent_type,
-                            "error": f"Delegated task timed out after {timeout}s",
-                        }, indent=2)
+                except ToolTimeoutError:
+                    return json.dumps({
+                        "success": False,
+                        "task_description": task_description,
+                        "agent_type": agent_type,
+                        "error": f"Delegated task timed out after {timeout}s",
+                    }, indent=2)
             else:
                 result = spawn(task=task_description, agent_name=agent_type)
 

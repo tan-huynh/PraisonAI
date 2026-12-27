@@ -6,7 +6,7 @@ capturing and retrieving learned information.
 """
 
 from typing import Any, Dict, List, Optional
-import logging
+from praisonaiagents._logging import get_logger
 
 from ...config.feature_configs import LearnConfig, LearnScope, LearnBackend
 from .stores import (
@@ -20,6 +20,8 @@ from .stores import (
     LearnEntry,
 )
 from ...llm.model_providers import default_auxiliary_model
+
+logger = get_logger(__name__)
 
 
 class LearnManager:
@@ -82,7 +84,7 @@ class LearnManager:
         # Resolve backend from config
         self._backend = self._create_backend()
         if self._backend is not None:
-            logging.info(
+            logger.info(
                 f"LearnManager using {self.config.backend} backend"
             )
         
@@ -192,7 +194,7 @@ class LearnManager:
                     db_path = db_path[len("sqlite:///"):]
                 return SQLiteBackend(db_path=db_path, table_name="learn_store")
             except Exception as e:
-                logging.warning(f"Failed to create SQLite backend: {e}. Falling back to FILE.")
+                logger.warning(f"Failed to create SQLite backend: {e}. Falling back to FILE.")
                 return None
         
         if backend_str == "redis":
@@ -201,7 +203,7 @@ class LearnManager:
                 url = self.config.db_url or "redis://localhost:6379"
                 return RedisBackend(url=url, prefix="praison:learn:")
             except Exception as e:
-                logging.warning(f"Failed to create Redis backend: {e}. Falling back to FILE.")
+                logger.warning(f"Failed to create Redis backend: {e}. Falling back to FILE.")
                 return None
         
         if backend_str == "mongodb":
@@ -210,10 +212,10 @@ class LearnManager:
                 url = self.config.db_url or "mongodb://localhost:27017/"
                 return MongoDBBackend(url=url, collection="praison_learn")
             except Exception as e:
-                logging.warning(f"Failed to create MongoDB backend: {e}. Falling back to FILE.")
+                logger.warning(f"Failed to create MongoDB backend: {e}. Falling back to FILE.")
                 return None
         
-        logging.warning(f"Unknown learn backend '{backend_str}'. Falling back to FILE.")
+        logger.warning(f"Unknown learn backend '{backend_str}'. Falling back to FILE.")
         return None
     
     def _get_store_path(self, store_name: str) -> Optional[str]:
@@ -346,7 +348,7 @@ class LearnManager:
                 try:
                     pruned[store_name] = prune_fn()
                 except Exception as e:
-                    logging.warning(f"Failed to prune store '{store_name}': {e}")
+                    logger.warning(f"Failed to prune store '{store_name}': {e}")
                     pruned[store_name] = 0
         return pruned
     
@@ -508,7 +510,7 @@ class LearnManager:
         
         Args:
             messages: Conversation messages (list of {"role": ..., "content": ...})
-            llm: Optional LLM model to use for extraction (defaults to gpt-4o-mini)
+            llm: Optional LLM model to use for extraction (defaults to gpt-6-luna)
             
         Returns:
             Dictionary with extracted learnings:
@@ -554,14 +556,16 @@ Return empty arrays if nothing is found for a category."""
         try:
             # Lazy import to avoid circular dependency
             from ...llm import LLM
+            from ...llm._model_middleware import adopt
             import json
             
             model = default_auxiliary_model(llm)
             llm_instance = LLM(model=model)
-            response = llm_instance.get_response(
-                prompt=extraction_prompt,
-                output_json=True,
-            )
+            with adopt(llm_instance):
+                response = llm_instance.get_response(
+                    prompt=extraction_prompt,
+                    output_json=True,
+                )
             
             # Parse response - handle both string and dict responses
             if isinstance(response, str):
@@ -604,8 +608,7 @@ Return empty arrays if nothing is found for a category."""
             }
             
         except Exception as e:
-            import logging
-            logging.warning(f"Failed to extract learnings: {e}")
+            logger.warning(f"Failed to extract learnings: {e}")
             return {"persona": [], "insights": [], "patterns": [], "improvements": [], "stored": {}, "error": str(e)}
     
     async def aprocess_conversation(
@@ -712,6 +715,5 @@ Return empty arrays if nothing is found for a category."""
             }
             
         except Exception as e:
-            import logging
-            logging.warning(f"Failed to extract learnings: {e}")
+            logger.warning(f"Failed to extract learnings: {e}")
             return {"persona": [], "insights": [], "patterns": [], "improvements": [], "stored": {}, "error": str(e)}

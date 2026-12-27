@@ -130,6 +130,7 @@ class MetricsHandler(FlagHandler):
         
         # Try to get from litellm's success callback data
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             # Check if there's accumulated usage data
             if hasattr(litellm, '_thread_context') and litellm._thread_context:
@@ -148,7 +149,7 @@ class MetricsHandler(FlagHandler):
         try:
             from litellm import completion_cost
             if metrics.get('prompt_tokens') and metrics.get('completion_tokens'):
-                model = metrics.get('model', 'gpt-4o-mini')
+                model = metrics.get('model', 'gpt-6-luna')
                 try:
                     metrics['cost'] = completion_cost(
                         model=model,

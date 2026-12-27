@@ -18,12 +18,12 @@ safely.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import threading
 from typing import List, Optional
 
 from .._logging import get_logger
+from ..storage.sqlite import dump_json, open_run_db
 from .job_manager import JobInfo, JobStatus
 
 logger = get_logger(__name__)
@@ -46,16 +46,6 @@ CREATE INDEX IF NOT EXISTS idx_background_jobs_status ON background_jobs(status)
 """
 
 
-def _dumps(value: object) -> Optional[str]:
-    """Serialise a value to JSON, never failing on non-JSON-native types."""
-    if value is None:
-        return None
-    try:
-        return json.dumps(value)
-    except (TypeError, ValueError):
-        return json.dumps(value, default=str)
-
-
 class SqliteBackgroundJobStore:
     """Durable, restart-safe background job store backed by SQLite.
 
@@ -65,35 +55,9 @@ class SqliteBackgroundJobStore:
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            from ..paths import get_runs_dir
-
-            runs_dir = get_runs_dir()
-            os.makedirs(runs_dir, exist_ok=True)
-            db_path = str(runs_dir / "background_jobs.db")
-        elif db_path != ":memory:":
-            parent = os.path.dirname(db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-
-        self._db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, isolation_level=None
-        )
-        self._conn.row_factory = sqlite3.Row
+        self._db_path, self._conn = open_run_db(db_path, "background_jobs.db")
         with self._lock:
-            # Wait (instead of failing fast) when another process/connection
-            # holds a write lock; overlapping gateway processes share one file.
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            # WAL lets readers and a writer proceed concurrently and improves
-            # crash durability. Skip for in-memory DBs where it is a no-op.
-            if db_path != ":memory:":
-                try:
-                    self._conn.execute("PRAGMA journal_mode = WAL")
-                    self._conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:  # pragma: no cover - defensive
-                    pass
             self._conn.executescript(_SCHEMA)
 
     # ── public API (BackgroundJobStore) ───────────────────────────────
@@ -109,6 +73,7 @@ class SqliteBackgroundJobStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     status=excluded.status,
+                    created_at=excluded.created_at,
                     started_at=excluded.started_at,
                     completed_at=excluded.completed_at,
                     result=excluded.result,
@@ -122,9 +87,9 @@ class SqliteBackgroundJobStore:
                     job.created_at,
                     job.started_at,
                     job.completed_at,
-                    _dumps(job.result),
+                    dump_json(job.result) if job.result is not None else None,
                     job.error,
-                    _dumps(job.origin) if job.origin else None,
+                    dump_json(job.origin) if job.origin else None,
                     1 if job.delivered else 0,
                 ),
             )
@@ -141,24 +106,48 @@ class SqliteBackgroundJobStore:
         """Return jobs needing reconciliation after a restart.
 
         Jobs left ``PENDING``/``RUNNING`` (orphaned by a crash) and jobs
-        ``COMPLETED`` with an ``origin`` that were never ``delivered``. Returned
-        oldest-first for deterministic replay.
+        ``COMPLETED`` or ``LOST`` with an ``origin`` that were never
+        ``delivered``. Returned oldest-first for deterministic replay.
         """
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM background_jobs
                 WHERE status IN (?, ?)
-                   OR (status = ? AND delivered = 0 AND origin IS NOT NULL)
+                   OR (status IN (?, ?) AND delivered = 0 AND origin IS NOT NULL)
                 ORDER BY created_at ASC
                 """,
                 (
                     JobStatus.PENDING.value,
                     JobStatus.RUNNING.value,
                     JobStatus.COMPLETED.value,
+                    JobStatus.LOST.value,
                 ),
             ).fetchall()
         return [self._row_to_job(r) for r in rows]
+
+    def delete_older_than(self, ts: float) -> int:
+        """Delete terminal jobs completed before ``ts``; return rows removed.
+
+        Completed jobs with an undelivered ``origin`` are kept so restart
+        reconciliation can still re-deliver them.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                DELETE FROM background_jobs
+                WHERE completed_at IS NOT NULL AND completed_at < ?
+                  AND status NOT IN (?, ?)
+                  AND NOT (status = ? AND delivered = 0 AND origin IS NOT NULL)
+                """,
+                (
+                    ts,
+                    JobStatus.PENDING.value,
+                    JobStatus.RUNNING.value,
+                    JobStatus.COMPLETED.value,
+                ),
+            )
+        return cur.rowcount
 
     def close(self) -> None:
         """Close the underlying database connection."""
@@ -166,7 +155,10 @@ class SqliteBackgroundJobStore:
             try:
                 self._conn.close()
             except Exception:  # pragma: no cover - defensive
-                pass
+                logger.debug(
+                    "Could not close background job store %s", self._db_path,
+                    exc_info=True,
+                )
 
     # ── helpers ───────────────────────────────────────────────────────
 

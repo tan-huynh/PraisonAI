@@ -1,7 +1,11 @@
 //! Sandbox Module for PraisonAI Rust SDK
 //!
-//! Defines protocols and types for sandbox implementations that enable
-//! safe code execution in isolated environments.
+//! Defines the protocol and types for sandbox implementations.
+//!
+//! **This crate contains no sandbox.** Nothing here runs or isolates code, and
+//! no limit is enforced until a [`SandboxProtocol`] implementation does so. In
+//! particular, `SandboxConfig::subprocess()` only names a kind of sandbox. Code
+//! that needs isolation must refuse to run when it has no implementation.
 //!
 //! # Example
 //!
@@ -15,10 +19,10 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::values::{current_timestamp, to_map};
 
 /// Status of a sandbox execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,15 +44,7 @@ impl Default for SandboxStatus {
 
 impl std::fmt::Display for SandboxStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Timeout => "timeout",
-            Self::Killed => "killed",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
 }
 
@@ -166,24 +162,8 @@ impl ResourceLimits {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("memory_mb".to_string(), serde_json::json!(self.memory_mb));
-        map.insert("cpu_percent".to_string(), serde_json::json!(self.cpu_percent));
-        map.insert("timeout_seconds".to_string(), serde_json::json!(self.timeout_seconds));
-        map.insert("max_processes".to_string(), serde_json::json!(self.max_processes));
-        map.insert("max_open_files".to_string(), serde_json::json!(self.max_open_files));
-        map.insert("network_enabled".to_string(), serde_json::json!(self.network_enabled));
-        map.insert("disk_write_mb".to_string(), serde_json::json!(self.disk_write_mb));
-        map
+        to_map(self)
     }
-}
-
-/// Get current timestamp in seconds since UNIX epoch.
-fn current_timestamp() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 /// Result of a sandbox execution.
@@ -291,23 +271,12 @@ impl SandboxResult {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("execution_id".to_string(), serde_json::json!(self.execution_id));
-        map.insert("status".to_string(), serde_json::json!(self.status.to_string()));
-        map.insert("exit_code".to_string(), serde_json::json!(self.exit_code));
-        map.insert("stdout".to_string(), serde_json::json!(self.stdout));
-        map.insert("stderr".to_string(), serde_json::json!(self.stderr));
-        map.insert("duration_seconds".to_string(), serde_json::json!(self.duration_seconds));
-        map.insert("started_at".to_string(), serde_json::json!(self.started_at));
-        map.insert("completed_at".to_string(), serde_json::json!(self.completed_at));
-        map.insert("error".to_string(), serde_json::json!(self.error));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map
+        to_map(self)
     }
 }
 
-/// Configuration for a sandbox.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for a sandbox. `Debug` hides the values in `env`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     /// Sandbox type (docker, subprocess, etc.)
     pub sandbox_type: String,
@@ -321,6 +290,19 @@ pub struct SandboxConfig {
     pub limits: ResourceLimits,
     /// Whether to auto-cleanup after execution
     pub auto_cleanup: bool,
+}
+
+impl std::fmt::Debug for SandboxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxConfig")
+            .field("sandbox_type", &self.sandbox_type)
+            .field("image", &self.image)
+            .field("working_dir", &self.working_dir)
+            .field("env (names only)", &self.env.keys().collect::<Vec<_>>())
+            .field("limits", &self.limits)
+            .field("auto_cleanup", &self.auto_cleanup)
+            .finish()
+    }
 }
 
 impl Default for SandboxConfig {
@@ -386,9 +368,16 @@ impl SandboxConfig {
 
 /// Protocol for sandbox implementations.
 ///
-/// Sandboxes provide isolated environments for safe code execution.
 /// Implementations can use Docker, subprocess isolation, or other
-/// containerization technologies.
+/// containerization technologies. They must fail closed:
+///
+/// - Return an error if a requested limit or isolation cannot be enforced,
+///   instead of running without it.
+/// - Pass only the given `env` to the code, never the host's environment.
+/// - Resolve paths (`..`, symbolic links) before checking that they are inside
+///   the sandbox.
+/// - Treat `command` as a full shell script. Matching its text against a list
+///   of allowed or denied commands is not a security boundary.
 #[async_trait]
 pub trait SandboxProtocol: Send + Sync {
     /// Whether the sandbox backend is available.

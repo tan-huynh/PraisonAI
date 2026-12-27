@@ -26,9 +26,13 @@ attribute is found in ``__dict__`` first) and the sandbox's ``getattr`` guard
 therefore keep all state in a closure that is unreachable from any attribute.
 """
 
+import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Protocol, runtime_checkable
 
+from .path_safety import read_filter_scope
 from .registry import ToolRegistry, get_registry
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -154,6 +158,11 @@ def _bind_kwargs(callable_tool: Callable[..., Any], args: tuple, kwargs: Dict[st
         signature = inspect.signature(callable_tool)
         bound = signature.bind_partial(*args, **kwargs)
         bound_args = dict(bound.arguments)
+        for p in signature.parameters.values():
+            if p.kind is p.VAR_KEYWORD:  # ``run(**kwargs)``: each under its own name
+                extra = bound_args.pop(p.name, {})
+                # ``def f(action, /, **kwargs)`` takes an ``action=`` as well, but runs the first.
+                bound_args.update((k, v) for k, v in extra.items() if k not in bound_args)
     except (TypeError, ValueError):
         for index, value in enumerate(args):
             bound_args.setdefault(f"arg{index}", value)
@@ -197,6 +206,7 @@ def _run_policy_hook(
     return rewritten
 
 
+@read_filter_scope(None)  # a policy hook may set the filter for this call
 def _invoke_with_approval(
     name: str,
     tool: Any,
@@ -225,6 +235,8 @@ def _invoke_with_approval(
     so an approval rewrite cannot smuggle a call past an argument-scoped policy.
     """
     from ..approval import (
+        _call_with_edits,
+        _call_with_names,
         is_approval_required,
         is_yaml_approved,
         is_env_auto_approve,
@@ -235,22 +247,18 @@ def _invoke_with_approval(
 
     # Bind positional args to parameter names once so the policy hook and the
     # approval backend share the same keyword view the direct path uses. When a
-    # hook rewrites the args we dispatch by keyword from that view (positional
-    # ``args`` is then dropped to avoid a double-bind of the same parameter).
+    # hook rewrites the args we dispatch from that view.
     effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
-    use_kwargs_only = False
 
     if policy_hook is not None:
+        from ..agent.tool_execution import _is_same
+
         rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
-        # Only switch to keyword-only redispatch when the hook *actually*
-        # changed the arguments. Compare by value (not identity): the hook is
-        # handed a copy, so an allow-with-no-rewrite still returns a distinct
-        # object whose contents equal ``effective_kwargs``. Forcing keyword-only
-        # dispatch on an unchanged call would rebind a positional argument to a
-        # decorated tool's ``*args``/``**kwargs`` parameter names and break it.
-        if rewritten != effective_kwargs:
+        # Compare by value (not identity): the hook is handed a copy, so an
+        # allow-with-no-rewrite still returns a distinct, equal object.
+        if not _is_same(dict(rewritten), effective_kwargs):
             effective_kwargs = dict(rewritten)
-            use_kwargs_only = True
+            args, kwargs = _call_with_names(callable_tool, effective_kwargs, len(args), flat=True)
 
     # Note: unlike the regular agent path we deliberately do NOT honour the
     # per-session ``is_already_approved`` sticky flag, nor do we call
@@ -264,6 +272,7 @@ def _invoke_with_approval(
     )
 
     if needs_gate:
+        from ..agent.tool_execution import _active_turn_cancel
         from ..utils.async_bridge import (
             is_async_context,
             run_coroutine_from_any_context,
@@ -278,35 +287,25 @@ def _invoke_with_approval(
         decision = run_coroutine_from_any_context(
             request_approval(name, dict(effective_kwargs))
         )
-        if not decision.approved:
+        if decision.approved is not True:
             raise PermissionError(
                 f"Execution of {name} denied: {decision.reason}"
             )
-        if decision.modified_args:
-            effective_kwargs.update(decision.modified_args)
-            use_kwargs_only = True
+        turn = _active_turn_cancel.get()
+        if turn is not None and turn[0]._turn_is_over():  # stopped while the question was open
+            raise PermissionError(turn[0]._tool_not_started(name)["error"])
+        if decision.modified_args or getattr(decision, "removed_args", None):
+            args, kwargs = _call_with_edits(callable_tool, args, kwargs, decision, name, flat=True)
             # Re-authorise: an approval backend may have rewritten the args into
             # a call an argument-scoped policy/guardrail prohibits. The earlier
             # gate only saw the original args, so re-run the hook on the final
             # ones before dispatch — exactly as the direct path does.
             if policy_hook is not None:
-                effective_kwargs = dict(
-                    _run_policy_hook(policy_hook, name, dict(effective_kwargs))
-                )
+                effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
+                rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
+                if not _is_same(dict(rewritten), effective_kwargs):
+                    args, kwargs = _call_with_names(callable_tool, dict(rewritten), len(args), flat=True)
 
-    if use_kwargs_only:
-        # The args were rewritten (by a guardrail and/or the approval backend).
-        # Prefer re-binding through the signature so a rewritten VAR_POSITIONAL /
-        # VAR_KEYWORD parameter maps back to real positional/keyword args; fall
-        # back to a plain keyword call when the signature is unavailable.
-        try:
-            import inspect
-
-            signature = inspect.signature(callable_tool)
-            rebound = signature.bind_partial(**effective_kwargs)
-            return _call_and_resolve(callable_tool, rebound.args, rebound.kwargs)
-        except (TypeError, ValueError):
-            return _call_and_resolve(callable_tool, (), effective_kwargs)
     return _call_and_resolve(callable_tool, args, kwargs)
 
 
@@ -538,11 +537,18 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
+    from ..agent.tool_execution import _active_turn_cancel
+    from ..utils.turn_limit import run_deadline
+    from .url_safety import keep_egress_policy
+
+    turn, deadline = _active_turn_cancel.get(), run_deadline.get()
     outcome: Dict[str, Any] = {}
     captured_stdout: list = []
     policy_error: list = []
 
     def _drive():
+        _active_turn_cancel.set(turn)  # so that no tool starts once the turn is over
+        run_deadline.set(deadline)
         # Reads the child's stdout and services tool-call requests. Runs in its
         # own thread so the parent can enforce the wall-clock timeout by killing
         # the child. Do NOT use process.communicate() here: it would consume the
@@ -576,9 +582,11 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
                 else:
                     captured_stdout.append(line)
         except Exception:  # pragma: no cover - defensive
-            pass
+            logger.debug("Isolated code bridge stopped reading child output "
+                         "early", exc_info=True)
 
-    driver = threading.Thread(target=_drive, daemon=True)
+    # Tool calls run on this thread, under the caller's egress policy and turn limit.
+    driver = threading.Thread(target=keep_egress_policy(_drive), daemon=True)
     driver.start()
     driver.join(timeout=timeout)
     if driver.is_alive():
@@ -588,13 +596,15 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
             process.stdout.close()
             process.stdin.close()
         except Exception:
-            pass
+            logger.debug("Could not close pipes of timed-out isolated child",
+                         exc_info=True)
         # Reap the killed child so repeated timeouts cannot leak zombie
         # processes on POSIX until an external reaper collects them.
         try:
             process.wait(timeout=1)
         except Exception:
-            pass
+            logger.debug("Timed-out isolated child %s was not reaped",
+                         process.pid, exc_info=True)
         return {
             "result": None,
             "stdout": "",
@@ -815,3 +825,8 @@ def build_tool_namespace(
             # calling it would raise NameError at runtime anyway.
             continue
     return namespace
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+CodeToolBridgeProtocol = CodeToolBridge

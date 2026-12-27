@@ -13,6 +13,7 @@ Key fixes:
 - Proper app.invalidate() for UI refresh
 """
 
+import contextvars
 import logging
 import os
 import shlex
@@ -30,9 +31,75 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 _debug_initialized = False
+_active_stream_turn = contextvars.ContextVar("praisonai_tui_stream_turn", default=None)
 
 # Sentinel marking a failed registry build so it is not retried every command.
 _REGISTRY_FAILED = object()
+_UNSET = object()
+
+# Default split-pane TUI chords keyed by action id. A ``keybindings`` config
+# section overrides them: a prompt_toolkit key ("c-k"), a list for a multi-key
+# chord (["escape", "p"]), or null/"" to unbind. Unknown ids are ignored.
+DEFAULT_KEYBINDINGS = {
+    "submit": "enter",
+    "interrupt": "c-c",
+    "exit_if_empty": "c-d",
+    "quit": "c-q",
+    "scroll_page_up": "pageup",
+    "scroll_page_down": "pagedown",
+    "scroll_up": "c-up",
+    "scroll_down": "c-down",
+    "scroll_top": "home",
+    "scroll_bottom": "end",
+    "command_palette": "f2",
+}
+
+
+def resolve_keybindings(overrides=None):
+    """Overlay user ``keybindings`` on the defaults as ``{action: keys}``.
+
+    Never raises: malformed sections, unknown actions and bad values are
+    logged and skipped so startup always succeeds.
+    """
+    result = {action: (chord,) for action, chord in DEFAULT_KEYBINDINGS.items()}
+    if overrides is None:
+        return result
+    if not isinstance(overrides, dict):
+        logger.warning("Ignoring 'keybindings' config: expected a mapping")
+        return result
+    for action, chord in overrides.items():
+        if action not in result:
+            logger.warning("Ignoring unknown keybinding action %r", action)
+            continue
+        if chord is None or chord == "" or chord == []:
+            del result[action]
+            continue
+        keys = (chord,) if isinstance(chord, str) else chord
+        if not isinstance(keys, (list, tuple)) or not all(
+            isinstance(k, str) and k for k in keys
+        ):
+            logger.warning("Ignoring invalid keybinding for %r: %r", action, chord)
+            continue
+        result[action] = tuple(keys)
+    return result
+
+
+def _fuzzy_match(query: str, name: str) -> bool:
+    """True when ``query`` characters appear in order within ``name``."""
+    it = iter(name.lower())
+    return all(ch in it for ch in query.lower())
+
+
+def _definitions_fingerprint(workspace=None):
+    """Fingerprint of rules/definition files, or ``None`` when unavailable."""
+    try:
+        from praisonai_code.cli.features.custom_definitions import (
+            definitions_fingerprint,
+        )
+
+        return definitions_fingerprint(workspace)
+    except Exception:  # pragma: no cover - defensive
+        return None
 
 def _init_debug_logging():
     """Initialize debug logging to file. Only called when debug mode is enabled."""
@@ -81,7 +148,7 @@ class ReviewDiffError(RuntimeError):
 @dataclass
 class AsyncTUIConfig:
     """Configuration for the Async TUI application."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     show_logo: bool = True
     show_status_bar: bool = True
     session_id: Optional[str] = None
@@ -94,6 +161,7 @@ class AsyncTUIConfig:
     debug: bool = False  # Enable debug logging to file (~/.praisonai/async_tui_debug.log)
     no_rules: bool = False  # Disable auto-injection of project instruction files
     plan_mode: bool = False  # Read-only PLAN mode: deny writes/edits/shell until confirmed
+    show_cost: bool = True  # Show running session cost in the status bar (hide for shared screens)
     enable_acp: bool = True  # Load ACP tools + start the ACP runtime (disable via --no-acp)
     enable_lsp: bool = True  # Load LSP tools + start the LSP runtime (disable via --no-lsp)
     # Consolidated Agent capability params threaded from `chat`/`code` CLI flags
@@ -117,6 +185,7 @@ class AsyncTUIConfig:
     # default interactive tools load unchanged.
     tools: Optional[Any] = None
     toolset: Optional[Any] = None
+    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
 
 
 # ============================================================================
@@ -367,10 +436,12 @@ class AsyncTUI:
         self._running = False
         self._agent = None
         self._review_agent = None  # Cached read-only agent for review commands
+        self._definitions_fingerprint = _definitions_fingerprint(self.config.workspace)
         self._interrupt_controller = None  # Cooperative cancellation for in-flight turns
         self._interrupt_worker = None  # Tracks an in-flight/abandoned turn worker
         self._processing = False
         self._status_text = ""
+        self._usage_status = ""  # Cached context/cost readout for the status bar
         self._last_error: Optional[Exception] = None
         self._app = None
         self._output_buffer = None
@@ -387,8 +458,6 @@ class AsyncTUI:
         # wired to that session's store + prior turns for real conversational
         # continuity — not just display-only scrollback (Issue #4910).
         self._resume_session_id: Optional[str] = None
-        self._total_tokens = 0
-        self._total_cost = 0.0
         self._workspace_files: List[str] = []  # Files in workspace for @ completion
         self._runtime = None  # InteractiveRuntime for ACP/LSP
         self._runtime_started = False
@@ -545,33 +614,31 @@ class AsyncTUI:
             self.messages.append(ChatMessage(role="system", content="Failed to revert."))
 
     def _process_file_mentions(self, prompt: str) -> str:
-        """Process @file mentions and include file contents."""
+        """Process @file mentions and include file contents.
+
+        Delegates to the shared core ``MentionsParser`` so this interactive
+        surface, ``praisonai run``, YAML and Python all expand ``@file``
+        references identically (and share the same workspace-containment and
+        path-traversal gates). The private regex this used to carry drifted
+        from the non-interactive path — the parser is the single source now.
+        """
         import os
-        import re
-        
+
         workspace = self.config.workspace or os.getcwd()
-        
-        # Find all @file mentions
-        pattern = r'@([^\s]+)'
-        matches = re.findall(pattern, prompt)
-        
-        if not matches:
+
+        try:
+            from praisonaiagents.tools.mentions import MentionsParser
+        except ImportError:
             return prompt
-        
-        file_contents = []
-        for match in matches:
-            file_path = os.path.join(workspace, match)
-            if os.path.isfile(file_path):
-                try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                    file_contents.append(f"\n--- Content of {match} ---\n{content}\n--- End of {match} ---\n")
-                except Exception as e:
-                    file_contents.append(f"\n[Error reading {match}: {e}]\n")
-        
-        if file_contents:
-            return prompt + "\n" + "\n".join(file_contents)
-        return prompt
+
+        parser = MentionsParser(workspace_path=workspace)
+        if not parser.has_mentions(prompt):
+            return prompt
+
+        context, cleaned = parser.process(prompt)
+        if not context:
+            return prompt
+        return f"{cleaned}\n\n{context}".rstrip()
     
     # Tool names that can mutate the workspace or run commands. Review turns
     # run with these filtered OUT so a purported read-only review cannot write
@@ -642,7 +709,9 @@ class AsyncTUI:
                 get_project_session_store,
             )
 
-            get_project_session_store().set_chat_history(session_id, normalised)
+            get_project_session_store(self.config.workspace).set_chat_history(
+                session_id, normalised
+            )
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Could not persist import to project store: %s", e)
 
@@ -693,6 +762,15 @@ class AsyncTUI:
         enforcing review commands at the capability level rather than by prompt
         instruction alone.
         """
+        # Rebuild when rules/instruction/definition files changed since the
+        # agent was built, so edits apply on the next prompt without a restart.
+        # Conversation continuity is preserved via the session store (as for
+        # ``/model``).
+        fingerprint = _definitions_fingerprint(self.config.workspace)
+        if fingerprint != self._definitions_fingerprint:
+            self._definitions_fingerprint = fingerprint
+            self._agent = None
+            self._review_agent = None
         if read_only:
             if self._review_agent is None:
                 self._review_agent = self._build_agent(read_only=True)
@@ -716,35 +794,26 @@ class AsyncTUI:
                     ]
                 logger.debug(f"Tools for agent: {len(tools) if tools else 0}")
                 
-                # Auto-inject project instruction files unless disabled
                 instructions = "You are Praison AI, a helpful assistant. Be concise and helpful. You have access to tools for file operations, code execution, and web search."
+
+                # Project instruction files. Core adds them to the system prompt,
+                # so they must not be repeated in the instructions here.
+                from praisonaiagents import RulesConfig
+                from praisonai_code.cli.commands.run import _rules_disabled
                 max_chars = 32000  # Default cap
-                
-                # Check config for rules settings with proper precedence
+                should_load_rules = not _rules_disabled(self.config.no_rules)
                 try:
                     from praisonai_code.cli.configuration.loader import load_config
                     config = load_config()
-                    if self.config.no_rules:
-                        should_load_rules = False
-                    else:
-                        should_load_rules = config.rules.auto
-                        max_chars = config.rules.max_chars
-                except Exception:
-                    # Config not available, use defaults
-                    should_load_rules = not self.config.no_rules
-                
-                if should_load_rules:
-                    try:
-                        from praisonaiagents.memory import RulesManager
-                        rules_manager = RulesManager(workspace_path=self.config.workspace or os.getcwd(), verbose=0)
-                        rules_context = rules_manager.build_rules_context(max_chars=max_chars)
-                        if rules_context:
-                            instructions = f"{rules_context}\n\n{instructions}"
-                            logger.debug("Project instruction files loaded")
-                    except ImportError:
-                        pass  # RulesManager not available
-                    except Exception as e:
-                        logger.debug(f"Error loading rules: {e}")
+                    should_load_rules = should_load_rules and config.rules.auto
+                    max_chars = config.rules.max_chars
+                except Exception as e:
+                    logger.debug("Config not available, using default rules settings: %s", e)
+                rules = (
+                    RulesConfig(char_budget=max_chars, workspace_path=self.config.workspace)
+                    if should_load_rules
+                    else False
+                )
 
                 # Build agent config
                 agent_config = {
@@ -752,13 +821,15 @@ class AsyncTUI:
                     "role": "AI Assistant", 
                     "goal": "Help the user with their requests",
                     "instructions": instructions,
+                    "rules": rules,
                     "llm": self.config.model,
-                    "tools": tools if tools else None,
+                    "tools": tools,
                 }
                 
                 # Enable autonomy for complex task handling when autonomy_mode is on
                 if self.config.autonomy_mode:
-                    agent_config["autonomy"] = True
+                    # Keep the resolved tool set authoritative even when empty.
+                    agent_config["autonomy"] = True if tools else {"default_tools": []}
                     logger.debug("Autonomy mode enabled")
                 
                 # Wire cooperative cancellation so Ctrl-C during a turn can stop
@@ -788,6 +859,12 @@ class AsyncTUI:
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
 
+                # The agent asks its own backend instead of the one in the registry.
+                # It has to be the same object, because /plan changes its mode.
+                # A review keeps the default policy, whatever the session may do.
+                if self.config.approval is not None and not read_only:
+                    agent_config["approval"] = self.config.approval
+
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
                 logger.debug("Agent created successfully")
@@ -814,7 +891,8 @@ class AsyncTUI:
                             )
 
                             apply_cli_session_continuity(
-                                agent, continuity_id, auto_save=continuity_id
+                                agent, continuity_id, project_path=self.config.workspace,
+                                auto_save=continuity_id,
                             )
                         except Exception as exc:  # pragma: no cover - defensive
                             logger.debug("Session continuity wiring failed: %s", exc)
@@ -833,12 +911,14 @@ class AsyncTUI:
         logger.debug("Starting runtime...")
         try:
             from praisonai_code.cli.features.interactive_runtime import create_runtime
+            from praisonai_code.cli.features.interactive_tools import ToolConfig
             
             self._runtime = create_runtime(
                 workspace=self.config.workspace or ".",
                 lsp=self.config.enable_lsp,
                 acp=self.config.enable_acp,
-                approval="auto",  # Auto-approve for interactive mode
+                # Report the mode the tools actually run under (--safe => prompt)
+                approval=ToolConfig.from_env().approval_mode,
             )
             logger.debug("Runtime created")
             
@@ -902,13 +982,15 @@ class AsyncTUI:
                 groups=groups,
                 workspace=self.config.workspace,
             )
-            if tools:
-                logger.debug(
-                    "Loaded %d tools from interactive_tools: %s",
-                    len(tools),
-                    [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
-                )
-                return tools
+            # An empty list is a valid result (e.g. PRAISON_TOOLS_DISABLE turned
+            # every requested group off), not a load failure: return it rather
+            # than falling through to the unfiltered direct-import fallback.
+            logger.debug(
+                "Loaded %d tools from interactive_tools: %s",
+                len(tools),
+                [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
+            )
+            return tools
         except ImportError as e:
             logger.debug(f"interactive_tools import failed: {e}")
         except Exception as e:
@@ -1052,6 +1134,8 @@ class AsyncTUI:
         must not discard the approval mode).
         """
         from praisonaiagents.permissions import PermissionMode
+        if not enabled and not self.config.plan_mode:
+            return False  # nothing to leave: keep the chosen mode
         if enabled:
             # Remember whatever mode is currently active so we can restore it.
             backend = self._get_live_backend()
@@ -1104,6 +1188,9 @@ class AsyncTUI:
         "git-log": "Show recent commits",
         "git-commit": "Stage and commit (message auto-generated when omitted)",
         "git-undo": "Undo the last commit (keeps changes staged)",
+        "ship": "Commit, push, and open a draft PR (never merges)",
+        "steward": "Run one PR steward cycle (status/CI/review check; --once)",
+        "approvals": "Check a PR against .praisonai/approvals.yml",
         "map": "Show a ranked repository map (operator overview)",
     }
 
@@ -1130,6 +1217,32 @@ class AsyncTUI:
             return None
         return self._registry
 
+    @staticmethod
+    def _bind_keys(kb, handlers, overrides=_UNSET) -> None:
+        """Register ``{action: handler}`` on ``kb`` using configured chords.
+
+        ``overrides`` defaults to the resolved config's ``keybindings``
+        section. A chord prompt_toolkit rejects falls back to the default.
+        """
+        if overrides is _UNSET:
+            overrides = None
+            try:
+                from praisonai_code.cli.configuration.resolver import resolve_config
+
+                overrides = resolve_config().extra.get("keybindings")
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("Keybinding config unavailable: %s", exc)
+        bindings = resolve_keybindings(overrides)
+        for action, handler in handlers.items():
+            keys = bindings.get(action)
+            if keys is None:
+                continue
+            try:
+                kb.add(*keys)(handler)
+            except ValueError as exc:
+                logger.warning("Invalid keybinding %r for %r (%s); using default", keys, action, exc)
+                kb.add(DEFAULT_KEYBINDINGS[action])(handler)
+
     def _resume_session(self, session_id: Optional[str] = None) -> bool:
         """Restore a stored session's conversation into the TUI scrollback.
 
@@ -1145,38 +1258,47 @@ class AsyncTUI:
             from praisonai_code.cli.session import get_session_store
             store = get_session_store()
             if session_id is None:
-                sessions = store.list_sessions()
-                if not sessions:
-                    self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
-                    return False
-                sorted_sessions = sorted(
-                    sessions,
-                    key=lambda s: s.get("updated_at", s.get("created_at", 0)),
-                    reverse=True,
-                )
-                session_id = sorted_sessions[0].get("session_id")
+                # Resolve "most recent" exactly as ``run``/``chat --continue``
+                # do (project + global stores, root sessions first), so the
+                # in-TUI /continue and the one-shot surfaces agree on which
+                # conversation is the last one. The flat unified store is only
+                # a fallback for when the canonical family has nothing.
+                session_id = self._latest_canonical_session_id()
+                if session_id is None:
+                    sessions = store.list_sessions()
+                    if not sessions:
+                        self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
+                        return False
+                    sorted_sessions = sorted(
+                        sessions,
+                        key=lambda s: s.get("updated_at", s.get("created_at", 0)),
+                        reverse=True,
+                    )
+                    session_id = sorted_sessions[0].get("session_id")
+            # The canonical store family holds the authoritative transcript:
+            # ``run``/``code`` append there and the TUI agent auto-saves there,
+            # while the unified store is a TUI-only mirror that misses turns
+            # added by ``run --continue``. Prefer it, and fall back to the
+            # mirror for legacy TUI-only sessions.
+            history = self._load_history_from_project_stores(session_id)
             session = store.load(session_id)
             if session:
-                self.session_id = session.session_id
-                # Load the full stored history (not the default 50-message tail)
-                # so the replay's "… N earlier turns" note reflects the true
-                # total and older turns aren't silently dropped before bounding.
-                history = session.get_chat_history(
-                    max_messages=max(session.message_count, 1)
-                )
-            else:
-                # The bare-launch path (Issue #4910) selects the id from the
-                # project-scoped/global ``DefaultSessionStore`` family
-                # (``find_last_session``/``session_exists_anywhere``/``fork``),
-                # which is a *different* store than the flat unified TUI store
-                # above. Fall back to that same canonical store family so a
-                # ``praisonai -c/--session`` id (or a ``--fork`` child) actually
-                # loads instead of reporting "Could not load session".
-                history = self._load_history_from_project_stores(session_id)
-                if history is None:
-                    self.messages.append(ChatMessage(role="system", content="Could not load session."))
-                    return False
-                self.session_id = session_id
+                mirrored = session.get_chat_history(max_messages=max(session.message_count, 1))
+                canonical_dialogue = [
+                    {"role": msg.get("role"), "content": msg.get("content")}
+                    for msg in (history or ()) if msg.get("role") in ("user", "assistant")
+                ]
+                # A read-only review is saved only in the TUI mirror. Keep
+                # its trailing turns when both stores agree up to that point.
+                count = len(canonical_dialogue)
+                if not history:
+                    history = mirrored
+                elif count and mirrored[:count] == canonical_dialogue:
+                    history = [*history, *mirrored[count:]]
+            elif history is None:
+                self.messages.append(ChatMessage(role="system", content="Could not load session."))
+                return False
+            self.session_id = session_id
             self._conversation_history = history
             # Record the resumed id so the lazily-built agent is wired to the
             # same session store and its prior turns (real conversational
@@ -1199,6 +1321,16 @@ class AsyncTUI:
             self.messages.append(ChatMessage(role="system", content=f"Could not continue session: {e}"))
             return False
 
+    def _latest_canonical_session_id(self) -> Optional[str]:
+        """Most recent root session across the canonical CLI stores, or None."""
+        try:
+            from praisonai_code.cli.state.project_sessions import find_last_session
+
+            return find_last_session(project_path=self.config.workspace)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Canonical last-session lookup failed: %s", exc)
+            return None
+
     def _load_history_from_project_stores(self, session_id):
         """Load a session transcript from the canonical CLI store family.
 
@@ -1215,7 +1347,7 @@ class AsyncTUI:
             )
         except Exception:
             return None
-        for store in canonical_cli_stores():
+        for store in canonical_cli_stores(project_path=self.config.workspace):
             try:
                 if not store.session_exists(session_id):
                     continue
@@ -1304,6 +1436,9 @@ class AsyncTUI:
   /git-log [n]     Show recent commits
   /git-commit [m]  Stage and commit (message auto-generated when omitted)
   /git-undo        Undo the last commit (keeps changes staged)
+  /ship [args]     Commit, push, and open a draft PR (never merges)
+  /steward [args]  Run one PR steward cycle (--once)
+  /approvals [args] Check a PR against .praisonai/approvals.yml
   /multiline       Toggle multiline input mode
   /files           List workspace files for @ mentions
   /queue           Show pending prompts in queue
@@ -1339,6 +1474,9 @@ Tips:
             self.messages.clear()
             self._conversation_history.clear()
             self._reset_agent_context()
+            from praisonai_code.cli.features.cost_tracker import reset_collected_usage
+
+            reset_collected_usage()
             self.messages.append(ChatMessage(role="system", content="Conversation cleared."))
             return True
         
@@ -1346,6 +1484,9 @@ Tips:
             self.messages.clear()
             self._conversation_history.clear()
             self._reset_agent_context()
+            from praisonai_code.cli.features.cost_tracker import reset_collected_usage
+
+            reset_collected_usage()
             self.messages.append(ChatMessage(role="system", content=f"New session: {self.session_id}"))
             return True
         
@@ -1392,10 +1533,13 @@ Tips:
             return True
         
         elif cmd in ("cost", "stats"):
+            from praisonai_code.cli.features.cost_tracker import collected_usage_line
+
+            tokens, cost_text = collected_usage_line(self.config.model)
             stats_info = (
                 f"Model:          {self.config.model}\n"
-                f"Total tokens:   {self._total_tokens}\n"
-                f"Estimated cost: ${self._total_cost:.4f}"
+                f"Total tokens:   {tokens}\n"
+                f"Estimated cost: {cost_text}"
             )
             self.messages.append(ChatMessage(role="system", content=stats_info))
             return True
@@ -1455,16 +1599,28 @@ Tips:
         elif cmd == "sessions":
             # List available sessions
             try:
-                from praisonai_code.cli.session import get_session_store
-                store = get_session_store()
-                sessions = store.list_sessions()
+                # List the same merged project + global view that /continue,
+                # `run --continue` and `session list` resolve from, so a session
+                # created by `run` is visible here too. The flat unified store
+                # is a fallback for when that view is empty or unavailable.
+                sessions = []
+                try:
+                    from praisonai_code.cli.state.project_sessions import (
+                        list_project_sessions,
+                    )
+                    sessions = list_project_sessions(project_path=self.config.workspace)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("Canonical session listing failed: %s", exc)
+                if not sessions:
+                    from praisonai_code.cli.session import get_session_store
+                    sessions = get_session_store().list_sessions()
                 if not sessions:
                     self.messages.append(ChatMessage(role="system", content="No saved sessions found."))
                 else:
                     lines = ["Available sessions:"]
                     for s in sessions[:10]:
-                        sid = s.get("session_id", "unknown")
-                        title = s.get("title", "Untitled")
+                        sid = s.get("session_id") or s.get("id") or "unknown"
+                        title = s.get("title") or "Untitled"
                         lines.append(f"  {sid}: {title}")
                     if len(sessions) > 10:
                         lines.append(f"  ... and {len(sessions) - 10} more")
@@ -1558,8 +1714,14 @@ Tips:
             # the approval backend (PLAN denies write/edit/delete/bash/shell),
             # not just a one-shot prompt. Reuses set_permission_mode so the very
             # next turn is actually blocked from mutating the workspace.
+            backend = self.config.approval
             sub = args.strip().lower() if args else ""
-            if sub == "off":
+            if sub != "off" and backend is not None and not hasattr(backend, "set_permission_mode"):
+                self.messages.append(ChatMessage(role="system", content=(
+                    "Plan mode is not available, because the backend chosen with --approval has no read-only mode. "
+                    "No task was sent. Start with --approval console or bypass to use /plan."
+                )))
+            elif sub == "off":
                 # Explicit exit — flip enforcement back to normal.
                 self._set_plan_mode(False)
                 self.messages.append(ChatMessage(
@@ -1716,6 +1878,13 @@ Example: /handoff code "refactor the auth module" """
         
         elif cmd == "revert":
             self._handle_revert(args)
+            return True
+
+        elif cmd in ("ship", "steward", "approvals"):
+            from praisonai_code.cli.interactive._ship_slash import run_ship_slash
+
+            output = run_ship_slash(cmd, args, cwd=self.config.workspace or None)
+            self.messages.append(ChatMessage(role="system", content=output))
             return True
         
         else:
@@ -1875,6 +2044,102 @@ Example: /handoff code "refactor the auth module" """
         self.messages.append(ChatMessage(role="system", content=map_str))
 
     # ------------------------------------------------------------------
+    # Status bar
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fmt_tokens(n: int) -> str:
+        return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+    def _effective_model(self) -> str:
+        """Resolve the effective model name for budgeting and status reporting."""
+        if self.config.model:
+            return self.config.model
+        agent = getattr(self, "_agent", None)
+        agent_llm = getattr(agent, "llm", None) if agent is not None else None
+        if isinstance(agent_llm, str) and agent_llm:
+            return agent_llm
+        if agent_llm is not None:
+            model_attr = getattr(agent_llm, "model", None)
+            if isinstance(model_attr, str) and model_attr:
+                return model_attr
+        return os.environ.get("OPENAI_MODEL_NAME") or "gpt-6-luna"
+
+    def _resolved_window(self) -> Optional[int]:
+        """Current full window for the status bar, or None when unknown.
+
+        Reads the live resolver rather than the budgeter cached at session
+        start, so a local probe that arrives later (Ollama context length)
+        is shown. The generic 128000 default is not a resolved window.
+        """
+        try:
+            from praisonaiagents.context.budgeter import resolved_model_limit
+        except Exception:  # noqa: BLE001
+            return None
+        # Same default ``_get_context_manager`` builds the budgeter with.
+        return resolved_model_limit(self._effective_model())
+
+    def _refresh_usage_status(self) -> None:
+        """Recompute the context-window / cost readout shown in the status bar.
+
+        Called once per completed turn or slash command (not on every 100ms
+        render tick). Each field is omitted when its data is unavailable --
+        unknown context limit, no usage yet, or a model with no known price --
+        rather than raising or showing a made-up figure.
+        """
+        parts = []
+        try:
+            mgr = self._get_context_manager()
+            history, _set, _source = self._live_history()
+            if mgr is not None and history:
+                mgr.track_history(history)
+                used = mgr.ledger.get_total()
+                limit = self._resolved_window()
+                if used:
+                    text = f"ctx {self._fmt_tokens(used)}"
+                    if limit:
+                        text += f"/{self._fmt_tokens(limit)} ({used * 100 // limit}%)"
+                    parts.append(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("status bar context usage unavailable: %s", exc)
+        try:
+            from praisonai_code.cli.features.cost_tracker import price_collected_usage
+
+            usage = price_collected_usage(self.config.model)
+            total = usage["in"] + usage["out"]
+            if total:
+                text = f"{self._fmt_tokens(total)} tok"
+                if self.config.show_cost and usage["cost"] is not None:
+                    text += f" ${usage['cost']:.4f}"
+                parts.append(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("status bar cost unavailable: %s", exc)
+        self._usage_status = "  |  ".join(parts)
+
+    def _status_bar_text(self, width: Optional[int] = None) -> str:
+        """Render the one-line status bar (ASCII-only apart from user data).
+
+        When ``width`` is given and the bar would overflow it, the help hint is
+        dropped first and then the session id, so the usage readout stays
+        visible on narrow (e.g. 80-column) terminals.
+        """
+        if self._processing:
+            return f" {self._status_text} "
+        plan = "[PLAN] " if self.config.plan_mode else ""
+        fields = ["? for help | PageUp/Down to scroll", self.config.model]
+        if self._usage_status:
+            fields.append(self._usage_status)
+        fields.append(f"Session: {self.session_id}")
+        bar = f" {plan}{'  |  '.join(fields)} "
+        if width and len(bar) > width and self._usage_status:
+            fields.pop(0)  # help hint
+            bar = f" {plan}{'  |  '.join(fields)} "
+            if len(bar) > width:
+                fields.pop()  # session id
+                bar = f" {plan}{'  |  '.join(fields)} "
+        return bar
+
+    # ------------------------------------------------------------------
     # Context compaction
     # ------------------------------------------------------------------
 
@@ -1889,14 +2154,14 @@ Example: /handoff code "refactor the auth module" """
         compaction" rather than breaking the session.
         """
         mgr = getattr(self, "_context_manager", None)
-        current_model = self.config.model
+        current_model = self._effective_model()
         if mgr is not None and getattr(self, "_context_manager_model", None) == current_model:
             return mgr
         try:
             from praisonai_code.cli.features.context_manager import ContextManagerHandler
 
             mgr = ContextManagerHandler(
-                model=current_model or "gpt-4o-mini",
+                model=current_model,
                 session_id=self.session_id or "",
                 agent_name="praisonai-code",
             )
@@ -2065,6 +2330,8 @@ Example: /handoff code "refactor the auth module" """
             root_logger.addHandler(log_capture)
             
             try:
+                from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
                 # Try async execution first for better non-blocking behavior
                 if hasattr(agent, 'astart'):
                     try:
@@ -2079,17 +2346,23 @@ Example: /handoff code "refactor the auth module" """
                             "praisonai._async_bridge"
                         ).run_sync_or_offload
                         response = run_sync_or_offload(
-                            agent.astart(prompt),
+                            achat_or_raise_if_cut(agent, prompt, _method="astart"),
                             thread_name="praisonai-tui-turn",
                         )
                         logger.debug("Used async execution (astart)")
+                    except InterruptedError:
+                        raise  # stopped or out of time: a second run would repeat its tools
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync
-                        response = agent.start(prompt)
+                        response = chat_or_raise_if_cut(agent, prompt, _method="start")
                 else:
-                    response = agent.start(prompt)
+                    response = chat_or_raise_if_cut(agent, prompt, _method="start")
                     logger.debug("Used sync execution (start)")
+            except InterruptedError:
+                if getattr(agent, "last_stop_reason", None) != "cancelled":
+                    raise
+                response = "Task interrupted: user"  # as the LiteLLM route answers
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
@@ -2224,21 +2497,65 @@ Example: /handoff code "refactor the auth module" """
         # Holds the live assistant message that streamed narrative is rendered
         # into as the turn progresses, plus the text seen so far (so a final
         # append can be skipped when the stream already surfaced the response).
-        streamed = {"message": None, "text": ""}
-        
+        streamed = {"message": None, "text": "", "sep": False}
+        # Live sub-status (tool / progress) shown in the spinner line.
+        activity = {"text": ""}
+        # Set once the turn yields structured StreamEvents; the display-callback
+        # fallbacks below then stand down so nothing is rendered twice.
+        structured = {"text": False, "tools": False}
+        stream_turn = object()
+
+        def _note_tool(tool_name):
+            if not tool_name:
+                return
+            if tool_name not in tool_calls:
+                tool_calls.append(tool_name)
+            activity["text"] = f"⚙ Using {tool_name}..."
+
+        def stream_event_callback(event):
+            """Render the core StreamEvent channel: token deltas + tool events."""
+            if _active_stream_turn.get() is not stream_turn:
+                return
+            etype = getattr(getattr(event, "type", None), "value", None)
+            tool_call = getattr(event, "tool_call", None) or {}
+            if etype in ("first_token", "delta_text"):
+                content = getattr(event, "content", None)
+                if read_only or getattr(event, "is_reasoning", False) or not content:
+                    return
+                structured["text"] = True
+                msg = streamed["message"]
+                if msg is None:
+                    msg = ChatMessage(role="assistant", content="")
+                    streamed["message"] = msg
+                    self.messages.append(msg)
+                if streamed["sep"] and msg.content:
+                    msg.content += "\n\n"
+                streamed["sep"] = False
+                msg.content += content
+                streamed["text"] = msg.content
+                # Redraws are throttled by the ~100ms spinner loop in run().
+            elif etype == "tool_call_start":
+                structured["tools"] = True
+                streamed["sep"] = True
+                _note_tool(tool_call.get("name"))
+            elif etype == "tool_call_result":
+                structured["tools"] = True
+                duration = (getattr(event, "metadata", None) or {}).get("duration_ms")
+                suffix = f" ({duration:.0f}ms)" if isinstance(duration, (int, float)) else ""
+                activity["text"] = f"✓ {tool_call.get('name') or 'tool'}{suffix}"
+            elif etype == "tool_progress":
+                lines = (getattr(event, "content", None) or "").strip().splitlines()
+                if lines:
+                    activity["text"] = f"⚙ {tool_call.get('name') or 'tool'}: {lines[-1][:80]}"
+
         def tool_call_callback(message):
-            """Callback triggered when a tool is called."""
+            """Fallback tool visibility when no structured tool events arrive."""
+            if structured["tools"]:
+                return
             if "Calling function:" in message:
-                parts = message.split("Calling function:")
-                if len(parts) > 1:
-                    tool_name = parts[1].strip()
-                    if tool_name and tool_name not in tool_calls:
-                        tool_calls.append(tool_name)
-                        self._status_text = f"⚙ Using {tool_name}..."
-                        self._update_output()
+                _note_tool(message.split("Calling function:", 1)[1].strip())
             elif "Function " in message and " returned:" in message:
-                self._status_text = "Processing result..."
-                self._update_output()
+                activity["text"] = "Processing result..."
 
         def llm_content_callback(content=None, **_kwargs):
             """Render intermediate LLM narrative into the transcript live.
@@ -2249,7 +2566,7 @@ Example: /handoff code "refactor the auth module" """
             Read-only review turns keep the spinner-only behaviour so their
             transcript stays a single summarised message.
             """
-            if read_only or not content or not str(content).strip():
+            if read_only or structured["text"] or not content or not str(content).strip():
                 return
             text = str(content).strip()
             msg = streamed["message"]
@@ -2335,12 +2652,30 @@ Example: /handoff code "refactor the auth module" """
             done = [False]
             
             def execute_llm():
+                emitter = None
+                token = _active_stream_turn.set(stream_turn)
                 try:
+                    # Subscribe to the agent's structured stream for this turn
+                    # only; the display callbacks remain the fallback.
+                    try:
+                        emitter = getattr(
+                            self._get_agent(read_only=read_only), "stream_emitter", None
+                        )
+                        if emitter is not None:
+                            emitter.add_callback(stream_event_callback)
+                    except Exception as exc:
+                        emitter = None
+                        logger.debug("Stream subscription unavailable: %s", exc)
                     result[0] = self._execute_prompt(processed_prompt, read_only=read_only)
                 except Exception as e:
                     error[0] = str(e)
                 finally:
-                    done[0] = True
+                    try:
+                        if emitter is not None:
+                            emitter.remove_callback(stream_event_callback)
+                    finally:
+                        _active_stream_turn.reset(token)
+                        done[0] = True
             
             llm_thread = threading.Thread(target=execute_llm)
             llm_thread.start()
@@ -2350,7 +2685,8 @@ Example: /handoff code "refactor the auth module" """
             while not done[0]:
                 elapsed = time.time() - start_time
                 queue_info = f" | Queue: {len(self._prompt_queue)}" if self._prompt_queue else ""
-                self._status_text = f"{spinner[idx]} Praison AI is thinking... ({elapsed:.1f}s){queue_info}"
+                label = activity["text"] or "Praison AI is thinking..."
+                self._status_text = f"{spinner[idx]} {label} ({elapsed:.1f}s){queue_info}"
                 self._update_output()
                 idx = (idx + 1) % len(spinner)
                 time.sleep(0.1)
@@ -2403,6 +2739,8 @@ Example: /handoff code "refactor the auth module" """
             # Persist the completed turn so /sessions, /continue and the
             # --session/--continue flags have something to find.
             self._persist_turn(prompt, assistant_text)
+            # After the reply is in the history, so the readout counts it.
+            self._refresh_usage_status()
             
             self._update_output()
             
@@ -2518,6 +2856,7 @@ Example: /handoff code "refactor the auth module" """
         # fresh session rather than aborting launch.
         if self.config.resume and self.config.session_id:
             self._resume_session(self.config.session_id)
+            self._refresh_usage_status()  # show restored context before first prompt
 
         # Start runtime (ACP/LSP servers) before TUI
         try:
@@ -2630,15 +2969,15 @@ Example: /handoff code "refactor the auth module" """
         # e.g. code-review/security-review) and extend with discovered registry
         # commands — custom ``.praisonai/commands/*.md`` and installed skills —
         # so typing ``/`` offers them too. Degrades to built-ins on any failure.
-        commands = list(self._BUILTIN_COMMANDS.keys())
+        command_help = dict(self._BUILTIN_COMMANDS)
         registry = self._get_registry()
         if registry is not None:
             try:
                 for c in registry.list_commands():
-                    if c.name not in commands:
-                        commands.append(c.name)
+                    command_help.setdefault(c.name, c.description or "command")
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("Skipping registry completions: %s", exc)
+        commands = list(command_help)
         workspace_files = self._workspace_files
         
         class PraisonCompleter(Completer):
@@ -2662,13 +3001,14 @@ Example: /handoff code "refactor the auth module" """
                 # Show all slash commands when "/" is typed
                 if current_word == "/":
                     for cmd in commands:
-                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta="command")
-                # Filter slash commands
+                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta=command_help[cmd])
+                # Filter slash commands: prefix matches first, then fuzzy
                 elif current_word.startswith("/"):
                     cmd_part = current_word[1:].lower()
-                    for cmd in commands:
-                        if cmd.lower().startswith(cmd_part):
-                            yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta="command")
+                    prefix = [c for c in commands if c.lower().startswith(cmd_part)]
+                    fuzzy = [c for c in commands if c not in prefix and _fuzzy_match(cmd_part, c)]
+                    for cmd in prefix + fuzzy:
+                        yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta=command_help[cmd])
                 
                 # Show all files when "@" is typed
                 elif current_word == "@":
@@ -2705,10 +3045,9 @@ Example: /handoff code "refactor the auth module" """
             complete_while_typing=True,  # Show completions as you type
         )
         
-        # Key bindings
+        # Key bindings: handlers keyed by action id, chords from config.
         kb = KeyBindings()
-        
-        @kb.add("enter")
+
         def handle_enter(event):
             user_input = input_buffer.text.strip()
             if not user_input:
@@ -2719,6 +3058,7 @@ Example: /handoff code "refactor the auth module" """
             # Handle commands (always process immediately)
             if user_input.startswith("/"):
                 self._handle_command(user_input)
+                self._refresh_usage_status()  # /new, /compact, /model change it
                 self._update_output()
                 return
             
@@ -2729,7 +3069,6 @@ Example: /handoff code "refactor the auth module" """
             # already-attached file contents and append unrequested files.
             self._queue_or_execute(user_input)
         
-        @kb.add("c-c")
         def handle_ctrl_c(event):
             # If a turn is in flight, request cooperative cancellation so the
             # core chat loop stops at its next step boundary while keeping the
@@ -2741,42 +3080,57 @@ Example: /handoff code "refactor the auth module" """
             else:
                 input_buffer.reset()
         
-        @kb.add("c-d")
         def handle_ctrl_d(event):
             if not input_buffer.text:
                 self._running = False
                 event.app.exit()
-        
-        @kb.add("c-q")
+
         def handle_ctrl_q(event):
             self._running = False
             event.app.exit()
-        
+
         # Scroll bindings for output
-        @kb.add("pageup")
         def handle_pageup(event):
             self._output_buffer.cursor_up(count=10)
-        
-        @kb.add("pagedown")
+
         def handle_pagedown(event):
             self._output_buffer.cursor_down(count=10)
-        
-        @kb.add("c-up")
+
         def handle_ctrl_up(event):
             self._output_buffer.cursor_up(count=3)
-        
-        @kb.add("c-down")
+
         def handle_ctrl_down(event):
             self._output_buffer.cursor_down(count=3)
-        
-        @kb.add("home")
+
         def handle_home(event):
             self._output_buffer.cursor_position = 0
-        
-        @kb.add("end")
+
         def handle_end(event):
             self._output_buffer.cursor_position = len(self._output_buffer.text)
-        
+
+        def handle_palette(event):
+            # Palette = the existing "/" completion menu over the registry;
+            # Enter then runs the chosen command through handle_enter.
+            if input_buffer.text:
+                return
+            input_buffer.text = "/"
+            input_buffer.cursor_position = 1
+            input_buffer.start_completion(select_first=False)
+
+        self._bind_keys(kb, {
+            "submit": handle_enter,
+            "interrupt": handle_ctrl_c,
+            "exit_if_empty": handle_ctrl_d,
+            "quit": handle_ctrl_q,
+            "scroll_page_up": handle_pageup,
+            "scroll_page_down": handle_pagedown,
+            "scroll_up": handle_ctrl_up,
+            "scroll_down": handle_ctrl_down,
+            "scroll_top": handle_home,
+            "scroll_bottom": handle_end,
+            "command_palette": handle_palette,
+        })
+
         # Style
         style = Style.from_dict({
             "output-area": "bg:#0d0d0d",
@@ -2789,13 +3143,12 @@ Example: /handoff code "refactor the auth module" """
         
         # Status bar
         def get_status_bar():
-            if self._processing:
-                return f" {self._status_text} "
-            left = "? for help | PageUp/Down to scroll"
-            center = self.config.model
-            right = f"Session: {self.session_id}"
-            plan = "[PLAN] " if self.config.plan_mode else ""
-            return f" {plan}{left}  |  {center}  |  {right} "
+            try:
+                from prompt_toolkit.application import get_app
+                width = get_app().output.get_size().columns
+            except Exception:  # noqa: BLE001
+                width = None
+            return self._status_bar_text(width)
         
         # Layout: Output (top, scrollable) + Status bar + Input (bottom, fixed)
         # Use FloatContainer to show completion menu as floating overlay
@@ -2876,7 +3229,7 @@ Example: /handoff code "refactor the auth module" """
 
 
 def start_async_tui(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     show_logo: bool = True,
     **kwargs
 ) -> None:

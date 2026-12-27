@@ -49,6 +49,7 @@ class ToolRetryPolicy(BaseModel):
     delay: float = Field(default=1.0, ge=0, description="Delay between retries in seconds")
     backoff_factor: float = Field(default=2.0, ge=1, description="Exponential backoff factor")
     max_delay: float = Field(default=60.0, ge=0, description="Maximum delay between retries")
+    retry_on: Optional[List[str]] = Field(default=None, description="Error types to retry on")
 
 
 class HandoffConfig(BaseModel):
@@ -105,6 +106,8 @@ class AgentConfig(BaseModel):
     max_iter: Optional[int] = Field(default=10, ge=1, description="Maximum iterations")
     max_rpm: Optional[int] = Field(default=60, ge=1, description="Maximum requests per minute")
     max_execution_time: Optional[float] = Field(default=None, ge=0, description="Maximum execution time")
+    max_retry_limit: Optional[int] = Field(default=None, ge=0, description="Maximum retries")
+    execution: Optional[Union[str, Dict[str, Any]]] = Field(default=None, description="Execution preset name or ExecutionConfig fields")
     verbose: Optional[bool] = Field(default=False, description="Verbose output")
     cache: Optional[bool] = Field(default=True, description="Enable caching")
     streaming: Optional[bool] = Field(default=False, description="Enable streaming")
@@ -118,6 +121,7 @@ class AgentConfig(BaseModel):
     autonomy: Optional[int] = Field(default=0, ge=0, le=10, description="Autonomy level (0-10)")
     guardrails: Optional[List[str]] = Field(default=None, description="Guardrails to apply")
     approval: Optional[Union[bool, Dict[str, Any], ApprovalConfig]] = Field(default=None, description="Approval configuration")
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for this agent (pattern -> allow, deny or ask)")
     skills: Optional[List[str]] = Field(default=None, description="Skills the agent has")
     reflection: Optional[bool] = Field(default=False, description="Enable reflection")
     handoff: Optional[Union[Dict[str, Any], HandoffConfig]] = Field(default=None, description="Handoff configuration")
@@ -151,6 +155,7 @@ class AgentConfig(BaseModel):
                         "delay": policy.initial_delay_ms / 1000.0,
                         "backoff_factor": policy.backoff_factor,
                         "max_delay": policy.max_delay_ms / 1000.0,
+                        "retry_on": sorted(policy.retry_on),
                     }
             except (ImportError, AttributeError, TypeError):
                 pass
@@ -209,6 +214,7 @@ class AgentConfig(BaseModel):
                         delay=self.tool_retry_policy.initial_delay_ms / 1000.0,
                         backoff_factor=self.tool_retry_policy.backoff_factor,
                         max_delay=self.tool_retry_policy.max_delay_ms / 1000.0,
+                        retry_on=sorted(self.tool_retry_policy.retry_on),
                     )
             except (ImportError, AttributeError, TypeError):
                 pass
@@ -391,18 +397,47 @@ class YAMLConfig(BaseModel):
     tools: Optional[List[str]] = Field(default=None, description="Global tools")
     toolsets: Optional[List[str]] = Field(default=None, description="Global toolsets")
     
+    # Permission rules
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for every agent (pattern -> allow, deny or ask)")
+    
     # Global config
     config: Optional[GlobalConfig] = Field(default=None, description="Global configuration")
     
     # LLM config
-    llm: Optional[str] = Field(default=None, description="Default LLM")
+    llm: Optional[Union[str, Dict[str, Any]]] = Field(default=None, description="Default LLM (string or dict with 'model' key)")
     models: Optional[Dict[str, Any]] = Field(default=None, description="Model configurations")
     providers: Optional[Dict[str, Any]] = Field(default=None, description="Provider configurations")
 
     # Deployment / dependency declarations
     deploy: Optional[Dict[str, Any]] = Field(default=None, description="Deployment configuration")
     dependencies: Optional[Any] = Field(default=None, description="Task dependency declarations")
-    
+
+    # PraisonAI Replay: record every run of this file (same as --save)
+    save_replay: Optional[bool] = Field(default=None, description="Record a replay trace for each run (praisonai replay)")
+
+    # Run/session continuity (stripped before agent execution; wired by praisonai run)
+    session: Optional[str] = Field(
+        default=None,
+        description="Stable session id for this YAML run (alias: session_id)",
+    )
+    session_id: Optional[str] = Field(
+        default=None,
+        description="Stable session id; resume-or-create unless require_existing_session is true",
+    )
+    create_session: Optional[bool] = Field(
+        default=None,
+        description="When true, create session id if missing; default true when session id is set",
+    )
+    require_existing_session: Optional[bool] = Field(
+        default=None,
+        description="If true, error when session id is not already on disk (strict resume)",
+    )
+    # Any: older files keep unrelated metadata here, which is not used.
+    run: Optional[Any] = Field(
+        default=None,
+        description="Optional nested session settings for praisonai run",
+    )
+
     @model_validator(mode='after')
     def validate_config_structure(self):
         """Validate overall configuration structure."""
@@ -647,5 +682,18 @@ def generate_agents_schema() -> Dict[str, Any]:
     if isinstance(defs, dict):
         _relax_agent_config_for_editor(defs)
     _allow_list_form_agents(schema)
+
+    # The editor schema can check a run-session block without changing the
+    # permissive runtime validator used for CLI overrides and older YAML.
+    props = schema["properties"]
+    session_keys = ("session", "session_id", "create_session", "require_existing_session")
+    props["run"]["anyOf"] = [
+        {
+            "type": "object",
+            "properties": {key: props[key] for key in session_keys},
+            "additionalProperties": False,
+        },
+        {"type": "null"},
+    ]
 
     return schema

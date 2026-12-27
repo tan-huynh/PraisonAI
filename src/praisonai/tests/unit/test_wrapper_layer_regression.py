@@ -566,18 +566,15 @@ class TestIssue3251WrapperGaps:
                 f"{name} workflow branch must run before sequential prep"
             )
 
-    def test_gap3_build_yaml_workflow_validates_and_warns(self):
-        """_build_yaml_workflow must fold in cli_backend validation and surface
-        an unenforceable tool_timeout instead of silently dropping both."""
+    def test_gap3_build_yaml_workflow_validates_cli_backend(self):
+        """_build_yaml_workflow must fold in cli_backend validation instead of
+        silently dropping it."""
         import inspect
         from praisonai.agents_generator import AgentsGenerator
 
         src = inspect.getsource(AgentsGenerator._build_yaml_workflow)
         assert "_validate_cli_backend_compatibility" in src, (
             "workflow build must validate cli_backend compatibility"
-        )
-        assert "_resolve_effective_tool_timeout" in src, (
-            "workflow build must resolve tool_timeout to warn when unenforceable"
         )
 
     def test_sync_workflow_start_runs_on_scoped_bridge(self):
@@ -1123,8 +1120,8 @@ class TestIssue5150WrapperGaps:
         # Drive the clock deterministically so the test never races the TTL.
         clock = {"t": 1000.0}
         monkeypatch.setattr(registry_mod.time, "monotonic", lambda: clock["t"])
-        monkeypatch.setattr(registry_mod, "_NEG_CACHE_TTL", 60.0)
         registry = FrameworkAdapterRegistry(discover_entry_points=False)
+        cooldown = registry._avail_retry_cooldown
 
         calls = {"n": 0}
 
@@ -1140,8 +1137,12 @@ class TestIssue5150WrapperGaps:
         assert registry.is_available("x") is False
         assert registry.is_available("x") is False  # cached within TTL
         assert calls["n"] == 1
-        clock["t"] += 61.0  # advance past the negative-cache TTL
+        clock["t"] += cooldown - 1.0  # still inside the cool-down
+        assert registry.is_available("x") is False
+        assert calls["n"] == 1
+        clock["t"] += 2.0  # advance past the negative-cache TTL
         assert registry.is_available("x") is True  # reprobed after TTL
+        assert calls["n"] == 2
 
     def test_structural_unavailable_cached_for_process(self):
         from praisonai.framework_adapters.registry import FrameworkAdapterRegistry

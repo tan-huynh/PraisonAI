@@ -500,12 +500,13 @@ def session_resume(
 
     # Continue the run with the restored state via the shared run path so
     # behaviour matches `praisonai run --session <id>`.
-    from .run import _run_prompt
+    from .run import _apply_config_defaults, _run_prompt
 
     _run_prompt(
         prompt=prompt,
         model=restored.model,
         session=session_id,
+        permissions_config=_apply_config_defaults(None, None, None)[2],
     )
 
 
@@ -552,18 +553,15 @@ def session_fork(
     # searched (project first, then global) so the fork source and the
     # existence check stay consistent.
     #
-    # The store persists each session under a *sanitized* filename
-    # (``DefaultSessionStore._get_session_path`` replaces any char that is not
-    # alphanumeric/``-``/``_`` with ``_``). Sanitize identically here so a
-    # global-only id containing e.g. ``.`` or ``:`` still matches its real file
-    # instead of falling through to an empty project-scoped fork.
-    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
+    # Ask each store directly: it resolves the injective filename and only
+    # migrates a pre-#6024 legacy file that really belongs to this id
+    # (Issue #6024), so a colliding id's file never selects the wrong store.
     store_dir = str(get_project_sessions_dir())
     for candidate in canonical_cli_stores():
         candidate_dir = getattr(candidate, "session_dir", None)
         if not candidate_dir:
             continue
-        if (Path(candidate_dir) / f"{safe_id}.json").exists():
+        if candidate.session_exists(session_id):
             store_dir = str(candidate_dir)
             break
 

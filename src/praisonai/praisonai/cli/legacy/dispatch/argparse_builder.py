@@ -18,12 +18,9 @@ from praisonai.cli.legacy.framework_run import fw_registry_module as _fw_registr
 _MAX_TOKENS_SENTINEL = object()
 
 
-# Authoritative list of verbs the legacy argparse dispatcher implements. Kept as
-# a module-level constant so the unified dispatcher (``praisonai.__main__``) can
-# consult the same oracle: a token that is one of these is an *implemented* verb
-# and must reach its handler, never be reclassified as free text and billed to an
-# LLM (see #4327). ``build_argument_parser`` returns this same object.
-LEGACY_SPECIAL_COMMANDS = ['chat', 'code', 'call', 'realtime', 'train', 'ui', 'context', 'research', 'memory', 'rules', 'workflow', 'hooks', 'knowledge', 'session', 'tools', 'todo', 'docs', 'mcp', 'commit', 'serve', 'schedule', 'skills', 'profile', 'eval', 'agents', 'run', 'thinking', 'compaction', 'output', 'deploy', 'templates', 'recipe', 'endpoints', 'audio', 'embed', 'embedding', 'images', 'moderate', 'files', 'batches', 'vector-stores', 'rerank', 'ocr', 'assistants', 'fine-tuning', 'completions', 'messages', 'guardrails', 'rag', 'videos', 'a2a', 'containers', 'passthrough', 'responses', 'search', 'realtime-api', 'doctor', 'registry', 'package', 'install', 'uninstall', 'acp', 'debug', 'lsp', 'diag', 'browser', 'replay', 'bot', 'gateway', 'sandbox', 'wizard', 'migrate', 'security', 'persistence', 'paths', 'claw', 'github', 'managed', 'flow', 'dashboard', 'backends', 'audit']
+# Single source of truth lives in the import-free ``_verbs`` module so the
+# unified dispatcher can read it without importing this builder (#4327).
+from ._verbs import LEGACY_SPECIAL_COMMANDS  # noqa: E402  (re-exported)
 
 
 # Bare verbs that look like a top-level command but do not exist as one.
@@ -78,6 +75,18 @@ def classify_unknown_command(command: Optional[str], special_commands: Sequence[
     return None
 
 
+def _validate_framework_option(name: str) -> str:
+    if name.lower() == "ag2":
+        from praisonai.framework_adapters.validators import assert_framework_available
+
+        try:
+            assert_framework_available(name)
+        except ImportError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return "ag2"
+    return name
+
+
 def build_argument_parser(in_test_env: bool):
     """Build ArgumentParser and parse argv. Returns (args, unknown_args, special_commands)."""
     special_commands = list(LEGACY_SPECIAL_COMMANDS)
@@ -86,14 +95,15 @@ def build_argument_parser(in_test_env: bool):
     try:
         list_framework_choices = _fw_registry_module().list_framework_choices
         _framework_choices = list_framework_choices(include_unavailable=True) or [
-            "ag2", "autogen", "crewai", "praisonai",
+            "autogen", "crewai", "praisonai",
         ]
     except ImportError:
         # Only fall back to the static list when the adapter layer itself
         # cannot be imported; genuine registry discovery errors should surface.
-        _framework_choices = ["ag2", "autogen", "crewai", "praisonai"]
+        _framework_choices = ["autogen", "crewai", "praisonai"]
     parser.add_argument(
         "--framework",
+        type=_validate_framework_option,
         choices=_framework_choices,
         help="Specify the agent framework (discovered from installed adapters)",
     )
@@ -108,6 +118,8 @@ def build_argument_parser(in_test_env: bool):
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum retry attempts for scheduled deployments")
     parser.add_argument("--model", type=str, help="Model name")
     parser.add_argument("--llm", type=str, help="LLM model to use for direct prompts")
+    parser.add_argument("--server-side-conversation", action="store_true",
+                        help="Reuse provider-stored Responses history for direct prompts (opt-in)")
     parser.add_argument("--hf", type=str, help="Hugging Face model name")
     parser.add_argument("--ollama", type=str, help="Ollama model name")
     parser.add_argument("--dataset", type=str, help="Dataset name for training", default="yahma/alpaca-cleaned")
@@ -262,17 +274,17 @@ def build_argument_parser(in_test_env: bool):
 
 
     # P8/G11: Tool timeout - prevent slow tools from blocking
-    parser.add_argument("--tool-timeout", type=int, default=60,
+    parser.add_argument("--tool-timeout", type=int, default=None,
                       help="Timeout in seconds for each tool call (default: 60)")
 
     # Tool retry policy - handle transient failures with exponential backoff
-    parser.add_argument("--tool-retry-attempts", type=int, default=3,
-                      help="Maximum retry attempts for tool failures (default: 3)")
-    parser.add_argument("--tool-retry-delay", type=int, default=1000,
+    parser.add_argument("--tool-retry-attempts", type=int, default=None,
+                      help="How often a tool that fails is tried in all; 1 means no retry (default: 3)")
+    parser.add_argument("--tool-retry-delay", type=int, default=None,
                       help="Initial retry delay in milliseconds (default: 1000)")
-    parser.add_argument("--tool-retry-backoff", type=float, default=2.0,
+    parser.add_argument("--tool-retry-backoff", type=float, default=None,
                       help="Retry backoff multiplier (default: 2.0)")
-    parser.add_argument("--tool-retry-on", type=str, default="timeout,rate_limit,connection_error",
+    parser.add_argument("--tool-retry-on", type=str, default=None,
                       help="Error types to retry (comma-separated, default: timeout,rate_limit,connection_error)")
 
     # Tool Approval - control tool execution approval
@@ -351,6 +363,7 @@ def build_argument_parser(in_test_env: bool):
     # Agent Scheduler - for schedule command
     parser.add_argument("--interval", dest="schedule_interval", type=str, help="Schedule interval (e.g., 'hourly', '*/30m', 'daily')")
     parser.add_argument("--schedule-max-retries", dest="schedule_max_retries", type=int, help="Maximum retry attempts for scheduled execution")
+    parser.add_argument("--deliver", dest="schedule_deliver", type=str, help="Chat target for each scheduled result (e.g., 'telegram:123456')")
     parser.add_argument("--timeout", type=int, help="Maximum execution time per run in seconds")
     parser.add_argument('--max-cost', type=float, help='Maximum total cost budget in USD')
     parser.add_argument('--daemon', action='store_true', help=argparse.SUPPRESS)  # Hidden flag for daemon mode
@@ -380,6 +393,15 @@ def build_argument_parser(in_test_env: bool):
     else:
         args, unknown_args = parser.parse_known_args()
     _normalize_max_tokens(args)
+    args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
+    if not args._tool_timeout_explicit:
+        args.tool_timeout = 60
+    # As for --tool-timeout: a default must not replace a policy set in YAML.
+    retry_defaults = {"tool_retry_attempts": 3, "tool_retry_delay": 1000, "tool_retry_backoff": 2.0,
+                      "tool_retry_on": "timeout,rate_limit,connection_error"}
+    args._tool_retry_explicit = {flag for flag in retry_defaults if getattr(args, flag, None) is not None}
+    for flag in retry_defaults.keys() - args._tool_retry_explicit:
+        setattr(args, flag, retry_defaults[flag])
     return args, unknown_args, special_commands
 
 

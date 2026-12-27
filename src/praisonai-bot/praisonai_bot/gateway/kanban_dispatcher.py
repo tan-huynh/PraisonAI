@@ -11,11 +11,13 @@ import logging
 import math
 import os
 import re
+import signal
 import subprocess
+import threading
 import time
 from typing import Dict, Any, List, Optional
 
-from .._guarded_subprocess import run_guarded
+from .._guarded_subprocess import _kill_process_group, run_guarded
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +86,19 @@ class KanbanDispatcher:
         )
         self.running_tasks: Dict[str, subprocess.Popen] = {}
         self._task_runs: Dict[str, int] = {}  # task_id -> open run_id
+        self._pending_run_closes: Dict[int, Dict[str, Any]] = {}
         self.worker_id = f"gateway_{os.getpid()}"
+
+    # Serialises blocking git/SQLite work handed to worker threads, so two
+    # integrations never run git concurrently in the same base checkout.
+    _blocking_lock = threading.Lock()
+
+    async def _run_blocking(self, fn, *args):
+        """Run a blocking (git / SQLite) helper off the event loop."""
+        def _locked():
+            with self._blocking_lock:
+                return fn(*args)
+        return await asyncio.to_thread(_locked)
 
     def _close_run_safe(self, store, run_id, outcome, *, summary=None, metadata=None, error=None) -> bool:
         """Close a run, swallowing errors so dispatch stays resilient.
@@ -95,12 +109,17 @@ class KanbanDispatcher:
         """
         try:
             store.close_run(run_id, outcome, summary=summary, metadata=metadata, error=error)
+            self._pending_run_closes.pop(run_id, None)
             return True
         except Exception as e:
+            self._pending_run_closes[run_id] = {
+                'outcome': outcome, 'summary': summary,
+                'metadata': metadata, 'error': error,
+            }
             logger.warning(f"Failed to close run {run_id} ({outcome}): {e}")
             return False
 
-    def _record_failure_safe(self, store, task_id, *, error=None):
+    def _record_failure_safe(self, store, task_id, *, error=None, run_id=None):
         """Record a failure / circuit-breaker check, swallowing errors.
 
         Returns a tri-state:
@@ -109,7 +128,7 @@ class KanbanDispatcher:
             None  -> failure accounting did NOT persist; do not blindly retry
         """
         try:
-            return store.record_failure(task_id, error=error)
+            return store.record_failure(task_id, error=error, run_id=run_id)
         except Exception as e:
             logger.warning(f"Failed to record failure for task {task_id}: {e}")
             return None
@@ -117,27 +136,15 @@ class KanbanDispatcher:
     def _retry_pending_run_closes(self, store):
         """Retry closing runs whose close failed transiently on a prior cycle.
 
-        A run id stays in ``_task_runs`` after its task leaves ``running_tasks``
-        only when ``_close_run_safe`` returned False (transient store error).
-        Those entries would otherwise never be revisited until shutdown, leaving
-        the run open and ``tasks.current_run_id`` stale. Close them as failed
-        (the worker already exited) and forget the id once the close persists.
+        Replay the original outcome and fields, even after process/log cleanup
+        or a later attempt replaces the task's active run. A failed database
+        write must not turn a completed worker into a failed run.
         """
-        if not self._task_runs:
-            return
-        for task_id in list(self._task_runs.keys()):
-            if task_id in self.running_tasks:
-                # Still active; its close is handled by the per-process loop.
-                continue
-            run_id = self._task_runs.get(task_id)
-            if run_id is None:
-                self._task_runs.pop(task_id, None)
-                continue
-            if self._close_run_safe(
-                store, run_id, 'failed',
-                error='Run close retried after a prior transient store error',
-            ):
-                self._task_runs.pop(task_id, None)
+        for run_id, fields in list(self._pending_run_closes.items()):
+            if self._close_run_safe(store, run_id, **fields):
+                for task_id, tracked_run in list(self._task_runs.items()):
+                    if tracked_run == run_id:
+                        self._task_runs.pop(task_id)
 
     def _get_kanban_store(self):
         """Get kanban store instance."""
@@ -196,8 +203,13 @@ class KanbanDispatcher:
         if not store:
             return 0
         
-        # Clean up completed processes first
-        self._cleanup_completed_tasks(store)
+        # Clean up completed processes first. Integration runs several git
+        # commands, so keep it off the event loop.
+        await self._run_blocking(self._cleanup_completed_tasks, store)
+
+        # Prove liveness for our own children before the reclaim sweep runs,
+        # so a healthy long-running worker is never mistaken for a stale one.
+        self._heartbeat_children(store)
 
         # Reclaim stale/crashed claims before dispatching new work so that
         # tasks stranded by dead workers return to 'ready' and get re-dispatched.
@@ -221,6 +233,14 @@ class KanbanDispatcher:
         
         spawned = 0
         for task in ready_tasks[:available_slots]:
+            live = self.running_tasks.get(task.id)
+            if live is not None and live.poll() is None:
+                # Never overwrite the handle of a still-running worker.
+                logger.error(
+                    "Task %s is 'ready' but its worker (pid %s) is still running; "
+                    "skipping re-dispatch", task.id, live.pid,
+                )
+                continue
             try:
                 # Try to claim the task atomically with a lease + owner PID.
                 claimed = self._claim_task(store, task)
@@ -245,8 +265,24 @@ class KanbanDispatcher:
                         )
                     continue
 
-                # Spawn worker process
-                success = await self._spawn_worker(task, store)
+                # Spawn worker process. If the dispatcher is stopped while the
+                # worktree is being prepared, no worker exists yet: close the
+                # run and hand the claim back before propagating.
+                try:
+                    success = await self._spawn_worker(task, store)
+                except asyncio.CancelledError:
+                    self._close_run_safe(
+                        store, run_id, 'failed',
+                        error='Dispatcher stopped before worker spawn',
+                    )
+                    try:
+                        store.release_claim(task.id, self.worker_id)
+                    except Exception as release_err:
+                        logger.error(
+                            "Failed to release claim for %s on cancel: %s",
+                            task.id, release_err,
+                        )
+                    raise
                 if not success:
                     # Failed to spawn: close run as failed, count it, and only
                     # release the claim for retry when the failure was recorded
@@ -256,10 +292,10 @@ class KanbanDispatcher:
                         error='Failed to spawn worker process'
                     )
                     circuit_broken = self._record_failure_safe(
-                        store, task.id, error='Failed to spawn worker process'
+                        store, task.id, error='Failed to spawn worker process', run_id=run_id
                     )
                     if circuit_broken is False:
-                        store.release_claim(task.id, self.worker_id)
+                        store.release_claim(task.id, self.worker_id, run_id=run_id)
                     continue
 
                 # Worker is now running. From here on we MUST NOT release the
@@ -394,21 +430,86 @@ class KanbanDispatcher:
                 (pid, datetime.now(timezone.utc).isoformat(), task_id, self.worker_id),
             )
 
+    def _heartbeat_children(self, store: Any):
+        """Renew lease + heartbeat for every child worker that is still alive.
+
+        The spawned worker cannot heartbeat for itself, so the supervisor that
+        holds its ``Popen`` handle does it. If the claim is gone (an operator
+        released or moved the card), the child is terminated rather than left
+        running unowned.
+        """
+        beat = getattr(store, 'heartbeat', None)
+        if beat is None:
+            return
+        for task_id, process in list(self.running_tasks.items()):
+            if process.poll() is not None:
+                continue
+            try:
+                owned = beat(task_id, self.worker_id, ttl_seconds=self.claim_ttl_seconds)
+            except Exception as e:
+                logger.debug(f"Heartbeat for task {task_id} failed: {e}")
+                continue
+            if not owned:
+                logger.warning(
+                    f"Lost claim on task {task_id} while worker {process.pid} "
+                    f"was running; terminating it"
+                )
+                self._terminate_unowned(store, task_id, process)
+
+    def _terminate_unowned(self, store: Any, task_id: str, process: subprocess.Popen):
+        """Stop a child whose claim is no longer ours and forget its tracking."""
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        except OSError as e:
+            logger.error(f"Failed to terminate worker for task {task_id}: {e}")
+        self.running_tasks.pop(task_id, None)
+        entry = getattr(self, '_worktrees', {}).get(task_id)
+        if entry:
+            # Lossless teardown: keep tracking (and say why) if work remains.
+            preserved = self._remove_worktree(*entry)
+            if preserved is None:
+                self._worktrees.pop(task_id, None)
+            else:
+                try:
+                    store.add_comment(
+                        task_id, self.worker_id,
+                        f"worktree_preserved at {entry[0]}: {preserved}",
+                    )
+                except Exception:
+                    pass
+        log_path = getattr(self, '_temp_logs', {}).pop(task_id, None)
+        if log_path:
+            try:
+                os.unlink(log_path)
+            except OSError:
+                pass
+        run_id = self._task_runs.get(task_id)
+        if run_id is None or self._close_run_safe(
+            store, run_id, 'failed',
+            error='Claim lost while worker was running; worker terminated',
+        ):
+            self._task_runs.pop(task_id, None)
+
     def _reclaim_stale_claims(self, store: Any):
         """Sweep running tasks and reclaim those stranded by dead/stale workers."""
-        reclaim = getattr(store, 'reclaim_stale_claims', None)
-        if reclaim is None:
-            return
         try:
-            reclaimed = reclaim(stale_timeout_seconds=self.stale_timeout_seconds)
-        except TypeError:
-            reclaimed = reclaim()
+            reclaimed = store.reclaim_stale_claims_with_runs(
+                stale_timeout_seconds=self.stale_timeout_seconds
+            )
         except Exception as e:
             logger.error(f"Error during stale-claim reclamation: {e}")
             return
 
-        for task_id in reclaimed or []:
+        for task_id, run_id in reclaimed.items():
             logger.warning(f"Reclaimed stale kanban task {task_id} back to 'ready'")
+            # The store closed the abandoned run as 'crashed' atomically with
+            # the reclaim; count the attempt so the circuit breaker sees it.
+            self._record_failure_safe(
+                store, task_id, error='Worker died or went stale; claim reclaimed', run_id=run_id
+            )
             # The running -> ready transition is announced as
             # KANBAN_TASK_MOVED (reclaimed=True) by the store itself;
             # 'KANBAN_TASK_RECLAIMED' was never a HookEvent member and so
@@ -584,6 +685,11 @@ class KanbanDispatcher:
             return f"worktree removal error: {e}"
         return None
 
+    def _discard_worktree(self, path: str, branch: str) -> None:
+        """Remove a worktree and branch that no worker ever used."""
+        if self._remove_worktree(path, force=True) is None:
+            self._run_git("branch", "-D", branch)
+
     def _commit_worktree_changes(self, path: str, branch: str) -> None:
         """Commit any uncommitted edits the worker left in its worktree.
 
@@ -724,7 +830,22 @@ class KanbanDispatcher:
             # cwd so nothing regresses.
             worktree_path = None
             if getattr(task, 'workspace_kind', 'default') == 'worktree':
-                worktree_path = self._prepare_worktree(task, store)
+                prep = asyncio.ensure_future(
+                    self._run_blocking(self._prepare_worktree, task, store)
+                )
+                try:
+                    worktree_path = await asyncio.shield(prep)
+                except asyncio.CancelledError:
+                    # The thread keeps running after cancellation. Let it
+                    # finish, then drop the fresh (unused) worktree and branch
+                    # so a retry can recreate them with `worktree add -b`.
+                    path = await asyncio.shield(prep)
+                    if path:
+                        await self._run_blocking(
+                            self._discard_worktree, path,
+                            f"kanban/{self._safe_task_id(task.id)}",
+                        )
+                    raise
                 if worktree_path:
                     if not hasattr(self, '_worktrees'):
                         self._worktrees = {}
@@ -749,10 +870,16 @@ class KanbanDispatcher:
                 process = subprocess.Popen(
                     cmd,
                     env=env,
+                    # `run` adds piped input to its prompt, and an approval
+                    # question would read it: not from the gateway's stdin.
+                    stdin=subprocess.DEVNULL,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
                     text=True,
                     cwd=worktree_path,
+                    # Own process group so shutdown can stop the worker's
+                    # descendants too (POSIX; ignored on Windows).
+                    start_new_session=(os.name != 'nt'),
                 )
             # parent FD closed here; child still has its duped copy
             
@@ -796,13 +923,11 @@ class KanbanDispatcher:
                 "-m",
                 "praisonai_code",
                 "run",
-                "--prompt",
                 f'Task: {task.title}\n\nDetails: {task.body}',
             ]
         return [
             runner,
             "run",
-            "--prompt",
             f'Task: {task.title}\n\nDetails: {task.body}',
         ]
     
@@ -827,7 +952,8 @@ class KanbanDispatcher:
             if poll_result is not None:
                 # Process completed
                 completed.append(task_id)
-                
+                run_id = self._task_runs.get(task_id)
+
                 try:
                     # Get return code
                     return_code = process.returncode
@@ -843,11 +969,6 @@ class KanbanDispatcher:
                             stdout_data = f"<log read error: {e}>"
                     else:
                         stdout_data = "<no log available>"
-                    
-                    # Peek (do not pop) the open run id. We only forget it once
-                    # the run is durably closed so a transient close failure does
-                    # not leave a stale current_run_id we can no longer retry.
-                    run_id = self._task_runs.get(task_id)
                     
                     # Update task based on exit code
                     if return_code == 0:
@@ -901,7 +1022,7 @@ class KanbanDispatcher:
                         else:
                             self._task_runs.pop(task_id, None)
                         circuit_broken = self._record_failure_safe(
-                            store, task_id, error=error_text
+                            store, task_id, error=error_text, run_id=run_id
                         )
                         if circuit_broken is True:
                             # Task already auto-blocked by record_failure
@@ -912,19 +1033,20 @@ class KanbanDispatcher:
                                 f"{return_code})\n\nLast output:\n{stdout_data[:500]}"
                             )
                         elif circuit_broken is False:
-                            # Below the retry limit: release so it can be retried
-                            store.add_comment(
-                                task_id,
-                                self.worker_id,
-                                f"Task attempt failed with exit code {return_code} "
-                                f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
-                            )
                             try:
-                                store.release_claim(task_id, self.worker_id)
+                                released = store.release_claim(task_id, self.worker_id, run_id=run_id)
                             except Exception as release_err:
                                 logger.warning(
                                     f"Failed to release claim for retry of {task_id}: {release_err}"
                                 )
+                            else:
+                                if released:
+                                    store.add_comment(
+                                        task_id,
+                                        self.worker_id,
+                                        f"Task attempt failed with exit code {return_code} "
+                                        f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
+                                    )
                         else:
                             # Failure accounting did not persist: do NOT blindly
                             # release for retry, which could bypass the circuit
@@ -948,9 +1070,19 @@ class KanbanDispatcher:
                 
                 except Exception as e:
                     logger.error(f"Error processing completed task {task_id}: {e}")
-                    # Release claim as fallback
+                    if (
+                        run_id is not None
+                        and self._task_runs.get(task_id) == run_id
+                        and run_id not in self._pending_run_closes
+                    ):
+                        if self._close_run_safe(
+                            store, run_id, 'failed',
+                            error=f"Cleanup failed before closing run: {e}",
+                        ):
+                            self._task_runs.pop(task_id, None)
+                    # Release only the claim associated with this attempt.
                     try:
-                        store.release_claim(task_id, self.worker_id)
+                        store.release_claim(task_id, self.worker_id, run_id=run_id)
                     except Exception as release_err:
                         logger.error(
                             "Failed to release claim during cleanup for task %s: %s",
@@ -1005,30 +1137,27 @@ class KanbanDispatcher:
             while self.running_tasks and (time.time() - start_time) < timeout:
                 store = self._get_kanban_store()
                 if store:
-                    self._cleanup_completed_tasks(store)
+                    await self._run_blocking(self._cleanup_completed_tasks, store)
                 await asyncio.sleep(1)
             
-            # Force terminate remaining tasks
+            # Force terminate remaining tasks: signal every worker group
+            # first, then wait for them together off the event loop.
             store = self._get_kanban_store()
             for task_id, process in self.running_tasks.items():
                 logger.warning(f"Force terminating task {task_id}")
-                try:
-                    process.terminate()
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                _terminate_worker(process)
+            await asyncio.gather(*(
+                asyncio.to_thread(_wait_quiet, process, 5)
+                for process in self.running_tasks.values()
+            ))
+            for task_id, process in self.running_tasks.items():
+                if process.poll() is None:
                     logger.warning(f"Task {task_id} did not terminate in 5s; sending SIGKILL")
-                    try:
-                        process.kill()
-                    except OSError as kill_err:
-                        logger.error(f"Failed to kill task {task_id}: {kill_err}")
-                except OSError as os_err:
-                    logger.error(f"OS error while terminating task {task_id}: {os_err}")
-                    try:
-                        process.kill()
-                    except OSError as kill_err:
-                        logger.error(f"Failed to kill task {task_id}: {kill_err}")
-                # KeyboardInterrupt, SystemExit, CancelledError now propagate as intended
+                # Even if the worker exited, a descendant may have ignored
+                # SIGTERM, so always finish off the whole group.
+                _kill_worker_group(process)
 
+            for task_id in list(self.running_tasks):
                 # Close any open run for the interrupted attempt so we do not
                 # leave dangling task_runs rows / stale current_run_id pointers.
                 run_id = self._task_runs.pop(task_id, None)
@@ -1042,6 +1171,49 @@ class KanbanDispatcher:
             self._task_runs.clear()
         
         logger.info("Kanban dispatcher shutdown complete")
+
+
+def _terminate_worker(process: subprocess.Popen) -> None:
+    """Ask a worker and its descendants to exit (SIGTERM to its group)."""
+    try:
+        if os.name != 'nt':
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except OSError:
+        try:
+            process.terminate()
+        except OSError as err:
+            logger.error(f"Failed to terminate worker {process.pid}: {err}")
+
+
+def _kill_worker_group(process: subprocess.Popen) -> None:
+    """SIGKILL a worker's group, even after the worker itself was reaped.
+
+    The worker leads its own session, so its group id equals its pid and the
+    group stays addressable while any descendant is alive.
+    """
+    if os.name == 'nt':
+        if process.poll() is None:
+            _kill_process_group(process)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass  # group already empty
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _wait_quiet(process: subprocess.Popen, timeout: float) -> None:
+    """Wait for a process, ignoring a timeout (the caller escalates)."""
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 # Global dispatcher management functions

@@ -27,6 +27,14 @@ from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 from praisonai_bot.scheduler import _standalone_sender as ss
 
 
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """A run without a live handler sends what waits in the outbox under the home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+
+
 class FakeRunner:
     def __init__(self):
         self.runs: List[dict] = []
@@ -74,6 +82,54 @@ def test_resolver_known_and_unknown():
     assert ss.resolve_standalone_sender("irc") is None
     assert ss.resolve_standalone_sender("") is None
     assert ss.resolve_standalone_sender(None) is None  # type: ignore[arg-type]
+
+
+def test_plugin_descriptor_sender_used_when_no_live_handler(monkeypatch):
+    """A ``praisonai.channels`` plugin's declared sender works gateway-less (#6099)."""
+    from praisonai_bot.bots import _registry
+
+    sent: list = []
+
+    class _MatrixDescriptor:
+        config_fields: list = []
+        system_prompt_hint = ""
+
+        async def standalone_sender(self, target, text):
+            sent.append((target.channel_id, target.account, text))
+
+    monkeypatch.setattr(
+        _registry, "get_platform_descriptor",
+        lambda name: _MatrixDescriptor() if name == "matrix" else None,
+    )
+    assert ss.resolve_standalone_sender("irc") is None
+
+    ex = _agent_executor(delivery_handler=None)
+    job = _job(deliver="matrix:#room")
+    job.delivery.account = "workspace"
+    result = _run(ex._execute_one(job))
+
+    assert result.delivered is True
+    assert result.delivery_error is None
+    assert sent == [("#room", "workspace", "echo:hello")]
+
+
+def test_plugin_descriptor_sync_sender_supported(monkeypatch):
+    """A plugin may declare a plain (non-async) sender."""
+    from praisonai_bot.bots import _registry
+
+    sent: list = []
+
+    class _SyncDescriptor:
+        def standalone_sender(self, target, text):
+            sent.append(text)
+
+    monkeypatch.setattr(_registry, "get_platform_descriptor", lambda name: _SyncDescriptor())
+
+    ex = _agent_executor(delivery_handler=None)
+    result = _run(ex._execute_one(_job(deliver="matrix:#room")))
+
+    assert result.delivered is True
+    assert sent == ["echo:hello"]
 
 
 # ── executor fallback ────────────────────────────────────────────────
@@ -131,6 +187,28 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
 
 
+def test_saved_account_requires_live_delivery(monkeypatch):
+    sent = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "default-token")
+    monkeypatch.setattr(ss, "_post_json", lambda *args, **kwargs: sent.append(args))
+    job = _job()
+    job.delivery.account = "work"
+    job = ScheduleJob.from_dict(job.to_dict())
+
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(job))
+
+    assert result.status == "succeeded"
+    assert result.delivered is False
+    assert "run the gateway" in result.delivery_error
+    assert sent == []
+
+
+def test_account_named_after_its_platform_is_the_default_one():
+    """The gateway stamps a channel called "telegram" as account "telegram"."""
+    default = ss.resolve_standalone_sender("telegram")
+    assert ss.resolve_standalone_sender("Telegram", account="telegram") is default
+
+
 def test_unsupported_platform_records_delivery_error():
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="irc:chan")))
@@ -173,28 +251,43 @@ def test_long_message_is_chunked(monkeypatch):
     assert "".join(p["text"] for p in captured) == long_agent
 
 
-def test_discord_thread_id_sets_message_reference(monkeypatch):
+@pytest.mark.parametrize("is_thread", [True, False])
+def test_discord_thread_is_the_channel_and_a_message_gets_a_reply(monkeypatch, is_thread):
     captured: list = []
 
     def fake_post(url, payload, headers=None):
-        captured.append((url, payload))
+        channel = url.split("/channels/")[1].split("/")[0]
+        if channel == "777" and not is_thread:
+            raise ss._HttpSendError(404, "Unknown Channel")
+        captured.append((channel, payload))
 
     monkeypatch.setattr(ss, "_post_json", fake_post)
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "D0KEN")
 
-    ex = _agent_executor(delivery_handler=None)
-    # discord:<channel>:<thread/message id> → message_reference reply.
-    result = _run(ex._execute_one(_job(deliver="discord:999:777")))
+    # discord:<channel>:<thread or message id>
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(_job(deliver="discord:999:777")))
 
     assert result.delivered is True
-    assert captured, "expected a discord send"
-    url, payload = captured[0]
-    assert "/channels/999/messages" in url
-    assert payload["content"] == "echo:hello"
-    ref = payload.get("message_reference")
-    assert ref is not None
-    assert ref["message_id"] == "777"
-    assert ref["channel_id"] == "999"
+    if is_thread:
+        assert captured == [("777", {"content": "echo:hello"})]
+    else:
+        reference = {"message_id": "777", "channel_id": "999", "fail_if_not_exists": False}
+        assert captured == [("999", {"content": "echo:hello", "message_reference": reference})]
+
+
+def test_discord_thread_the_bot_may_not_post_in_is_a_failure(monkeypatch):
+    """The parent channel can have other readers, so it is no replacement."""
+    urls: list = []
+
+    def fake_post(url, payload, headers=None):
+        urls.append(url)
+        raise ss._HttpSendError(403, "Missing Access")
+
+    monkeypatch.setattr(ss, "_post_json", fake_post)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "D0KEN")
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(_job(deliver="discord:999:777")))
+    assert result.delivered is False
+    assert len(urls) == 1 and "/channels/777/" in urls[0]
 
 
 def test_home_channel_registry_fallback(monkeypatch, tmp_path):
@@ -228,7 +321,7 @@ def test_live_handler_still_wins(monkeypatch):
     live: list = []
 
     async def deliver(target, text):
-        live.append((target.channel_id, text))
+        live.append((target.channel_id, target.account, text))
 
     def _boom(url, payload, headers=None):
         raise AssertionError("standalone sender must not be used with a live handler")
@@ -236,10 +329,12 @@ def test_live_handler_still_wins(monkeypatch):
     monkeypatch.setattr(ss, "_post_json", _boom)
 
     ex = _agent_executor(delivery_handler=deliver)
-    result = _run(ex._execute_one(_job()))
+    job = _job()
+    job.delivery.account = "work"
+    result = _run(ex._execute_one(job))
 
     assert result.delivered is True
-    assert live == [("123", "echo:hello")]
+    assert live == [("123", "work", "echo:hello")]
 
 
 def test_a_failed_delivery_is_not_recorded_as_delivered():
@@ -348,6 +443,62 @@ def test_failed_failure_summary_is_not_recorded_as_delivered():
     assert "telegram:42" in (result.delivery_error or "")
 
 
+def _boom_executor(sent):
+    async def deliver(target, text):
+        sent.append((target.channel, target.channel_id, text))
+
+    return ScheduledAgentExecutor(
+        runner=FakeRunner(),
+        agent_resolver=lambda aid: _BoomAgent(),
+        delivery_handler=deliver,
+        run_policy=_DeliverOnFailurePolicy(),
+    )
+
+
+def test_failure_summary_routes_to_failure_delivery():
+    """A set ``failure_delivery`` receives the failure notice instead of the
+    result lane (#6255)."""
+    sent: list = []
+    job = _job(deliver="slack:metrics")
+    job.failure_delivery = DeliveryTarget.parse("slack:ops")
+    result = _run(_boom_executor(sent)._execute_one(job))
+
+    assert result.status == "failed"
+    assert [(c, cid) for c, cid, _ in sent] == [("slack", "ops")]
+
+
+def test_failure_delivery_none_suppresses_notice():
+    """``failure_delivery`` of ``none`` keeps failure noise out of every
+    channel while the run is still recorded as failed (#6255)."""
+    sent: list = []
+    job = _job(deliver="slack:metrics")
+    job.failure_delivery = DeliveryTarget.parse("none")
+    result = _run(_boom_executor(sent)._execute_one(job))
+
+    assert result.status == "failed"
+    assert sent == []
+
+
+def test_failure_delivery_origin_resolves_to_job_origin():
+    """An ``origin`` failure lane resolves to the job's origin instead of
+    dispatching an unresolved routing token (#6255)."""
+    sent: list = []
+    job = _job(deliver="slack:metrics")
+    job.origin = DeliveryTarget.parse("telegram:42")
+    job.failure_delivery = DeliveryTarget.parse("origin")
+    _run(_boom_executor(sent)._execute_one(job))
+
+    assert [(c, cid) for c, cid, _ in sent] == [("telegram", "42")]
+
+
+def test_failure_delivery_round_trips_and_defaults_absent():
+    job = _job(deliver="slack:metrics")
+    assert "failure_delivery" not in job.to_dict()
+    job.failure_delivery = DeliveryTarget.parse("slack:ops")
+    restored = ScheduleJob.from_dict(job.to_dict())
+    assert restored.failure_delivery.channel_id == "ops"
+
+
 # ── new-platform standalone senders (#4050) ──────────────────────────
 
 
@@ -360,6 +511,7 @@ def test_whatsapp_standalone_send(monkeypatch):
     monkeypatch.setattr(ss, "_post_json", fake_post)
     monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "WATOKEN")
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "PN123")
+    monkeypatch.delenv("WHATSAPP_GRAPH_API_VERSION", raising=False)
 
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="whatsapp:15551234")))
@@ -367,7 +519,9 @@ def test_whatsapp_standalone_send(monkeypatch):
     assert result.delivered is True
     assert captured, "expected a whatsapp send"
     url, payload, headers = captured[0]
-    assert "/PN123/messages" in url
+    from praisonai_bot.bots.whatsapp import GRAPH_API_VERSION
+
+    assert url == f"https://graph.facebook.com/{GRAPH_API_VERSION}/PN123/messages"
     assert payload["to"] == "15551234"
     assert payload["text"]["body"] == "echo:hello"
     assert headers["Authorization"] == "Bearer WATOKEN"

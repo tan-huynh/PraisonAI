@@ -101,16 +101,19 @@ def get_praisonai_deploy_dir() -> Path:
 
 def run(cmd: list[str], cwd: Optional[Path] = None, check: bool = True, silent: bool = False) -> subprocess.CompletedProcess:
     """Run a command and print it."""
+    # flush=True everywhere: in CI stdout is a pipe (block-buffered) while
+    # stderr is not, so without it a command's error text lands far above
+    # the "$ cmd" line and the failure looks like it printed nothing.
     if not silent:
-        print(f"$ {' '.join(cmd)}")
+        print(f"$ {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if not silent:
         if result.stdout:
-            print(result.stdout)
+            print(result.stdout, flush=True)
         if result.stderr:
-            print(result.stderr, file=sys.stderr)
+            print(result.stderr, file=sys.stderr, flush=True)
     if check and result.returncode != 0:
-        print(f"❌ Command failed with exit code {result.returncode}")
+        print(f"❌ Command failed with exit code {result.returncode}: {' '.join(cmd)}", flush=True)
         sys.exit(1)
     return result
 
@@ -280,7 +283,20 @@ def bump_version(
         [(r'v[0-9]+\.[0-9]+\.[0-9]+', f'v{new_version}')],
         root
     )
-    
+
+    # 4b. MCP Registry manifest (server and package version) and the pin
+    # example in the Docker guide; both drifted when they were bumped by hand.
+    print("\n🧩 MCP Registry manifest and Docker guide:")
+    update_file(
+        praisonai_dir / "server.json",
+        [(r'"version": "[0-9][^"]*"', f'"version": "{new_version}"')],
+        root
+    )
+    readme_patterns = [(r'"praisonai==[0-9.]+"', f'"praisonai=={new_version}"')]
+    if agents_version:
+        readme_patterns.append((r'"praisonaiagents==[0-9.]+"', f'"praisonaiagents=={agents_version}"'))
+    update_file(root / "docker/README.md", readme_patterns, root)
+
     # 5. Update praisonaiagents dependency if specified
     if agents_version:
         print(f"\n📦 Updating praisonaiagents dependency to {agents_version}:")
@@ -540,7 +556,9 @@ def validate_dependencies(
     return False
 
 
-def release(version: str, use_frozen_lock: bool = False, no_add_all: bool = False):
+def release(
+    version: str, use_frozen_lock: bool = False, no_add_all: bool = False, *, smoke_wheel: bool = False
+):
     """Run the release process."""
     root = get_project_root()
     praisonai_dir = get_praisonai_dir()
@@ -572,6 +590,9 @@ def release(version: str, use_frozen_lock: bool = False, no_add_all: bool = Fals
     # 3. uv build
     print("\n🔨 Running uv build...")
     run(["uv", "build"], cwd=praisonai_dir)
+    if smoke_wheel:
+        script = root / ".github/scripts/smoke-pypi-wheel.sh"
+        run(["bash", str(script), "praisonai", version], cwd=praisonai_dir)
     
     # 4. Git add and commit
     print("\n📝 Committing changes...")
@@ -584,6 +605,8 @@ def release(version: str, use_frozen_lock: bool = False, no_add_all: bool = Fals
         "docker/Dockerfile.dev", 
         "docker/Dockerfile.ui",
         "src/praisonai/praisonai.rb",
+        "src/praisonai/server.json",
+        "docker/README.md",
         "src/praisonai/pyproject.toml",
         "src/praisonai/uv.lock",
         "src/praisonai/README.md",
@@ -593,6 +616,7 @@ def release(version: str, use_frozen_lock: bool = False, no_add_all: bool = Fals
         "src/praisonai-code/praisonai_code/__init__.py",
         "src/praisonai-code/uv.lock",
         "src/praisonai-bot/pyproject.toml",
+        "src/praisonai-bot/README.md",
         "src/praisonai-bot/praisonai_bot/_version.py",
         "src/praisonai-bot/uv.lock",
         "src/praisonai-train/pyproject.toml",
@@ -842,6 +866,12 @@ Examples:
         help="Do NOT run 'git add -A'. Instead, only stage explicitly updated release files."
     )
     
+    parser.add_argument(
+        "--smoke-wheel",
+        action="store_true",
+        help="Verify a fresh wheel install and an upgrade before committing the release"
+    )
+
     args = parser.parse_args()
     
     # Validate version format
@@ -1025,7 +1055,10 @@ Examples:
         sys.exit(1)
     
     # Run release
-    release(args.version, use_frozen_lock=patch_release, no_add_all=args.no_add_all)
+    release(
+        args.version, use_frozen_lock=patch_release, no_add_all=args.no_add_all,
+        smoke_wheel=args.smoke_wheel,
+    )
 
 
 if __name__ == "__main__":

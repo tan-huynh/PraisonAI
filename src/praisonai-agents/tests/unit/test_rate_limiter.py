@@ -6,7 +6,45 @@ These tests are written FIRST before implementation.
 
 import pytest
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+
+class _FakeClock:
+    """A frozen clock that only moves when the limiter sleeps.
+
+    ``install`` swaps the limiter's clock and both sleeps, then calls
+    ``reset()`` so the bucket's last-refill time is read from THIS clock.
+    Swapping ``_get_time`` alone leaves ``_last_update`` on the host's
+    ``time.monotonic()``: the first refill then sees a huge negative elapsed
+    time, and for some host clock values float rounding leaves the bucket at
+    0.9999999999998 tokens with a wait too small to move the fake clock, so
+    ``acquire()`` loops forever (the 120 s pytest-timeout seen in CI).
+    """
+
+    def __init__(self, max_sleeps=1000):
+        self.now = 0.0
+        self.sleeps = []
+        self._max_sleeps = max_sleeps
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > self._max_sleeps:
+            raise AssertionError(f"limiter slept {len(self.sleeps)} times; it is spinning")
+        self.now += seconds
+
+    async def async_sleep(self, seconds):
+        self.sleep(seconds)
+
+    def install(self, limiter):
+        limiter._get_time = self.time
+        limiter._sleep = self.sleep
+        limiter._async_sleep = self.async_sleep
+        limiter.reset()
+        return self
 
 
 class TestRateLimiterBasic:
@@ -46,21 +84,39 @@ class TestRateLimiterBasic:
         # Very low rate: 6 per minute = 1 per 10 seconds
         # But we'll use a mock clock to test without waiting
         limiter = RateLimiter(requests_per_minute=6)
-        
-        # Inject a mock clock for testing
-        mock_time = [0.0]
-        limiter._get_time = lambda: mock_time[0]
-        limiter._sleep = lambda s: mock_time.__setitem__(0, mock_time[0] + s)
-        
+        clock = _FakeClock().install(limiter)
+
         # First request should pass
         limiter.acquire()
-        
+        assert clock.sleeps == []
+
         # Second request should need to wait ~10 seconds
         # (but our mock sleep just advances time)
         limiter.acquire()
-        
+
         # Time should have advanced
-        assert mock_time[0] >= 10.0
+        assert clock.now == pytest.approx(10.0)
+
+    @pytest.mark.parametrize(
+        "host_monotonic",
+        # Host clock values at construction that made the old test spin forever
+        # (found by scanning 20,000 values; the CI runner hit one like them).
+        [509.6111436902584, 16378.070019835244, 65528.75702329455],
+    )
+    def test_blocks_when_exceeded_whatever_the_host_clock(self, host_monotonic):
+        """The fake-clock test must not depend on time.monotonic() at construction."""
+        from praisonaiagents.llm import RateLimiter
+        from praisonaiagents.llm import rate_limiter as rate_limiter_module
+
+        with patch.object(rate_limiter_module.time, "monotonic", return_value=host_monotonic):
+            limiter = RateLimiter(requests_per_minute=6)
+        clock = _FakeClock().install(limiter)
+
+        limiter.acquire()
+        limiter.acquire()
+
+        assert clock.now == pytest.approx(10.0)
+        assert len(clock.sleeps) <= 2
     
     def test_rate_limiter_token_bucket(self):
         """RateLimiter should use token bucket algorithm."""
@@ -99,23 +155,20 @@ class TestRateLimiterAsync:
     async def test_rate_limiter_async_blocks(self):
         """Async acquire should also respect rate limits."""
         from praisonaiagents.llm import RateLimiter
-        import asyncio
-        
+
         limiter = RateLimiter(requests_per_minute=6)
-        
-        # Mock async sleep
-        sleep_times = []
-        original_sleep = asyncio.sleep
-        
-        async def mock_sleep(s):
-            sleep_times.append(s)
-            # Don't actually sleep in tests
-        
-        with patch('asyncio.sleep', mock_sleep):
-            await limiter.acquire_async()
-            await limiter.acquire_async()
-        
-        # Should have tried to sleep
+        # The limiter binds asyncio.sleep when it is built, so patching
+        # asyncio.sleep afterwards never reached it: this test used to really
+        # sleep 10 s. Inject the sleep (and clock) instead.
+        clock = _FakeClock().install(limiter)
+
+        await limiter.acquire_async()
+        await limiter.acquire_async()
+
+        # Should have requested a ~10 s wait (6 per minute) via the fake sleep;
+        # no wall-clock assertion, so a slow CI runner cannot fail it.
+        assert clock.sleeps == [pytest.approx(10.0)]
+        assert clock.now == pytest.approx(10.0)
 
 
 class TestRateLimiterAgentIntegration:
@@ -137,37 +190,55 @@ class TestRateLimiterAgentIntegration:
         assert getattr(agent, '_rate_limiter', None) is limiter or \
                getattr(agent, 'rate_limiter', None) is limiter
     
-    def test_agent_rate_limiter_applied_to_llm_calls(self):
-        """Rate limiter should be applied before LLM calls."""
-        import os
+    def test_agent_rate_limiter_reaches_the_model_call_path(self, monkeypatch):
+        """The agent hands its limiter to the request path, not to the turn.
+
+        A turn may make several billed requests (one per tool round), so the
+        token is taken per request inside the loop rather than once at the top
+        of the turn (issue #6931).
+        """
         from praisonaiagents import Agent
         from praisonaiagents.llm import RateLimiter
-        
-        # Skip if no API key - this test requires mocking at a deeper level
-        if not os.environ.get("OPENAI_API_KEY"):
-            pytest.skip("OPENAI_API_KEY not set")
-        
+
+        # No request is made (the model call is patched); the key only lets the
+        # agent build its client. Isolate model resolution from the developer's
+        # environment: a provider-prefixed OPENAI_MODEL_NAME (or any provider
+        # credential in the default-model scan) would send the agent down the
+        # custom-LLM path, where _loop_usage_kwargs() carries no limiter and the
+        # assertion below fails for a reason unrelated to this behaviour.
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+        for _credential in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                            "GROQ_API_KEY", "COHERE_API_KEY", "OLLAMA_HOST"):
+            monkeypatch.delenv(_credential, raising=False)
+        # The resolved default model is cached on the class across tests.
+        monkeypatch.setattr(Agent, "_default_model", None)
+        monkeypatch.setattr(Agent, "_default_model_checked", False)
+
         limiter = RateLimiter(requests_per_minute=60)
         acquire_count = [0]
         original_acquire = limiter.acquire
-        
+
         def counting_acquire():
             acquire_count[0] += 1
             return original_acquire()
-        
+
         limiter.acquire = counting_acquire
-        
+
         agent = Agent(
             name="Test",
             instructions="Test agent",
             rate_limiter=limiter
         )
-        
-        with patch.object(agent, '_chat_completion', return_value="mocked"):
-            agent.chat("Hello")
-        
-        # Rate limiter should have been called
-        assert acquire_count[0] >= 1
+
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="mocked"))])
+        with patch.object(agent, '_chat_completion', return_value=response):
+            assert agent.chat("Hello") == "mocked"
+
+        # The mocked turn makes no model request, so it takes no token...
+        assert acquire_count[0] == 0
+        # ...and the limiter is carried to the loop that does.
+        assert agent._loop_usage_kwargs()["rate_limiter"] is limiter
 
 
 class TestRateLimiterZeroOverhead:
@@ -268,3 +339,22 @@ class TestRateLimiterDeterministic:
         
         # Should have called our mock sleep at least once
         assert len(sleep_calls) > 0
+
+
+@pytest.mark.parametrize("rpm", [None, 60])
+def test_try_acquire_respects_recorded_token_debt(rpm):
+    from praisonaiagents.llm.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=rpm, tokens_per_minute=60, burst=1)
+    clock = _FakeClock().install(limiter)
+    limiter.record_tokens(2)
+    assert not limiter.try_acquire()
+    assert clock.sleeps == []
+    if rpm is not None:
+        assert limiter.available_tokens == 1
+
+    clock.now += 1
+    assert limiter.try_acquire()
+    if rpm is not None:
+        assert not limiter.try_acquire()
+    assert clock.sleeps == []

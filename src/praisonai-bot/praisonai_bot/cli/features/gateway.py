@@ -9,53 +9,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from praisonaiagents.gateway import (
+    GATEWAY_FATAL_CONFIG_EXIT_CODE,
+    GATEWAY_OK_EXIT_CODE,
+    GATEWAY_RESTART_EXIT_CODE,  # noqa: F401
+    FatalConfigError,
+    classify_exit_reason,
+)
+
 logger = logging.getLogger(__name__)
-
-# Restart-intent exit-code protocol (Issue #2437). Source of truth lives in
-# core; fall back to the sysexits.h values only when running against an older
-# core that predates the protocol. We import the gateway package first and read
-# the symbols off it, so a genuinely broken core install (an ImportError raised
-# *while importing* praisonaiagents.gateway) still surfaces instead of being
-# silently masked by the fallback — only the absence of the new symbols
-# (AttributeError) triggers the compatibility shims.
-
-
-def _gateway_exit_protocol_fallbacks():
-    """Build the (constants, FatalConfigError, classifier) fallback tuple."""
-    ok, restart, fatal = 0, 75, 78
-
-    class FatalConfigError(Exception):
-        """Fallback fatal-config error when core lacks the protocol."""
-
-    def classify_exit_reason(exc):
-        if exc is None or isinstance(exc, KeyboardInterrupt):
-            return ok
-        if isinstance(exc, FatalConfigError):
-            return fatal
-        return restart
-
-    return ok, restart, fatal, FatalConfigError, classify_exit_reason
-
-
-try:
-    import praisonaiagents.gateway as _gw
-
-    GATEWAY_OK_EXIT_CODE = _gw.GATEWAY_OK_EXIT_CODE
-    GATEWAY_RESTART_EXIT_CODE = _gw.GATEWAY_RESTART_EXIT_CODE
-    GATEWAY_FATAL_CONFIG_EXIT_CODE = _gw.GATEWAY_FATAL_CONFIG_EXIT_CODE
-    FatalConfigError = _gw.FatalConfigError
-    classify_exit_reason = _gw.classify_exit_reason
-except (ModuleNotFoundError, AttributeError):  # pragma: no cover - old/absent core
-    (
-        GATEWAY_OK_EXIT_CODE,
-        GATEWAY_RESTART_EXIT_CODE,
-        GATEWAY_FATAL_CONFIG_EXIT_CODE,
-        FatalConfigError,
-        classify_exit_reason,
-    ) = _gateway_exit_protocol_fallbacks()
 
 
 def _load_praisonai_env_file() -> Dict[str, str]:
@@ -109,7 +75,8 @@ _START_FLAG_KEYS = (
     "agent_file", "config_file", "drain_timeout", "max_concurrent_runs",
     "queue_depth", "overflow_policy", "reliability", "openai_api", "mcp",
     "identity_store", "scale_to_zero", "idle_minutes", "drain_marker",
-    "watchdog", "watchdog_timeout", "trusted_proxies",
+    "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode", "tunnel",
+    "tracing",
 )
 
 
@@ -163,6 +130,181 @@ def load_start_flags(host: str, port: int) -> Dict:
     return {k: v for k, v in data.items() if k in _START_FLAG_KEYS}
 
 
+def resolve_effective_config(
+    host: str, port: int, config_file: Optional[str] = None
+) -> Dict:
+    """Resolve the effective gateway configuration actually in force (#5646).
+
+    Merges the declared config (``gateway.yaml`` / ``bot.yaml``) with the
+    CLI-only runtime posture persisted at ``start`` time (the hidden
+    ``gateway.start.<host>.<port>.json`` side file) so a single document
+    describes how the gateway is really running — not a partial YAML plus an
+    opaque, operator-invisible side file.
+
+    Precedence (lowest → highest): declared YAML < persisted CLI start-flags.
+    ``None`` persisted values mean "fall back to YAML" and are already dropped
+    on persist, so they never clobber a declared value here.
+
+    The persisted ``config_file`` key resolves which YAML to read when
+    ``config_file`` is not passed explicitly, so the snapshot reflects the file
+    the running process was launched against.
+
+    Returns a plain dict (NOT yet redacted): the ``declared`` YAML mapping, the
+    ``cli_overrides`` that were replayed over it, the ``resolved`` merge, plus
+    the ``host``/``port`` the snapshot was keyed by. Use
+    :func:`export_effective_config` for a secret-redacted, serialisable view.
+    """
+    import yaml
+
+    from ...bots._config_compose import load_composed_yaml
+
+    overrides = load_start_flags(host, port)
+
+    resolved_config_file = config_file or overrides.get("config_file")
+    declared: Dict = {}
+    declared_path: Optional[str] = None
+    if resolved_config_file and os.path.exists(resolved_config_file):
+        try:
+            loaded = load_composed_yaml(resolved_config_file) or {}
+            if isinstance(loaded, dict):
+                declared = loaded
+                declared_path = resolved_config_file
+        except (OSError, yaml.YAMLError) as exc:  # pragma: no cover — advisory
+            logger.warning(
+                "Could not read gateway config %s: %s", resolved_config_file, exc
+            )
+
+    # The posture knobs ``start`` persists map onto the ``gateway.*`` block in
+    # YAML; surface them under one ``gateway`` mapping in the merge so the
+    # resolved document reads back exactly like a gateway.yaml an operator could
+    # promote into version control.
+    resolved: Dict = dict(declared)
+    gateway_section = dict(resolved.get("gateway") or {})
+    cli_overrides: Dict = {}
+    for key, value in overrides.items():
+        if key == "config_file":
+            continue
+        cli_overrides[key] = value
+        if key == "agent_file":
+            # agent_file is a top-level launch input, not a gateway.* knob.
+            resolved["agent_file"] = value
+        else:
+            gateway_section[key] = value
+    if gateway_section:
+        resolved["gateway"] = gateway_section
+
+    return {
+        "host": host,
+        "port": port,
+        "config_file": declared_path,
+        "declared": declared,
+        "cli_overrides": cli_overrides,
+        "resolved": resolved,
+    }
+
+
+def _redact_secret_values(value):
+    """Mask only secret-bearing keys, preserving every other value (#5646).
+
+    Unlike the diagnostics bundle's shape-only sanitiser (which reduces *every*
+    scalar to its type so nothing leaks), a promotable config must keep its
+    real, non-secret values — drain windows, policies, channel platforms — so an
+    operator can diff it against ``gateway.yaml`` and commit it. Only values
+    under a credential-named key (reusing the diagnostics ``_SECRET_KEYS`` set)
+    are replaced with a ``<set>``/``<empty>`` presence marker.
+    """
+    try:
+        from praisonai_bot.gateway.diagnostics import _SECRET_KEYS
+    except Exception:  # pragma: no cover — defensive
+        _SECRET_KEYS = frozenset()
+
+    if isinstance(value, dict):
+        out = {}
+        for key, val in value.items():
+            if str(key).lower() in _SECRET_KEYS:
+                out[key] = "<set>" if val not in (None, "") else "<empty>"
+            else:
+                out[key] = _redact_secret_values(val)
+        return out
+    if isinstance(value, list):
+        return [_redact_secret_values(v) for v in value]
+    return value
+
+
+def export_effective_config(
+    host: str,
+    port: int,
+    config_file: Optional[str] = None,
+    redact: bool = True,
+) -> str:
+    """Serialise the resolved effective config to YAML for diff / commit (#5646).
+
+    Produces the ``resolved`` document from :func:`resolve_effective_config`
+    as YAML so an operator can diff it against their declared ``gateway.yaml``
+    and promote the running posture back into version control. When ``redact``
+    is ``True`` (the default) only secret-bearing values are reduced to presence
+    markers (reusing the diagnostics ``_SECRET_KEYS`` set) while every other
+    value is kept, so the output stays a usable, promotable config. Pass
+    ``redact=False`` for a local, un-redacted snapshot.
+    """
+    import yaml
+
+    snapshot = resolve_effective_config(host, port, config_file=config_file)
+    resolved = snapshot["resolved"]
+    if redact:
+        resolved = _redact_secret_values(resolved)
+    return yaml.safe_dump(resolved, default_flow_style=False, sort_keys=False)
+
+
+def _run_gateway_config_action(args, section, edit) -> int:
+    """Run a hooks or schedules command against one config snapshot."""
+    from copy import deepcopy
+
+    import yaml
+
+    from ...bots._config_compose import load_composed_yaml
+    from ...gateway._layered_edit import files_defining
+    from ...gateway.admin import _config_edit_lock, _save_config_edit
+
+    action = getattr(args, f"{section}_command", None)
+    config_path = getattr(args, "config_file", None) or "gateway.yaml"
+    target = os.path.realpath(config_path)
+    mutating = action in {"add", "remove"}
+    with _config_edit_lock(target) if mutating else nullcontext():
+        try:
+            config = load_composed_yaml(target)
+        except FileNotFoundError:
+            config = None
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            print(f"Error reading {config_path}: {exc}")
+            return 1
+
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            print(f"Error: {config_path} must contain a YAML mapping at the root.")
+            return 1
+
+        before = deepcopy(config)
+
+        def save() -> None:
+            sources = files_defining(target, (section,)) if before.get(section) else []
+            if isinstance(before.get(section), list) and sources and target not in sources:
+                # Lists are replaced, not merged, so an override would drop or
+                # freeze the included entries.
+                raise ValueError(
+                    f"{section} come from {', '.join(sources)}, which {config_path} includes. "
+                    f"Edit that file, or define the full {section} list in {config_path}."
+                )
+            _save_config_edit(target, before, config)
+
+        try:
+            return edit(args, action, config_path, config, save)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return 1
+
+
 class GatewayHandler:
     """Handler for gateway CLI commands."""
     
@@ -189,6 +331,9 @@ class GatewayHandler:
         watchdog: Optional[bool] = None,
         watchdog_timeout: Optional[float] = None,
         trusted_proxies: Optional[list] = None,
+        safe_mode: Optional[bool] = None,
+        tunnel: Optional[str] = None,
+        tracing: Optional[bool] = None,
     ) -> int:
         """Start the gateway server.
 
@@ -226,6 +371,14 @@ class GatewayHandler:
                 link-map JSON (#3020). Enables one continuous session + memory
                 per paired/linked user across channels. Overrides the
                 ``identity:`` block in the YAML; ``None`` falls back to it.
+            safe_mode: Skip external plugins and inbound YAML hooks (#5747)
+                by setting ``PRAISONAI_NO_PLUGINS`` for this process. Persisted
+                so a direct ``restart`` stays in safe mode.
+            tunnel: Installed program (``cloudflared`` | ``ngrok``) that gives
+                the gateway a public address (#8519). Overrides
+                ``gateway.tunnel``.
+            tracing: Publish trace events of WebSocket and channel turns on
+                the default ``EventBus`` (#8577). Overrides ``gateway.tracing``.
         """
         # Ensure INFO-level logs surface to bot-stdout.log / bot-stderr.log
         # when running under launchd / systemd. Many key lifecycle events
@@ -245,6 +398,13 @@ class GatewayHandler:
         # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
         # substitution — daemons don't inherit shell env.
         _load_praisonai_env_file()
+
+        # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
+        # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
+        # PluginManager and the gateway's inbound-hook loader both honour it.
+        # Set here too so a replayed ``restart`` stays in safe mode (#5747).
+        if safe_mode:
+            os.environ["PRAISONAI_NO_PLUGINS"] = "1"
 
         # Snapshot the CLI-only runtime flags this process was launched with so a
         # later direct ``gateway restart`` can replay the exact posture (durable
@@ -271,6 +431,9 @@ class GatewayHandler:
             "watchdog": watchdog,
             "watchdog_timeout": watchdog_timeout,
             "trusted_proxies": trusted_proxies,
+            "safe_mode": safe_mode,
+            "tunnel": tunnel,
+            "tracing": tracing,
         }
 
         def _commit_start_flags() -> None:
@@ -352,6 +515,11 @@ class GatewayHandler:
                 self._gateway._watchdog_override = watchdog
             if watchdog_timeout is not None:
                 self._gateway._watchdog_timeout_override = watchdog_timeout
+            if tunnel is not None:
+                self._gateway._tunnel_override = tunnel
+            # CLI --tracing/--no-tracing overrides gateway.tracing in YAML (#8577)
+            if tracing is not None:
+                self._gateway._tracing_override = tracing
             print(f"Loading gateway config from {config_file}")
             # Config wiring validated; the gateway is about to bind. Persist the
             # launch posture now so a restart can replay it, but only after the
@@ -389,8 +557,13 @@ class GatewayHandler:
             config.trusted_proxies = [
                 str(p).strip() for p in trusted_proxies if str(p).strip()
             ]
+        trace_hook = None
+        if tracing:
+            from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+            trace_hook = EventBusGatewayTraceHook()
         self._gateway = WebSocketGateway(
-            config=config, openai_api=openai_api, mcp=mcp
+            config=config, openai_api=openai_api, mcp=mcp, trace_hook=trace_hook
         )
         # CLI --watchdog also applies in no-config mode (#3410): build the
         # opt-in liveness watchdog directly since start_with_config's YAML
@@ -401,6 +574,8 @@ class GatewayHandler:
             self._gateway._configure_watchdog(
                 self._gateway._merge_watchdog_overrides(None)
             )
+        if tunnel is not None:
+            self._gateway._tunnel_override = tunnel
         # Resolved graceful-drain window for this no-config run. Defaults to the
         # explicit ``--drain-timeout`` (``None`` → gateway default) and is
         # replaced below by the ``--reliability`` preset's drain when a preset
@@ -508,6 +683,12 @@ class GatewayHandler:
             )
 
         from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
+
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            raise FatalConfigError(f"Agent file {file_path}: {e}") from e
 
         agents = config["agents"]
         if not isinstance(agents, list):
@@ -604,6 +785,7 @@ class GatewayHandler:
         import signal
         import time
         import os
+        from praisonai_bot.gateway.port_utils import is_process_running
 
         # Grace window: honour the caller's drain timeout with a small buffer so
         # the process can flush after finishing turns; never below 10s so the
@@ -620,14 +802,9 @@ class GatewayHandler:
 
             # Wait for graceful shutdown up to the grace window.
             for _ in range(iterations):
-                try:
-                    os.kill(pid, 0)  # Check if process exists
-                    time.sleep(0.1)
-                except PermissionError:
-                    # Exists but owned by another user - still running.
-                    time.sleep(0.1)
-                except (OSError, ProcessLookupError):
+                if not is_process_running(pid):
                     return True  # Process has stopped
+                time.sleep(0.1)
 
             print(f"Process {pid} did not stop gracefully, forcing...")
             return self._force_kill_process(pid)
@@ -655,6 +832,7 @@ class GatewayHandler:
         import os
         import sys
         import time
+        from praisonai_bot.gateway.port_utils import is_process_running
 
         try:
             print(f"Force killing PID {pid}...")
@@ -672,15 +850,9 @@ class GatewayHandler:
         # actually gone before the caller releases the PID lock; otherwise a new
         # gateway could start while the old one still owns the resources (#4192).
         for _ in range(50):  # up to ~5s
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except PermissionError:
-                # Reaped and PID reused by another user - or still ours but now
-                # cross-uid. Cannot confirm exit; treat as still running.
-                return False
-            except (ProcessLookupError, OSError):
+            if not is_process_running(pid):
                 return True
+            time.sleep(0.1)
 
         print(f"Process {pid} still present after force kill; lock retained.")
         return False
@@ -692,32 +864,9 @@ class GatewayHandler:
         of ``gateway.yaml`` so the trigger surface is declarable from the CLI,
         consistent with the YAML and Python surfaces.
         """
-        import yaml
+        return _run_gateway_config_action(args, "hooks", self._edit_hooks)
 
-        action = getattr(args, "hooks_command", None)
-        config_path = getattr(args, "config_file", None) or "gateway.yaml"
-
-        def _load() -> Dict:
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, "r") as f:
-                        data = yaml.safe_load(f) or {}
-                    if not isinstance(data, dict):
-                        print(
-                            f"Error: {config_path} must contain a YAML mapping at the root."
-                        )
-                        return {}
-                    return data
-                except Exception as e:
-                    print(f"Error reading {config_path}: {e}")
-                    return {}
-            return {}
-
-        def _save(cfg: Dict) -> None:
-            with open(config_path, "w") as f:
-                yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-
-        cfg = _load()
+    def _edit_hooks(self, args, action, config_path, cfg, save) -> int:
         hooks = cfg.get("hooks") or []
         if not isinstance(hooks, list):
             hooks = []
@@ -750,7 +899,7 @@ class GatewayHandler:
                 print(f"No hook '{path}' found in {config_path}")
                 return 1
             cfg["hooks"] = new_hooks
-            _save(cfg)
+            save()
             print(f"Removed hook '{path}' from {config_path}")
             return 0
 
@@ -783,7 +932,7 @@ class GatewayHandler:
             ]
             hooks.append(entry)
             cfg["hooks"] = hooks
-            _save(cfg)
+            save()
             print(f"Added hook 'POST /hooks/{path}' to {config_path}")
             return 0
 
@@ -801,40 +950,9 @@ class GatewayHandler:
         store at boot, so the job fires through the existing tick + delivery
         loop.
         """
-        import yaml
+        return _run_gateway_config_action(args, "schedules", self._edit_schedules)
 
-        action = getattr(args, "schedules_command", None)
-        config_path = getattr(args, "config_file", None) or "gateway.yaml"
-
-        def _load() -> Tuple[Dict, bool]:
-            """Return ``(config, ok)``.
-
-            ``ok`` is ``False`` when an existing file could not be read/parsed
-            or is not a YAML mapping. A mutating action MUST refuse to write in
-            that case, otherwise it would clobber agents/channels/hooks with a
-            schedule-only document. A genuinely missing file returns
-            ``({}, True)`` so the first ``add`` can create it.
-            """
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, "r") as f:
-                        data = yaml.safe_load(f) or {}
-                except Exception as e:
-                    print(f"Error reading {config_path}: {e}")
-                    return {}, False
-                if not isinstance(data, dict):
-                    print(
-                        f"Error: {config_path} must contain a YAML mapping at the root."
-                    )
-                    return {}, False
-                return data, True
-            return {}, True
-
-        def _save(cfg: Dict) -> None:
-            with open(config_path, "w") as f:
-                yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-
-        cfg, load_ok = _load()
+    def _edit_schedules(self, args, action, config_path, cfg, save) -> int:
         schedules = cfg.get("schedules") or {}
         if not isinstance(schedules, dict):
             schedules = {}
@@ -866,12 +984,6 @@ class GatewayHandler:
             return 0
 
         if action == "remove":
-            if not load_ok:
-                print(
-                    f"Refusing to modify {config_path}: it could not be read. "
-                    "Fix the file first to avoid overwriting your configuration."
-                )
-                return 1
             name = getattr(args, "name", None)
             if not name:
                 print("Error: schedule name required")
@@ -881,17 +993,11 @@ class GatewayHandler:
                 return 1
             del schedules[name]
             cfg["schedules"] = schedules
-            _save(cfg)
+            save()
             print(f"Removed schedule '{name}' from {config_path}")
             return 0
 
         if action == "add":
-            if not load_ok:
-                print(
-                    f"Refusing to modify {config_path}: it could not be read. "
-                    "Fix the file first to avoid overwriting your configuration."
-                )
-                return 1
             name = getattr(args, "name", None)
             if not name:
                 print("Error: schedule name required (e.g. 'morning-brief')")
@@ -930,9 +1036,36 @@ class GatewayHandler:
             if pre_run:
                 entry["pre_run"] = pre_run
 
+            session_id = getattr(args, "session_id", None)
+            session_target = getattr(args, "session_target", None)
+            idle_only = getattr(args, "idle_only", False)
+            threshold = getattr(args, "idle_threshold", None)
+            if session_id or session_target or idle_only or threshold is not None:
+                from ...scheduler.config_loader import schedule_job_from_config
+
+                if session_id:
+                    if channel:
+                        deliver["session_id"] = session_id
+                    elif session_target != "main":
+                        print("Error: --session-id requires --channel or --session-target main")
+                        return 1
+                    if session_target == "main":
+                        entry["session_id"] = session_id
+                if session_target:
+                    entry["session_target"] = session_target
+                if idle_only:
+                    entry["idle_only"] = True
+                if threshold is not None:
+                    entry["idle_threshold_seconds"] = threshold
+                try:
+                    schedule_job_from_config(name, entry)
+                except ValueError as exc:
+                    print(f"Error: {exc}")
+                    return 1
+
             schedules[name] = entry
             cfg["schedules"] = schedules
-            _save(cfg)
+            save()
             print(f"Added schedule '{name}' to {config_path}")
             return 0
 
@@ -983,12 +1116,15 @@ class GatewayHandler:
             print(f"PID lock status: Unavailable ({e})")
         
         # Try to connect to health endpoint
-        url = f"http://{host}:{port}/health"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/health"
         
         try:
             import time as _time
 
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(url, timeout=5, **tls) as response:
                 data = json.loads(response.read().decode())
                 print(f"Gateway Status: {data.get('status', 'unknown')}")
                 print(f"  Uptime: {data.get('uptime', 0):.1f}s")
@@ -1059,7 +1195,10 @@ class GatewayHandler:
         except Exception:
             return
 
-        url = f"http://{host}:{port}/info"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/info"
         try:
             req = urllib.request.Request(url)
             token = __import__("os").environ.get("GATEWAY_AUTH_TOKEN", "").strip()
@@ -1068,7 +1207,7 @@ class GatewayHandler:
             # HTTP probe deliberately omits it rather than expose the credential.
             if token and host in ("127.0.0.1", "localhost", "::1"):
                 req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=3) as response:
+            with urllib.request.urlopen(req, timeout=3, **tls) as response:
                 data = json.loads(response.read().decode())
         except Exception:
             return

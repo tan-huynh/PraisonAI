@@ -5,6 +5,9 @@ Provides session continuity within project boundaries.
 """
 
 import os
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -63,8 +66,11 @@ class ProjectSessionStore(DefaultSessionStore):
         self.project_id = get_project_id(project_path)
         self.project_name = get_project_name(project_path)
         
-        # Use project-specific session directory
-        project_session_dir = get_project_sessions_dir(project_path)
+        # Use project-specific session directory, built from the id resolved
+        # above rather than resolving the project identity a second time.
+        from praisonaiagents.paths import get_sessions_dir
+
+        project_session_dir = get_sessions_dir() / f"projects/{self.project_id}"
 
         # Discoverability for pre-existing path-scoped sessions: if the resolved
         # (git-aware) id differs from the legacy resolved-path hash and only the
@@ -73,8 +79,6 @@ class ProjectSessionStore(DefaultSessionStore):
         try:
             legacy_id = get_legacy_project_id(project_path)
             if legacy_id != self.project_id:
-                from praisonaiagents.paths import get_sessions_dir
-
                 legacy_dir = get_sessions_dir() / f"projects/{legacy_id}"
                 _migrate_legacy_sessions(Path(project_session_dir), legacy_dir)
         except Exception:
@@ -202,6 +206,26 @@ def find_last_session(
     return top.get("session_id") or top.get("id")
 
 
+def _recency_key(row: Dict[str, Any]) -> float:
+    """Epoch seconds for a session row's ``updated_at`` (``created_at`` fallback).
+
+    The core store writes UTC-aware ISO strings while the interactive TUI's
+    unified store writes naive *local* time into the same sessions root, so a
+    raw string compare mis-orders ``run`` vs ``chat`` sessions in any non-UTC
+    timezone and ``--continue`` resumes the wrong conversation. Naive values are
+    read as local time, matching how they were written.
+    """
+    value = row.get("updated_at") or row.get("created_at")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
 def list_project_sessions(
     project_path: Optional[str] = None,
     limit: int = 50,
@@ -226,11 +250,11 @@ def list_project_sessions(
                 continue
             existing = merged.get(sid)
             # Keep the freshest record when the same id lives in both stores.
-            if existing is None or (row.get("updated_at") or "") > (existing.get("updated_at") or ""):
+            if existing is None or _recency_key(row) > _recency_key(existing):
                 merged[sid] = row
 
     sessions = list(merged.values())
-    sessions.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
+    sessions.sort(key=_recency_key, reverse=True)
     return sessions[:limit]
 
 
@@ -299,15 +323,19 @@ def build_cli_memory_config(
     return MemoryConfig(session_id=sid, auto_save=auto_save, history=True)
 
 
-def apply_cli_session_continuity(agent, session_id: str, project_path: Optional[str] = None, auto_save: Optional[str] = None) -> None:
-    """Wire an agent to the project session store and restore prior history."""
+def apply_cli_session_continuity(
+    agent, session_id: str, project_path: Optional[str] = None,
+    auto_save: Optional[str] = None, *, persist: bool = True,
+) -> None:
+    """Restore prior history and optionally wire the agent to write through."""
     store = get_project_session_store(project_path)
-    agent._session_store = store
-    agent._session_id = session_id
-    agent._history_enabled = True
-    agent._history_session_id = session_id
-    if auto_save is not None:
-        agent.auto_save = auto_save
+    if persist:
+        agent._session_store = store
+        agent._session_id = session_id
+        agent._history_enabled = True
+        agent._history_session_id = session_id
+        if auto_save is not None:
+            agent.auto_save = auto_save
 
     history = store.get_chat_history(session_id) or []
     if history:
@@ -327,6 +355,9 @@ def apply_cli_session_continuity(agent, session_id: str, project_path: Optional[
         if current != stored:
             agent.chat_history.extend(stored)
         agent._auto_save_last_index = len(agent.chat_history)
+
+    if not persist:
+        return
 
     # Persist model/agent so a later resume is deterministic regardless of the
     # flags/config in effect at resume time (Issue #2274).
@@ -493,6 +524,8 @@ def accumulate_session_usage(
     session_id: str,
     model: Optional[str] = None,
     project_path: Optional[str] = None,
+    *,
+    agent_saves_totals: bool = True,
 ) -> Dict[str, Any]:
     """Accumulate the global token collector's usage into a session record.
 
@@ -503,9 +536,13 @@ def accumulate_session_usage(
     (Issue #2421). Also mirrors flat ``total_tokens``/``cost`` fields that
     ``list_sessions`` already surfaces.
 
+    Pass ``agent_saves_totals=False`` when the run's agents do not write their
+    own totals to this session, as in YAML runs: earlier totals are then real.
+
     Best-effort: any failure leaves the session untouched and returns the
     current (possibly unchanged) totals.
     """
+    _flush_tool_stats(session_id, project_path)
     current = read_session_usage(session_id, project_path)
     try:
         from praisonaiagents.telemetry.token_collector import get_token_collector
@@ -545,11 +582,27 @@ def accumulate_session_usage(
     except Exception:
         delta_cost = 0.0
 
+    # A session without a ``usage`` record only has the flat totals, which the
+    # agent overwrites with its own spend after every turn. Totals no larger
+    # than this run's are this run, so adding them would count it twice. Its
+    # cost can be the provider's own figure, so an estimate never lowers it.
+    run_total = delta_total or (delta_in + delta_out)
+    has_usage_record = any(
+        current[key] for key in ("input_tokens", "output_tokens", "requests")
+    )
+    if (
+        agent_saves_totals
+        and not has_usage_record
+        and current["total_tokens"] <= run_total
+    ):
+        delta_cost = max(delta_cost, current["cost"])
+        current = _empty_usage()
+
     updated = {
         "input_tokens": current["input_tokens"] + delta_in,
         "output_tokens": current["output_tokens"] + delta_out,
         "cached_tokens": current["cached_tokens"] + delta_cached,
-        "total_tokens": current["total_tokens"] + (delta_total or (delta_in + delta_out)),
+        "total_tokens": current["total_tokens"] + run_total,
         "cost": round(current["cost"] + delta_cost, 6),
         "requests": current["requests"] + delta_requests,
     }
@@ -573,6 +626,142 @@ def accumulate_session_usage(
         return current
 
     return updated
+
+
+# ── Per-tool outcome tally (Issue #6158) ───────────────────────────────────
+# Fed by the existing AFTER_TOOL hook payload (tool name, error, timing) and
+# merged into the session's ``tool_stats`` metadata alongside token/cost, so
+# ``praisonai usage --by tool`` has durable data to report. No core changes.
+_tool_tally: Dict[str, Dict[str, Any]] = {}
+_tool_tally_lock = threading.Lock()
+_default_tool_hook_id: Optional[str] = None
+
+
+def _empty_tool_stat() -> Dict[str, Any]:
+    return {
+        "calls": 0, "errors": 0, "total_ms": 0.0, "last_ms": 0.0,
+        "last_error": None, "last_at": 0.0, "last_error_at": 0.0,
+    }
+
+
+def _on_after_tool(data: Any) -> None:
+    """AFTER_TOOL hook: tally one tool outcome (never blocks or alters it)."""
+    try:
+        name = getattr(data, "tool_name", "") or "unknown"
+        error = getattr(data, "tool_error", None)
+        ms = float(getattr(data, "execution_time_ms", 0.0) or 0.0)
+        now = time.time()
+        with _tool_tally_lock:
+            stat = _tool_tally.setdefault(name, _empty_tool_stat())
+            stat["calls"] += 1
+            stat["total_ms"] += ms
+            stat["last_ms"] = ms
+            stat["last_at"] = now
+            if error:
+                stat["errors"] += 1
+                stat["last_error"] = str(error)[:500]
+                stat["last_error_at"] = now
+    except Exception:
+        pass
+    return None
+
+
+def install_tool_stats_hook(registry: Any = None) -> None:
+    """Register the per-tool tally on ``registry`` (default: global registry).
+
+    Registration on the global registry is idempotent; a per-agent registry
+    (which replaces the global one for that agent) gets its own registration.
+    """
+    global _default_tool_hook_id
+    try:
+        from praisonaiagents.hooks import HookEvent
+
+        if registry is not None:
+            registry.register_function(
+                event=HookEvent.AFTER_TOOL, func=_on_after_tool, name="tool_stats"
+            )
+            return
+        if _default_tool_hook_id is None:
+            from praisonaiagents.hooks import add_hook
+
+            _default_tool_hook_id = add_hook(HookEvent.AFTER_TOOL, _on_after_tool)
+    except Exception:
+        pass
+
+
+def reset_tool_stats() -> None:
+    """Clear the in-process tally (call at the start of a run)."""
+    with _tool_tally_lock:
+        _tool_tally.clear()
+
+
+def merge_tool_stats(
+    base: Optional[Dict[str, Any]], delta: Dict[str, Any]
+) -> Dict[str, Dict[str, Any]]:
+    """Merge per-tool ``delta`` counters into ``base`` (returns a new dict)."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    for name, stat in (base or {}).items():
+        if isinstance(stat, dict):
+            merged[name] = {**_empty_tool_stat(), **stat}
+    for name, stat in (delta or {}).items():
+        if not isinstance(stat, dict):
+            continue
+        cur = merged.setdefault(name, _empty_tool_stat())
+        cur["calls"] = int(cur.get("calls") or 0) + int(stat.get("calls") or 0)
+        cur["errors"] = int(cur.get("errors") or 0) + int(stat.get("errors") or 0)
+        cur["total_ms"] = round(
+            float(cur.get("total_ms") or 0.0) + float(stat.get("total_ms") or 0.0), 3
+        )
+        # Keep whichever side ran most recently (timestamps, not merge order).
+        if stat.get("calls") and float(stat.get("last_at") or 0.0) >= float(cur.get("last_at") or 0.0):
+            cur["last_ms"] = round(float(stat.get("last_ms") or 0.0), 3)
+            cur["last_at"] = float(stat.get("last_at") or 0.0)
+        if stat.get("last_error") and float(stat.get("last_error_at") or 0.0) >= float(
+            cur.get("last_error_at") or 0.0
+        ):
+            cur["last_error"] = stat["last_error"]
+            cur["last_error_at"] = float(stat.get("last_error_at") or 0.0)
+    return merged
+
+
+def _flush_tool_stats(session_id: str, project_path: Optional[str] = None) -> None:
+    """Merge (and drain) this run's tool tally into the session record.
+
+    The merge runs inside the store's locked read-modify-write when available
+    so concurrent CLI processes don't overwrite each other's counts, and the
+    drained tally is restored if the write fails so a later flush retries it.
+    """
+    with _tool_tally_lock:
+        if not _tool_tally:
+            return
+        delta = {k: dict(v) for k, v in _tool_tally.items()}
+        _tool_tally.clear()
+    ok = False
+    try:
+        store = _resolve_usage_store(session_id, project_path) or get_project_session_store(project_path)
+        modify = getattr(store, "_modify_session_locked", None)
+        if callable(modify):
+            def _apply(session: Any) -> None:
+                session.metadata["tool_stats"] = merge_tool_stats(
+                    session.metadata.get("tool_stats"), delta
+                )
+
+            ok = bool(modify(session_id, _apply, error_label="merge tool stats"))
+        else:
+            try:
+                existing = (getattr(store.get_session(session_id), "metadata", {}) or {}).get("tool_stats")
+            except Exception:
+                existing = None
+            ok = bool(store.update_session_metadata(
+                session_id, tool_stats=merge_tool_stats(existing, delta)
+            ))
+    except Exception:
+        ok = False
+    if not ok:
+        with _tool_tally_lock:
+            restored = merge_tool_stats(delta, _tool_tally)
+            _tool_tally.clear()
+            _tool_tally.update(restored)
 
 
 def _first_exchange(history: List[Dict[str, Any]]) -> tuple:
@@ -600,6 +789,8 @@ def maybe_auto_title_session(
     session_id: str,
     project_path: Optional[str] = None,
     explicit_title: bool = False,
+    *,
+    background: bool = False,
 ) -> Optional[str]:
     """Auto-generate a human-readable title after the first CLI exchange.
 
@@ -609,8 +800,12 @@ def maybe_auto_title_session(
     given (``explicit_title``), or before the first user↔assistant pair lands.
 
     Best-effort: any failure degrades silently to the existing id/agent-name
-    fallback and never blocks or errors the run. Returns the generated title
-    when one was set, else ``None``.
+    fallback and never errors the run. Returns the generated title when one was
+    set, else ``None``.
+
+    ``background=True`` leaves the model request to a detached process, so a
+    one-shot command can exit right after its answer; it returns ``None``.
+    Until the title lands, listings show their usual untitled fallback.
     """
     if not session_id or explicit_title:
         return None
@@ -638,17 +833,102 @@ def maybe_auto_title_session(
     if not user_msg or not assistant_msg:
         return None
 
+    model = metadata.get("model")
+    primary_model = model if isinstance(model, str) and model else None
+
+    if background and _title_in_background(store, session_id, primary_model):
+        return None
+    return _generate_and_save_title(
+        store, session_id, user_msg, assistant_msg, primary_model
+    )
+
+
+def _title_in_background(store, session_id: str, primary_model: Optional[str]) -> bool:
+    """Title the session from a detached process; False when none was started.
+
+    The run's working directory can be a temporary worktree that is removed on
+    exit. So whatever depends on it, the store and the model from the project's
+    configuration, is resolved here and the process runs in the session folder.
+    """
+    from ..utils.detached import spawn_detached_python
+
+    try:
+        session_dir = os.path.abspath(store.session_dir)
+        from praisonaiagents.session.title import resolve_title_model
+
+        llm_model = resolve_title_model(None, primary_model)
+    except Exception:
+        return False
+    return spawn_detached_python(
+        "from praisonai_code.cli.state.project_sessions import "
+        "_title_saved_session as title; title(*sys.argv[1:])",
+        session_dir,
+        session_id,
+        llm_model,
+        cwd=session_dir,
+    )
+
+
+def _title_saved_session(session_dir: str, session_id: str, llm_model: str) -> None:
+    """Entry point of the background process."""
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    if not os.path.isdir(session_dir):
+        return  # removed meanwhile; opening the store would create it again
+    store = DefaultSessionStore(session_dir=session_dir)
+    user_msg, assistant_msg = _first_exchange(store.get_chat_history(session_id))
+    if user_msg and assistant_msg:
+        _generate_and_save_title(
+            store, session_id, user_msg, assistant_msg, llm_model=llm_model or None
+        )
+
+
+def _save_generated_title(store, session_id: str, title: str) -> bool:
+    """Save ``title`` unless the session was named or deleted meanwhile.
+
+    A manual ``rename_session`` or a delete from another process may land while
+    the model request is in flight, so the check and the write share one lock.
+    """
+    def _is_named(metadata) -> bool:
+        current = (metadata or {}).get("title")
+        return isinstance(current, str) and bool(current.strip())
+
+    if not store.session_exists(session_id):
+        return False
+    modify = getattr(store, "_modify_session_locked", None)
+    if callable(modify):
+        def _apply(session):
+            # A session deleted just now loads as an empty one.
+            if not session.messages or _is_named(session.metadata):
+                return False
+            session.metadata["title"] = title
+
+        # Naming a session is not using it: keep its place in ``--continue``
+        # order, and leave trimming its history to the store that owns it.
+        try:
+            return bool(modify(
+                session_id, _apply, error_label="save generated title",
+                apply_retention=False, touch=False,
+            ))
+        except TypeError:
+            pass  # a store from an older praisonaiagents, without these options
+
+    if _is_named(getattr(store.get_session(session_id), "metadata", None)):
+        return False
+    return bool(store.rename_session(session_id, title))
+
+
+def _generate_and_save_title(
+    store, session_id: str, user_msg: str, assistant_msg: str,
+    primary_model: Optional[str] = None, llm_model: Optional[str] = None,
+) -> Optional[str]:
+    """Ask the model for a title and save it unless one landed meanwhile."""
     try:
         from praisonaiagents.session.title import generate_title_async
 
-        primary_model = None
-        model = metadata.get("model")
-        if isinstance(model, str) and model:
-            primary_model = model
-
         async def _run() -> str:
             return await generate_title_async(
-                user_msg, assistant_msg, primary_model=primary_model
+                user_msg, assistant_msg, llm_model=llm_model, primary_model=primary_model
             )
 
         try:
@@ -669,18 +949,8 @@ def maybe_auto_title_session(
                 title = pool.submit(asyncio.run, _run()).result()
 
         if title and title.strip():
-            # Re-check under the freshest read: a manual `rename_session` from
-            # another process may have landed while the model request was in
-            # flight. Never clobber a user-chosen title with a generated one.
-            try:
-                latest = store.get_session(session_id)
-                latest_title = dict(getattr(latest, "metadata", {}) or {}).get("title")
-                if isinstance(latest_title, str) and latest_title.strip():
-                    return None
-            except Exception:
-                pass
-            store.rename_session(session_id, title.strip())
-            return title.strip()
+            title = title.strip()
+            return title if _save_generated_title(store, session_id, title) else None
     except Exception:
         return None
 

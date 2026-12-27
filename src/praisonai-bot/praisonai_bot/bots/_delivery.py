@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Optional, Union, Dict, Any, List, Awaitable, C
 if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
-from ._chunk import chunk_message, _calculate_length
+from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
@@ -42,15 +42,18 @@ RECOVERED_PREFIX = (
 def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
 
-    Only string ``content`` is labelled; non-text payloads are returned
-    unchanged so a media/structured send is never corrupted. Returns a new dict
-    so the persisted payload is untouched.
+    Only a string ``content`` (or ``text``, in the gateway's own outbox) is
+    labelled; non-text payloads are returned unchanged so a media/structured
+    send is never corrupted. So is a text whose split into messages is already
+    stored: it goes on after the last message that was confirmed. Returns a new
+    dict so the persisted payload is untouched.
     """
-    content = payload.get("content")
-    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX):
+    field = "content" if "content" in payload else "text"
+    content = payload.get(field)
+    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX) or "chunks" in payload:
         return payload
     annotated = dict(payload)
-    annotated["content"] = f"{RECOVERED_PREFIX}{content}"
+    annotated[field] = f"{RECOVERED_PREFIX}{content}"
     return annotated
 
 
@@ -145,6 +148,8 @@ class UnifiedDelivery:
             length_unit=caps.length_unit,
             preserve_fences=True,
         )
+        # A code fence longer than the limit comes back whole; split it here.
+        chunks = enforce_hard_cap(chunks, caps.max_message_length, caps.length_unit)
         
         # Send each chunk
         messages = []
@@ -246,6 +251,7 @@ class UnifiedDelivery:
                 length_unit=caps.length_unit,
                 preserve_fences=True,
             )
+            chunks = enforce_hard_cap(chunks, caps.max_message_length, caps.length_unit)
             
             # Edit first message with first chunk
             await asyncio.sleep(caps.edit_interval_ms / 1000.0)
@@ -327,6 +333,7 @@ async def deliver_with_retry(
     abort_signal: Optional[asyncio.Event] = None,
     platform: str = "",
     rate_limiter: Optional[RateLimiter] = None,
+    _claim_deadline: Optional[float] = None,
     **send_kwargs
 ) -> tuple[bool, Optional[str]]:
     """Attempt delivery with bounded exponential backoff retry.
@@ -376,19 +383,26 @@ async def deliver_with_retry(
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
             
-            # Check if we're out of attempts
-            if attempt >= max_attempts:
-                logger.warning(
-                    f"[{platform}] Delivery failed after {attempt} attempts "
-                    f"to {channel_id}: {e}"
-                )
-                return False, f"Max attempts exceeded: {last_error}"
-            
-            # Honour a server-mandated wait (Telegram retry_after, HTTP
-            # Retry-After) over the generic backoff estimate.
+            # Extract the platform hint before the final-attempt exit. A durable
+            # caller receives only the error text and uses it to schedule retry.
             mandated = server_retry_after(e)
-            delay = mandated if mandated is not None else compute_backoff(backoff, attempt)
-            
+            delay = mandated
+            if delay is None and attempt < max_attempts:
+                delay = compute_backoff(backoff, attempt)
+            outside_claim = (
+                _claim_deadline is not None and delay is not None
+                and asyncio.get_running_loop().time() + delay >= _claim_deadline
+            )
+            if attempt >= max_attempts or outside_claim:
+                reason = "Retry deferred to outbox" if outside_claim else "Max attempts exceeded"
+                logger.warning(
+                    "[%s] %s after %s attempts to %s: %s",
+                    platform, reason, attempt, channel_id, e,
+                )
+                if mandated is not None and server_retry_after(Exception(last_error)) != mandated:
+                    last_error = f"[retry_after: {mandated:f}] {last_error}"
+                return False, f"{reason}: {last_error}"
+
             # Widen this channel's lane so the next send does not immediately
             # re-trip the platform limit. Only penalise on a server-mandated
             # wait — a generic backoff after an ordinary transient error must
@@ -441,6 +455,7 @@ async def deliver_chunked(
         return 1
     
     chunks = chunk_message(content, max_length=max_length, preserve_fences=preserve_fences)
+    chunks = enforce_hard_cap(chunks, max_length)
     
     for i, chunk in enumerate(chunks):
         # Only apply reply_to to first chunk
@@ -507,9 +522,9 @@ class DurableDelivery:
     ) -> bool:
         """Send a message with optional durability.
         
-        If outbox is configured, the message is persisted before sending
-        and marked as sent only on success. On failure, it remains in the
-        queue for later retry via drain_pending().
+        SQLite-backed delivery retries within the initial claim window.
+        Longer delays are recorded for drain_pending(), including any
+        Retry-After value from the platform.
         
         Args:
             channel_id: Target channel ID
@@ -519,7 +534,9 @@ class DurableDelivery:
             **send_kwargs: Additional kwargs for send_message
             
         Returns:
-            True if sent successfully, False otherwise
+            True if sent or if the matching key was already delivered.
+            False if this call cannot confirm delivery. A pending or failed
+            row with that key remains the responsibility of drain_pending().
         """
         if not self.adapter:
             raise RuntimeError("No adapter configured")
@@ -551,15 +568,29 @@ class DurableDelivery:
             "idempotency_key": idempotency_key,
         }
         
-        # Enqueue
+        # SQLite reserves the initial send in the enqueue transaction. The
+        # drain worker sees that same claim and cannot send the row concurrently.
+        from ._outbox import OutboundQueue, _SEND_CLAIM_SECONDS
+
         target = f"{self.platform}:{channel_id}" if self.platform else channel_id
-        key = await self.outbox.enqueue(
-            idempotency_key=idempotency_key,
-            target=target,
-            payload=payload,
-            metadata=metadata,
-        )
-        
+        uses_sqlite_claim = type(self.outbox) is OutboundQueue
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + _SEND_CLAIM_SECONDS - 5
+        if uses_sqlite_claim:
+            key, state = await self.outbox._enqueue_for_send(
+                idempotency_key, target, payload, metadata,
+            )
+            if state != "claimed":
+                return state == "sent"
+        else:
+            # Keep the existing duck-typed queue contract for custom backends.
+            key = await self.outbox.enqueue(
+                idempotency_key=idempotency_key,
+                target=target,
+                payload=payload,
+                metadata=metadata,
+            )
+
         # Forward the idempotency key on the FIRST send too (not just the
         # crash-recovered drain), so a crash between a successful send and
         # mark_sent() can be reconciled instead of blindly re-sent as a
@@ -569,17 +600,27 @@ class DurableDelivery:
         if self._send_accepts_idempotency_key():
             first_send_kwargs.setdefault("idempotency_key", idempotency_key)
 
-        # Attempt delivery
-        success, error = await deliver_with_retry(
+        attempt = deliver_with_retry(
             self.adapter,
             channel_id,
             content,
             backoff=self.backoff,
             max_attempts=self.max_attempts,
             platform=self.platform,
-            **first_send_kwargs
+            _claim_deadline=deadline if uses_sqlite_claim else None,
+            **first_send_kwargs,
         )
-        
+        if uses_sqlite_claim:
+            try:
+                success, error = await asyncio.wait_for(attempt, timeout=deadline - clock())
+            except asyncio.TimeoutError:
+                # The adapter may have delivered before its response timed out.
+                # Let the usual recovered-row reconciliation decide before replay.
+                await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
+                return False
+        else:
+            success, error = await attempt
+
         # Update status
         if success:
             await self.outbox.mark_sent(key)

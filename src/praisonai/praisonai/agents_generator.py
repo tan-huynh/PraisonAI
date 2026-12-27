@@ -87,16 +87,18 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     if isinstance(agents, list):
         config["agents"] = _list_to_dict(agents, "agent", "agent", strict=strict)
 
+    # Normalize list-form ``roles`` before the fallback below, so it applies to
+    # both buckets in either form.
+    roles = config.get("roles")
+    if isinstance(roles, list):
+        config["roles"] = _list_to_dict(roles, "role", "role", strict=strict)
+
     for bucket_key in ("agents", "roles"):
         bucket = config.get(bucket_key)
         if isinstance(bucket, dict):
             for agent_config in bucket.values():
                 if isinstance(agent_config, dict) and "instructions" in agent_config and "backstory" not in agent_config:
                     agent_config["backstory"] = agent_config["instructions"]
-
-    roles = config.get("roles")
-    if isinstance(roles, list):
-        config["roles"] = _list_to_dict(roles, "role", "role", strict=strict)
 
     tasks = config.get("tasks")
     if isinstance(tasks, list):
@@ -143,6 +145,26 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     return config
 
 
+def _strip_yaml_run_session_keys(config: dict) -> dict:
+    """Drop CLI run-session keys from agent YAML before validation/execution."""
+    if not isinstance(config, dict):
+        return config
+    keys = frozenset(
+        {"session", "session_id", "create_session", "require_existing_session"}
+    )
+    out = dict(config)
+    for key in keys:
+        out.pop(key, None)
+    nested = out.get("run")
+    if isinstance(nested, dict):
+        cleaned = {k: v for k, v in nested.items() if k not in keys}
+        if cleaned:
+            out["run"] = cleaned
+        else:
+            out.pop("run", None)
+    return out
+
+
 def _get_default_adapter_registry():
     """Lazy import for the adapter registry — defers entry-point discovery."""
     from .framework_adapters.registry import get_default_registry
@@ -156,6 +178,7 @@ def _get_default_adapter_registry():
 
 # Framework availability detection (lazy via __getattr__)
 from ._framework_availability import is_available
+from praisonai._errors import _WrapperError
 
 # Lazy constants mapping for backward compatibility
 _AVAIL = {
@@ -192,7 +215,7 @@ def __dir__():
 _DEFAULT_TOOL_TIMEOUT_WORKERS = 32
 
 
-class ToolTimeoutError(TimeoutError):
+class ToolTimeoutError(_WrapperError, TimeoutError):
     """Raised when a wrapped tool exceeds its per-call timeout.
 
     Preserves the tool's declared return-type contract: instead of silently
@@ -290,6 +313,15 @@ class _TimeoutBoundTool:
     old in-place behaviour for every consumer while still isolating executors.
     """
 
+    def __getattribute__(self, name):
+        # The proxy subclasses the tool's class, so class-level defaults such as
+        # ``BaseTool.parameters = None`` would hide what the tool set on itself.
+        if name not in ("run", "_run"):
+            inner = object.__getattribute__(self, "__dict__").get("_inner")
+            if name in getattr(inner, "__dict__", ()):
+                return getattr(inner, name)
+        return super().__getattribute__(name)
+
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_inner"), name)
 
@@ -373,7 +405,7 @@ def _make_timeout_proxy(inner, wrapped_run=None, wrapped__run=None):
     return proxy
 
 
-def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked=None, owner_key=None):
+def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked=None, owner_key=None, native_delegates_to_core=False):
     """Enforce a per-call timeout on a tool, sync or async.
 
     For async tools the underlying task is cancelled on timeout. For sync tools
@@ -387,14 +419,38 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     On timeout the wrapper raises :class:`ToolTimeoutError` rather than returning
     a JSON string, so a tool's declared return-type contract is never silently
     downgraded; the framework adapter decides how to surface the timeout.
+
+    ``native_delegates_to_core``: when True, a *plain native callable* (not a
+    framework tool object) is returned unwrapped so core's own per-tool timeout
+    enforcement (``praisonaiagents`` ``agent/tool_execution.py`` /
+    ``tools/call_executor.py``, configured via the agent's ``tool_config``
+    timeout) owns it — avoiding a second, duplicated abandon-on-timeout thread
+    pool for tools that already flow through core (#5650). Framework tool
+    objects (CrewAI/AutoGen/LangChain ``BaseTool``) never reach core's executor,
+    so they are *always* wrapped here to preserve their ``args_schema``.
     """
     if timeout_seconds is None or timeout_seconds <= 0:
+        return tool
+
+    # praisonai-native path: a plain callable already flows through core's tool
+    # executor, which enforces the resolved per-tool timeout. Returning it
+    # unwrapped lets core own the abandon-on-expiry semantics instead of the
+    # wrapper standing up a second thread pool with the same behaviour. Only
+    # framework tool objects (which bypass core) still need wrapper wrapping, so
+    # they fall through to the logic below.
+    if (
+        native_delegates_to_core
+        and callable(tool)
+        and not isinstance(tool, type)
+        and not _looks_like_framework_tool(tool)
+    ):
         return tool
 
     import asyncio
     import concurrent.futures
     import functools
     import inspect
+    import time
 
     # Identity of the wrapper's owner so a shared framework-tool object wrapped
     # by one generator is transparently re-wrapped (not skipped) when a
@@ -434,7 +490,16 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
             # pool; a second failure is genuinely fatal. Surfacing the failure
             # as ToolTimeoutError keeps the module contract (see the docstring
             # above) intact instead of leaking RuntimeError/CancelledError.
+            # A single monotonic deadline spans both attempts so a retry never
+            # extends the user-declared wall-clock budget.
+            deadline = time.monotonic() + timeout_seconds
             for attempt in (0, 1):
+                if deadline - time.monotonic() <= 0:
+                    raise ToolTimeoutError(
+                        tool_name=tool_name,
+                        timeout_seconds=timeout_seconds,
+                        background_work_may_continue=False,
+                    )
                 try:
                     executor = executor_factory()
                     future = executor.submit(fn, *args, **kwargs)
@@ -454,8 +519,11 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
                         timeout_seconds=timeout_seconds,
                         background_work_may_continue=False,
                     )
+                # Recompute right before waiting so time spent obtaining or
+                # recycling the pool is charged to the budget; an expired budget
+                # (timeout=0) takes the normal cancel/report path below.
                 try:
-                    return future.result(timeout=timeout_seconds)
+                    return future.result(timeout=max(0.0, deadline - time.monotonic()))
                 except concurrent.futures.TimeoutError:
                     # Best-effort cancel; only effective if the future has not started.
                     # A started sync call cannot be interrupted, so warn operators that
@@ -558,16 +626,31 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     return wrapped
 
 
+def _cli_backend_name(config):
+    """What a message calls a ``cli_backend`` value: its id, without the overrides."""
+    if isinstance(config, dict):
+        return config.get("id")
+    return config if isinstance(config, str) else type(config).__name__
+
+
 def _resolve_yaml_cli_backend(cli_backend_config, logger):
     """Resolve a YAML ``cli_backend`` field to a CliBackendProtocol instance."""
     if cli_backend_config is None:
         return None
+    from praisonaiagents.config.trust import check_file_cli_backend
+    check_file_cli_backend(cli_backend_config)  # outside the try: its error names the setting
     try:
         from praisonai.cli_backends import resolve_cli_backend_config
         return resolve_cli_backend_config(cli_backend_config)
     except (ImportError, ValueError, TypeError) as exc:
-        logger.warning("Failed to resolve cli_backend %r: %s", cli_backend_config, exc)
+        logger.warning("Failed to resolve cli_backend %r: %s", _cli_backend_name(cli_backend_config), exc)
         return None
+
+
+class _FailedWorkflowOutput(str):
+    """Preserve the legacy text result and let the CLI distinguish a failed run."""
+
+    workflow_status = "failed"
 
 
 class AgentsGenerator:
@@ -581,7 +664,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int, optional): The logging level to use. Defaults to logging.INFO.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             agent_yaml (str, optional): The content of the YAML file. Defaults to None.
             tools (dict, optional): A dictionary containing the tools to be used for the agents. Defaults to None.
             cli_config (dict, optional): CLI configuration to override YAML settings. Defaults to None.
@@ -596,7 +679,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int): The logging level to use.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             tools (dict): A dictionary containing the tools to be used for the agents.
         """
         # Wire the built-in readers/retrievers/rerankers into the core-SDK
@@ -615,7 +698,7 @@ class AgentsGenerator:
         self.agent_callback = agent_callback
         self.task_callback = task_callback
         self.agent_yaml = agent_yaml
-        self.tools = tools or []  # Store tool class names as a list
+        self.tools = tools or []  # Tool classes, callables or framework tool objects
         self.cli_config = cli_config or {}  # Store CLI configuration overrides
 
         # Per-run behaviour toggles. Precedence: explicit arg > cli_config > env
@@ -775,15 +858,46 @@ class AgentsGenerator:
         with self._tool_timeout_executor_lock:
             self._leaked_workers += 1
 
-    def _wrap_tool_with_timeout(self, tool, timeout_seconds):
-        """Wrap a tool with this generator's instance-owned timeout executor."""
+    def _wrap_tool_with_timeout(self, tool, timeout_seconds, native_delegates_to_core=None):
+        """Wrap a tool with this generator's instance-owned timeout executor.
+
+        On the praisonai-native framework the resolved per-tool timeout is
+        enforced by core (``praisonaiagents`` ``agent/tool_execution.py``, wired
+        via the agent's ``tool_config`` timeout), so a *native* callable is left
+        unwrapped here instead of being bound to a second wrapper-owned thread
+        pool with the same abandon-on-expiry semantics (#5650). Framework tool
+        objects (CrewAI/AutoGen/LangChain ``BaseTool``) bypass core, so they are
+        still wrapped.
+
+        ``native_delegates_to_core``: callers that already know the resolved
+        framework (the per-run wrap/resolver closures) pass it explicitly;
+        otherwise it is inferred from ``self.framework`` (resolved to the chosen
+        adapter name by the time an adapter invokes a wrap closure at run time).
+        """
+        if native_delegates_to_core is None:
+            native_delegates_to_core = self._delegates_tool_timeout_to_core(
+                getattr(self, "framework", None)
+            )
         return _wrap_with_timeout(
             tool,
             timeout_seconds,
             self._get_tool_timeout_executor,
             on_leaked=self._note_leaked_worker,
             owner_key=self._timeout_owner_key,
+            native_delegates_to_core=native_delegates_to_core,
         )
+
+    def _delegates_tool_timeout_to_core(self, framework) -> bool:
+        """Whether ``framework``'s adapter declares ``SUPPORTS_CORE_TOOL_TIMEOUT``."""
+        if not framework:
+            return False
+        from .framework_adapters.registry import adapter_capability
+
+        return adapter_capability(
+            str(framework),
+            "SUPPORTS_CORE_TOOL_TIMEOUT",
+            registry=getattr(self, "_adapter_registry", None),
+        ) is True
 
     def close(self):
         """Release the owned tool-timeout executor; safe to call repeatedly."""
@@ -873,6 +987,10 @@ class AgentsGenerator:
         for key in agent_level_fields:
             if key not in cli_config:
                 continue
+            # _build_yaml_workflow reads the CLI value separately. Copying the
+            # parser default into each agent fabricates a YAML timeout.
+            if key == 'tool_timeout' and self._is_workflow_yaml(config):
+                continue
             # The legacy parser fills in a default when the user did not pass
             # --max-tokens. Do not let that default overwrite a per-agent or
             # nested YAML budget; only a value the parser marked as explicitly
@@ -895,6 +1013,7 @@ class AgentsGenerator:
                         "delay": policy.initial_delay_ms / 1000.0,
                         "backoff_factor": policy.backoff_factor,
                         "max_delay": policy.max_delay_ms / 1000.0,
+                        "retry_on": sorted(policy.retry_on),
                     }
             except ImportError as exc:
                 # The optional retry backend is missing. The CLI accepted
@@ -928,39 +1047,50 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
-        if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec
-            
-            # Create a mock args object for CLI parsing
-            class MockArgs:
-                def __init__(self, cli_config):
-                    for field in approval_fields:
-                        setattr(self, field, cli_config.get(field))
-                    self.guardrail = cli_config.get('guardrail')
-            
-            spec = ApprovalSpec.from_cli(MockArgs(cli_config))
-            if spec.enabled:
-                agent_overrides['approval'] = spec.to_dict()
-            
+        from ._approval_spec import cli_approval, permission_rules, with_file_mode
+        approval = cli_approval(cli_config)
+
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
-        if agent_overrides:
+        if agent_overrides or approval:
             # Apply to all agents in the config
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
+            # CLI approval replaces the file's approval settings, not its rules.
+            if approval:
+                blocks = [(agent_config, with_file_mode(approval, agent_config.get('approval')))
+                          for agent_config in (*roles.values(), *agents.values())]
+                for name, agent_config in (*roles.items(), *agents.items()):
+                    declared = agent_config.get('approval')
+                    if isinstance(declared, dict) and declared.get('permissions'):
+                        inline = permission_rules(declared['permissions'], f"{name}.approval.permissions")
+                        own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
+                        # The first rule that matches decides, so the inline ones stay first.
+                        agent_config['permissions'] = {**inline, **own, **inline}
+                for agent_config, block in blocks:
+                    agent_config['approval'] = block
+
+            def merged(agent_config, field, value):
+                """A retry policy is merged by field: one flag keeps the rest of the YAML policy."""
+                own = agent_config.get(field)
+                if field == 'tool_retry_policy' and isinstance(own, dict) and isinstance(value, dict):
+                    return {**own, **value}
+                return value
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():
+                    value = merged(role_config, field, value)
                     role_config[field] = value
                     self.logger.debug(f"CLI override for role {role_name}: {field} = {value}")
             
             # Apply to 'agents' section (backward compatibility)
             for agent_name, agent_config in agents.items():
                 for field, value in agent_overrides.items():
+                    value = merged(agent_config, field, value)
                     agent_config[field] = value
                     self.logger.debug(f"CLI override for agent {agent_name}: {field} = {value}")
 
@@ -1012,7 +1142,7 @@ class AgentsGenerator:
         self._validate_agents_config(config)
         
         # Build tools dictionary using shared logic
-        tools_dict = self._build_tools_dict(config)
+        tools_dict, run_ctx = self._build_tools_and_run_ctx(config)
         
         # Select framework and resolve adapter variant. Registry is the single
         # source of truth for the default, so no literal framework name here.
@@ -1026,6 +1156,9 @@ class AgentsGenerator:
         # not rejected just because it is absent from the process default.
         from .framework_adapters.validators import assert_framework_available
         assert_framework_available(adapter.name, registry=self._adapter_registry)
+        if config.get('permissions'):  # adapters report the per-agent fields themselves
+            from .framework_adapters.base import warn_unsupported_fields
+            warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)
@@ -1045,7 +1178,31 @@ class AgentsGenerator:
             'config': config,
             'topic': topic,
             'tools_dict': tools_dict,
+            # Per-run closures travel with this call's prep (not via ``self``) so
+            # concurrent runs on one generator never pick up each other's
+            # tool-timeout wrap/resolvers.
+            'run_ctx': run_ctx,
         }
+
+    def _run_config_list(self, config):
+        """Return the ``config_list`` for this run with YAML top-level ``llm`` applied.
+
+        Precedence for agents without their own ``llm``/``model``: explicit CLI
+        ``--model`` (``cli_config['model']``) > top-level YAML ``llm`` >
+        credential/catalogue-resolved ``config_list``. Returns a copy so the
+        caller-owned ``self.config_list`` is never mutated.
+        """
+        config_list = self.config_list
+        if (self.cli_config or {}).get('model'):
+            return config_list
+        yaml_llm = config.get('llm')
+        if isinstance(yaml_llm, dict):
+            yaml_llm = yaml_llm.get('model')
+        if not isinstance(yaml_llm, str) or not yaml_llm.strip():
+            return config_list
+        if config_list:
+            return [{**config_list[0], 'model': yaml_llm.strip()}, *config_list[1:]]
+        return [{'model': yaml_llm.strip()}]
 
     def _run_adapter_setup(self, adapter):
         """Run an adapter's setup hooks.
@@ -1058,13 +1215,33 @@ class AgentsGenerator:
     
     def _build_tools_dict(self, config):
         """Shared tool resolution logic for sync and async paths."""
+        tools_dict, self._run_ctx = self._build_tools_and_run_ctx(config)
+        return tools_dict
+
+    def _build_tools_and_run_ctx(self, config):
+        """Resolve tools and return ``(tools_dict, run_ctx)`` for one run."""
         tools_dict = self.tool_resolver.resolve_all_from_yaml(config)
-        for tool_class in self.tools:
-            if isinstance(tool_class, type):
+        for tool in self.tools:
+            if isinstance(tool, type):
                 try:
-                    tools_dict[tool_class.__name__] = tool_class()
+                    tools_dict[tool.__name__] = tool()
                 except (TypeError, ValueError, RuntimeError) as e:
-                    self.logger.warning(f"Failed to instantiate tool class {tool_class.__name__}: {e}")
+                    self.logger.warning(f"Failed to instantiate tool class {tool.__name__}: {e}")
+            elif callable(tool) or _looks_like_framework_tool(tool):
+                # Plain callables / @tool functions and framework tool instances
+                # (CrewAI/LangChain BaseTool) are registered as-is by name.
+                name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
+                if not isinstance(name, str) or not name:
+                    name = type(tool).__name__
+                tools_dict[name] = tool
+            else:
+                self.logger.warning(f"Ignoring non-tool entry in tools: {tool!r}")
+
+        if self._is_strict():
+            # An injected tool can replace a YAML tool that failed to instantiate.
+            from .tool_resolver import _yaml_tool_names
+            if failed := sorted(_yaml_tool_names(config) - tools_dict.keys()):
+                raise ValueError("\n".join(map(self.tool_resolver.describe_unresolved, failed)))
 
         # Enforce tool_timeout from CLI/YAML at the wrapper layer so the field is
         # not silently dropped. The timeout stack (_wrap_tool_with_timeout) is
@@ -1080,11 +1257,35 @@ class AgentsGenerator:
         # that when the *same* generator instance is reused with a different
         # timeout layout, a stale closure from a previous run can never leak into
         # the adapters and apply the wrong budget to the current run.
+        # Resolve the chosen framework now (the same registry resolution the
+        # run prep uses) so native-vs-framework tool handling is decided BEFORE
+        # the uniform wrap is applied eagerly below — ``self.framework`` is not
+        # yet updated to the resolved adapter name at this point in the run.
+        _requested_framework = getattr(self, "framework", None) or config.get('framework')
+        registry = getattr(self, "_adapter_registry", None)
+        try:
+            resolved_framework = (
+                registry.resolve_or_default(_requested_framework)
+                if registry is not None else _requested_framework
+            )
+        except Exception:
+            resolved_framework = _requested_framework
+        native = self._delegates_tool_timeout_to_core(resolved_framework)
+
         uniform = self._resolve_uniform_tool_timeout(config)
         wrap = None
         resolver = None
         if uniform and uniform > 0:
-            wrap = lambda t, _sec=uniform: self._wrap_tool_with_timeout(t, _sec)
+            # On the native framework a *plain callable* is left unwrapped so
+            # core enforces the budget (#5650) — the raw value is exposed below
+            # so the native adapter configures each agent's tool_config timeout.
+            # Framework tool *objects* are still wrapped here regardless, so
+            # their args_schema survives for the LLM. ``native`` is passed
+            # explicitly because ``self.framework`` is not yet resolved here.
+            wrap = (
+                lambda t, _sec=uniform, _n=native:
+                self._wrap_tool_with_timeout(t, _sec, native_delegates_to_core=_n)
+            )
             tools_dict = {name: wrap(tool) for name, tool in tools_dict.items()}
         else:
             # No single uniform timeout. If any agent declared a per-agent
@@ -1105,13 +1306,25 @@ class AgentsGenerator:
         # so adapters still read them via the same keys. Both are written every
         # time so the inactive path is cleared rather than left holding a prior
         # closure.
-        self._run_ctx = {
+        # On the native framework, plain callables are no longer wrapped by the
+        # wrapper's own executor (above) — core enforces the timeout instead
+        # (#5650). Expose the resolved per-agent timeout (float seconds) so the
+        # native adapter can configure each core Agent's ``tool_config`` timeout.
+        # ``None`` for non-native frameworks, which keep wrapper-side wrapping.
+        native_tool_timeout_resolver = None
+        if native:
+            native_tool_timeout_resolver = (
+                lambda agent_key, _cfg=config: self.resolve_agent_tool_timeout(agent_key, _cfg)
+            )
+
+        run_ctx = {
             "_tool_timeout_wrap": wrap,
             "_agent_tool_wrap_resolver": resolver,
+            "_native_tool_timeout_resolver": native_tool_timeout_resolver,
         }
-        return tools_dict
+        return tools_dict, run_ctx
 
-    def _dispatch_cli_config(self):
+    def _dispatch_cli_config(self, run_ctx=None):
         """Merge the private per-run context onto the user cli_config for adapters.
 
         Adapters read ``_tool_timeout_wrap`` / ``_agent_tool_wrap_resolver`` off
@@ -1120,7 +1333,8 @@ class AgentsGenerator:
         ``self.cli_config`` (which stays "user overrides only").
         """
         base = self.cli_config or {}
-        run_ctx = getattr(self, "_run_ctx", None)
+        if run_ctx is None:
+            run_ctx = getattr(self, "_run_ctx", None)
         if not run_ctx:
             return base
         return {**base, **run_ctx}
@@ -1129,7 +1343,7 @@ class AgentsGenerator:
         """Resolve the effective per-tool timeout in seconds.
 
         Precedence: an explicit CLI ``tool_timeout`` wins; otherwise the tightest
-        (smallest) ``tool_timeout`` declared on any role/agent is applied to the
+        positive ``tool_timeout`` declared on any role/agent is applied to the
         shared tool dict. The tightest value is the safe-by-default choice for a
         multi-agent run: an agent that asked to bail out quickly is never forced
         to wait for another agent's larger budget. Any agent whose declared value
@@ -1143,10 +1357,9 @@ class AgentsGenerator:
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
 
         def _declared(entity):
-            v = entity.get("tool_timeout") if isinstance(entity, dict) else None
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return v
-            return None
+            # Zero disables the limit for this agent only.
+            value = self._declared_agent_timeout(entity)
+            return value if value is not None and value > 0 else None
 
         timeouts = [v for v in (_declared(e) for e in entities.values()) if v is not None]
         if not timeouts:
@@ -1165,7 +1378,7 @@ class AgentsGenerator:
 
     @staticmethod
     def _declared_agent_timeout(entity):
-        """Return a positive numeric ``tool_timeout`` declared on an entity, else None."""
+        """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
@@ -1242,50 +1455,27 @@ class AgentsGenerator:
         return resolver
 
     # Mirror the legacy CLI's --tool-timeout argparse default so the workflow
-    # validation can tell an implicit default apart from a user request.
+    # path can tell an implicit default apart from a user request.
     _CLI_TOOL_TIMEOUT_DEFAULT = 60
 
-    def _resolve_explicit_workflow_tool_timeout(self, config):
-        """Resolve a tool_timeout the user *explicitly* requested, else ``None``.
+    def _explicit_cli_tool_timeout(self):
+        """Return the ``--tool-timeout`` the user really passed, else ``None``.
 
-        The workflow path cannot enforce per-tool timeouts, so it fails fast on
-        a requested one. But the legacy CLI always injects its --tool-timeout
-        argparse default into ``cli_config`` (see direct_prompt.py), so a plain
-        ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
-        run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value only counts when the user actually changed it away from the bare
-        argparse default. The per-agent/role resolution is delegated to
-        ``_resolve_effective_tool_timeout`` so both paths share one source of
-        truth and its override warnings still fire.
+        The legacy CLI always puts its argparse default (60) in ``cli_config``,
+        so that value counts only when the CLI marked it as explicit. Callers
+        without the marker are judged by the value alone.
         """
-        # A per-agent/role YAML timeout is always an explicit request. Resolve it
-        # from config alone (ignoring the always-injected CLI default) via the
-        # shared effective resolver, so the tightest-value warning still fires.
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_changed = (
-            isinstance(cli_timeout, (int, float))
-            and not isinstance(cli_timeout, bool)
-            and float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
-        )
-        if cli_changed:
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        if not isinstance(cli_timeout, (int, float)) or isinstance(cli_timeout, bool):
+            return None
+        if (
+            cli_config.get("_tool_timeout_explicit")
+            or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+        ):
             return float(cli_timeout)
-
-        # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
-        # Temporarily mask the injected CLI default so the effective resolver
-        # reports only what the YAML declared.
-        saved_cli_config = self.cli_config
-        try:
-            if isinstance(self.cli_config, dict) and "tool_timeout" in self.cli_config:
-                self.cli_config = {
-                    k: v for k, v in self.cli_config.items() if k != "tool_timeout"
-                }
-            declared = self._resolve_effective_tool_timeout(config)
-        finally:
-            self.cli_config = saved_cli_config
-        if declared and declared > 0:
-            return float(declared)
         return None
-    
+
     def _select_framework(self, framework: str, config: Dict[str, Any]) -> Any:
         """Select and resolve the appropriate framework adapter.
         
@@ -1476,13 +1666,17 @@ class AgentsGenerator:
             # and tests can distinguish "no such file" from "no result".
             # Downgrading it to a print (returning None) made every public
             # entry point return a silent None for a missing file.
-            with open(self.agent_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.agent_file) as f:
                 config = _yaml_safe_load(f)
+        from praisonaiagents.config.trust import check_file_model_addresses
+        check_file_model_addresses(config)  # here for every framework adapter
 
         # Pass the per-run strictness so YAML normalization and the downstream
         # ConfigValidator agree within one run (multi-tenant isolation). See
         # _is_strict(); module-level callers still fall back to the env var.
         config = _normalize_yaml_config(config or {}, strict=self._is_strict())
+        config = _strip_yaml_run_session_keys(config)
 
         # Apply CLI config overrides to both paths (agent_yaml and agent_file)
         if self.cli_config:
@@ -1513,6 +1707,14 @@ class AgentsGenerator:
                 "--resume / --session / --continue / --fork are not supported "
                 f"by framework {adapter_name!r}. Use --framework praisonai or "
                 "an adapter that declares SUPPORTS_SESSION_CONTINUITY = True."
+            )
+
+        if cli_config.get("declared_session") and not getattr(
+            adapter, "SUPPORTS_DECLARED_SESSION", False
+        ):
+            self.logger.warning(
+                "Framework %r restores the session named in the YAML as it was "
+                "saved, so tasks it already finished may be skipped.", adapter_name,
             )
 
         output_mode = cli_config.get("output") or cli_config.get("output_format")
@@ -1549,6 +1751,63 @@ class AgentsGenerator:
                 "Use the sequential/hierarchical praisonai path for the "
                 "stream-json bridge."
             )
+
+    def build_agents(self):
+        """Build the agent objects from the YAML spec *without running them*.
+
+        This is the "build only" counterpart to
+        :meth:`generate_crew_and_kickoff` and exists for callers that need the
+        constructed :class:`~praisonaiagents.Agent` instances rather than a run
+        result -- e.g. the ``praisonai eval`` evaluators, which drive an agent
+        themselves. It reuses the same :meth:`_prepare_for_run` normalisation so
+        the agents are identical to what a real run would build.
+
+        Workflow YAMLs (``process: workflow`` etc.) are built through the same
+        :meth:`_build_yaml_workflow` the run paths use, so the returned agents
+        are the ones the workflow steps would actually execute.
+
+        Returns:
+            list: The constructed agent instances (empty list if none defined).
+        """
+        config = self._load_config()
+        if self._is_workflow_yaml(config):
+            workflow, _input_data = self._build_yaml_workflow(config)
+            agents = workflow._collect_agents()
+            if workflow.llm:
+                for agent in agents:
+                    apply_default = getattr(agent, "_apply_default_llm", None)
+                    if callable(apply_default):
+                        apply_default(workflow.llm)
+            return agents
+        prep = self._prepare_for_run(config)
+        adapter = prep['adapter']
+        builder = getattr(adapter, "_build_agents_and_tasks", None)
+        if not callable(builder):
+            raise NotImplementedError(
+                f"Framework {adapter.name!r} does not support building agents "
+                "without running them; use generate_crew_and_kickoff()."
+            )
+        model_name = adapter._pick_model(self._run_config_list(prep['config']))
+        # Thread the per-agent tool_timeout wrap resolver (carried in prep by
+        # _prepare_for_run) exactly as the real run paths do, so agents built for
+        # evaluation carry the same heterogeneous per-agent timeout guards a
+        # normal run would apply — not a different (unguarded) tool policy.
+        run_ctx = prep.get('run_ctx') or {}
+        agents, _tasks = builder(
+            prep['config'],
+            prep['topic'],
+            prep['tools_dict'],
+            getattr(self, 'agent_callback', None),
+            getattr(self, 'task_callback', None),
+            model_name,
+            agent_tool_wrap_resolver=run_ctx.get("_agent_tool_wrap_resolver"),
+            cli_config=self._dispatch_cli_config(run_ctx),
+        )
+        # _build_agents_and_tasks returns a name->agent mapping; callers expect
+        # a flat list in definition order.
+        if isinstance(agents, dict):
+            return list(agents.values())
+        return list(agents) if agents else []
 
     def generate_crew_and_kickoff(self):
         """
@@ -1607,12 +1866,12 @@ class AgentsGenerator:
             with scoped_bridge():
                 return prep['adapter'].run(
                     prep['config'],
-                    self.config_list,
+                    self._run_config_list(prep['config']),
                     prep['topic'],
                     tools_dict=prep['tools_dict'],
                     agent_callback=getattr(self, 'agent_callback', None),
                     task_callback=getattr(self, 'task_callback', None),
-                    cli_config=self._dispatch_cli_config(),
+                    cli_config=self._dispatch_cli_config(prep.get('run_ctx')),
                 )
 
     async def _aload_config(self):
@@ -1676,12 +1935,12 @@ class AgentsGenerator:
                 await asyncio.to_thread(self._run_adapter_setup, prep['adapter'])
                 return await prep['adapter'].arun(
                     prep['config'],
-                    self.config_list,
+                    self._run_config_list(prep['config']),
                     prep['topic'],
                     tools_dict=prep['tools_dict'],
                     agent_callback=getattr(self, 'agent_callback', None),
                     task_callback=getattr(self, 'task_callback', None),
-                    cli_config=self._dispatch_cli_config(),
+                    cli_config=self._dispatch_cli_config(prep.get('run_ctx')),
                 )
 
 
@@ -1747,54 +2006,49 @@ class AgentsGenerator:
             registry.resolve_or_default(workflow_framework),
         )
 
-        # The framework-level check above passes for 'praisonai' because the
-        # sequential/hierarchical adapter does support cli_backend — but
-        # workflow YAMLs run through YAMLWorkflowParser, which builds agents
-        # natively and has no cli_backend wiring. Fail fast instead of
-        # silently executing on the native LLM path with different tools,
-        # credentials, and workspace behavior than the declared backend.
+        # YAMLWorkflowParser does not read cli_backend (core cannot resolve
+        # backend ids), so collect the agents that name one here and give each
+        # its backend once the parser has built it.
         workflow_entities = {
             **(config.get('roles') or {}),
             **(config.get('agents') or {}),
         }
         cli_backend_entities = sorted(
-            name
-            for name, details in workflow_entities.items()
-            if isinstance(details, dict) and details.get('cli_backend')
+            (
+                name
+                for name, details in workflow_entities.items()
+                if isinstance(details, dict) and details.get('cli_backend') is not None
+            ),
+            key=str,
         )
-        if cli_backend_entities:
+        # The CLI runs its own tools on this machine, so it would silently
+        # escape the sandbox the file asks for ('run_on' is the old spelling).
+        if cli_backend_entities and (
+            config.get('tools_run_on', config.get('run_on')) is not None
+        ):
             raise ValueError(
-                f"cli_backend (declared by: {', '.join(cli_backend_entities)}) is not "
-                "supported for 'process: workflow' YAMLs; the workflow engine runs "
-                "agents natively. Remove cli_backend or convert to a "
-                "sequential/hierarchical process."
+                f"cli_backend (declared by: {', '.join(map(str, cli_backend_entities))}) "
+                "cannot be combined with tools_run_on: the CLI runs its tools on "
+                "this machine, not in the sandbox. Remove one of the two fields."
             )
+        for name in cli_backend_entities:
+            # Specialised agents (ImageAgent, AudioAgent, ...) call their own
+            # media or research APIs and would never use the backend.
+            agent_type = workflow_entities[name].get('agent')
+            if agent_type:
+                raise ValueError(
+                    f"Agent {name!r} sets both cli_backend and agent: {agent_type}. "
+                    "Specialised agents do not support cli_backend; remove one "
+                    "of the two fields."
+                )
 
-        # tool_timeout is enforced by _wrap_tool_with_timeout on the
-        # sequential/hierarchical path via tools_dict. The native workflow engine
-        # resolves its own tools by name, so that wrapper hook does not apply
-        # here. Fail fast rather than accepting the field and silently ignoring
-        # it, mirroring _validate_workflow_cli_capabilities which already
-        # refuses --resume/--session/--fork and --output stream-json on this
-        # path. A warn-only no-op left the same CLI+YAML surface with silently
-        # different execution semantics gated on the process: value.
-        #
-        # Only an *explicit* request is rejected: the legacy CLI always injects
-        # its --tool-timeout argparse default (60) into cli_config, so treating
-        # that implicit value as a user request would break every ordinary
-        # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or a CLI value the user
-        # actually changed. The per-agent/role resolution is delegated to
-        # _resolve_effective_tool_timeout so the sequential/hierarchical and
-        # workflow paths share one source of truth.
-        explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)
-        if explicit_timeout and explicit_timeout > 0:
-            raise ValueError(
-                f"tool_timeout={explicit_timeout} is not supported for "
-                "'process: workflow' YAMLs; per-tool timeouts are only enforced "
-                "on the sequential/hierarchical path. Either remove tool_timeout "
-                "or convert to a sequential/hierarchical process."
-            )
+        # The parser gives each agent its own YAML tool_timeout. As on the
+        # sequential path, an explicit --tool-timeout wins over the YAML value.
+        cli_timeout = self._explicit_cli_tool_timeout()
+        if cli_timeout is not None:
+            for details in workflow_entities.values():
+                if isinstance(details, dict):
+                    details['tool_timeout'] = cli_timeout
 
         # Pass model from config_list to workflow as default_llm
         if self.config_list and self.config_list[0].get('model'):
@@ -1807,22 +2061,100 @@ class AgentsGenerator:
         # Convert config back to YAML string for parser
         # Note: YAMLWorkflowParser handles 'roles' to 'agents' conversion internally
         import yaml as yaml_module
-        yaml_content = yaml_module.dump(config, default_flow_style=False)
+        yaml_content = yaml_module.dump(config, default_flow_style=False, sort_keys=False)
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+
+        for name in cli_backend_entities:
+            cli_backend_config = workflow_entities[name]['cli_backend']
+            backend = _resolve_yaml_cli_backend(cli_backend_config, self.logger)
+            if backend is None:
+                # Fail closed, as on the sequential path: the native LLM path
+                # would use other tools, credentials, and billing.
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
+                    "but it could not be resolved. Install praisonai-code and use "
+                    "an id from 'praisonai backends', or remove the cli_backend field."
+                )
+            agent = parser._agents.get(name)
+            if agent is None:
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
+                    "but the workflow does not define it. When a file has both "
+                    "'agents' and 'roles', only 'agents' is used."
+                )
+            agent._cli_backend = agent._resolve_cli_backend(backend)
+
+        from ._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
+
+        # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
+        from .replay._hook import apply_rerun_seed
+        apply_rerun_seed(workflow)
 
         # Get input: 'input' is canonical, 'topic' is alias for backward compatibility
         input_data = config.get('input', config.get('topic', ''))
 
         return workflow, input_data
 
+    def _attach_workflow_callbacks(self, workflow):
+        """Make ``agent_callback`` / ``task_callback`` fire for a workflow file.
+
+        ``task_callback`` runs after each step that reports ``on_step_complete``
+        (core does not for patterns such as ``parallel``), ``agent_callback``
+        after each model call of the file's own agents, not of included recipes.
+        """
+        task_callback = getattr(self, 'task_callback', None)
+        if task_callback:
+            from praisonaiagents.output.models import TaskOutput
+            from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+
+            hooks = workflow._hooks_config = workflow._hooks_config or WorkflowHooksConfig()
+            earlier = hooks.on_step_complete
+
+            # Exactly two parameters: core gives a hook that takes three the old
+            # hierarchical arguments. Core logs what it raises; the run goes on.
+            def on_step_complete(step_name, result):
+                try:
+                    if earlier:
+                        earlier(step_name, result)
+                finally:
+                    name = str(step_name)  # YAML reads ``name: 1`` as a number
+                    outcome = task_callback(TaskOutput(description=name, raw=result.raw, agent=name))
+                    if inspect.isawaitable(outcome):  # as for Task.callback
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        run_coroutine_from_any_context(outcome)
+
+            hooks.on_step_complete = on_step_complete
+
+        agent_callback = getattr(self, 'agent_callback', None)
+        if agent_callback:
+            from praisonaiagents.hooks.middleware import as_step_hook
+
+            step_hook = as_step_hook(agent_callback)
+            prepare = getattr(workflow, '_prepare_step_agent', None)
+
+            def add_step_hook(agent):
+                agent._hooks = [*(getattr(agent, '_hooks', None) or []), step_hook]
+                agent._middleware_manager = None  # built from _hooks on first use
+
+            def prepare_step_agent(agent):
+                if prepare:
+                    prepare(agent)
+                add_step_hook(agent)
+
+            for agent in workflow._collect_agents():
+                add_step_hook(agent)
+            # Agents that action-only steps build while the workflow runs.
+            workflow._prepare_step_agent = prepare_step_agent
+
     @staticmethod
     def _finalise_workflow_result(result):
         """Normalize a workflow execution result into a string."""
         if result.get("status") == "completed":
             return result.get("output", "Workflow completed successfully")
-        return f"Workflow failed: {result.get('error', 'Unknown error')}"
+        return _FailedWorkflowOutput(f"Workflow failed: {result.get('error', 'Unknown error')}")
 
     async def _arun_yaml_workflow(self, config):
         """
@@ -1839,6 +2171,7 @@ class AgentsGenerator:
         """
         import asyncio
         workflow, input_data = await asyncio.to_thread(self._build_yaml_workflow, config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.info(f"Starting async YAML workflow with topic: {input_data}")
 
@@ -1864,6 +2197,7 @@ class AgentsGenerator:
             str: Result of the workflow execution
         """
         workflow, input_data = self._build_yaml_workflow(config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.debug(f"Running workflow: {workflow.name}")
         # Isolate this sync run's sync→async work onto its own loop+thread,

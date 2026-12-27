@@ -1,7 +1,7 @@
 from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
-from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple, get_args, get_origin
+from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple
 from pydantic import BaseModel
 from ..output.models import TaskOutput
 from ..agent.agent import Agent
@@ -44,6 +44,23 @@ class Task:
             loop_over="items",
             loop_var="item"
         )
+
+    Grouped settings (each replaces several flat parameters, which keep working):
+        output=TaskOutputConfig(file=, json_model=, pydantic_model=, variable=)
+        execution=TaskExecutionConfig(async_exec=, quality_check=, rerun=, max_retries=, on_error=)
+        routing=TaskRoutingConfig(next_steps=, branches=)
+        context=TaskContextConfig(from_steps=, retain_full=)
+    (from ``praisonaiagents.workflows.workflow_configs``).
+
+    Runtime state: ``status``, ``result``, ``id``, ``retry_count`` and
+    ``loop_state`` are set by the framework while the task runs. They are
+    accepted for backward compatibility; leave them at their defaults.
+
+    In an AgentTeam, a positive ``max_retries=N`` retains its legacy cap of N
+    attempts; zero still runs once. Omitted budgets inherit explicitly configured
+    team caps; untouched settings retain the legacy 3 attempts.
+    The public ``max_retries`` attribute is the task-level value (3 when
+    omitted), not the effective inherited budget used by an AgentTeam.
     """
     def __init__(
         self,
@@ -80,7 +97,7 @@ class Task:
         retain_full_context: bool = False,
         guardrail: Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]] = None,
         guardrails: Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]] = None,
-        max_retries: int = 3,
+        max_retries: Optional[int] = None,
         retry_count: int = 0,
         agent_config: Optional[Dict[str, Any]] = None,
         variables: Optional[Dict[str, Any]] = None,
@@ -164,6 +181,13 @@ class Task:
         self.expected_output = expected_output if expected_output is not None else "Complete the task successfully"
         self.agent = agent
         self.tools = tools if tools else []
+        # A TaskContextConfig (markdown workflows build one) carries settings, not
+        # tasks: unpack it so the engine sees context_from / retain_full_context
+        # and .context stays a list of tasks (F-20).
+        if hasattr(context, "from_steps") and hasattr(context, "retain_full"):
+            self.context_from = list(context.from_steps) if context.from_steps else None
+            retain_full_context = bool(context.retain_full)
+            context = None
         # Handle depends_on as alias for context (depends_on takes precedence)
         if depends_on is not None:
             self.context = depends_on
@@ -178,7 +202,7 @@ class Task:
         self.output_pydantic = output_pydantic
         # Handle callback/on_task_complete: on_task_complete is canonical, callback is deprecated
         if callback is not None and on_task_complete is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "callback",
                 since="1.0.0",
@@ -197,6 +221,8 @@ class Task:
             self.callback = on_task_complete
         self.status = TaskStatus(status) if status in TaskStatus._value2member_map_ else status
         self.result = result
+        self._last_agent_error: Optional[Exception] = None
+        self._guardrail_emptied = False
         self.create_directory = create_directory
         self.images = images if images else []
         self.next_tasks = next_tasks if next_tasks else []
@@ -217,7 +243,7 @@ class Task:
         self.retain_full_context = retain_full_context
         # Handle guardrail/guardrails: guardrails (plural) is canonical, guardrail (singular) is deprecated
         if guardrail is not None and guardrails is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "guardrail",
                 since="1.0.0", 
@@ -275,10 +301,11 @@ class Task:
                 if quality_check:  # direct param is True (default)
                     self.quality_check = execution.quality_check
             # Resolve max_retries
-            # max_retries default is 3, so if it's 3, use config value
-            if hasattr(execution, 'max_retries'):
-                if max_retries == 3:  # direct param is 3 (default)
-                    self.max_retries = execution.max_retries
+            # An omitted budget inherits; explicit values override the config.
+            config_retries = (execution.get('max_retries') if isinstance(execution, dict)
+                              else getattr(execution, 'max_retries', None))
+            if max_retries is None and config_retries is not None:
+                self.max_retries = config_retries
             # Resolve rerun
             # rerun default is False, so if it's False, use config value
             if hasattr(execution, 'rerun'):
@@ -360,6 +387,25 @@ class Task:
         self.planning = planning
         self.hooks = hooks
         self.caching = caching
+        # These are stored but nothing reads them, so say so instead of losing them silently.
+        unused = [
+            key for key in (
+                "autonomy", "knowledge", "web", "reflection", "planning", "hooks", "caching", "output_config")
+            if getattr(self, key)
+        ]
+        if unused:
+            import warnings
+            agent_level = [key for key in unused if key != "output_config"]
+            hints = []
+            if agent_level:
+                hints.append(f"Set {', '.join(agent_level)} on the task's Agent.")
+            if "output_config" in unused:
+                hints.append("Use output= instead of output_config=.")
+            warnings.warn(
+                f"Task '{name or str(description)[:50]}': {', '.join(unused)} has no effect on a Task. "
+                + " ".join(hints),
+                UserWarning, stacklevel=2,
+            )
         # Output variable name - for storing output in workflow variables
         # Only set from param if explicitly provided (unified output may have set it)
         if output_variable is not None:
@@ -460,29 +506,10 @@ class Task:
             # Check return annotation if present
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                # Import GuardrailResult for checking
-                from ..guardrails import GuardrailResult
-                
-                # Check if it's a GuardrailResult type
-                is_guardrail_result = return_annotation is GuardrailResult
-                
-                # Check for tuple return type
-                return_annotation_args = get_args(return_annotation)
-                is_tuple = (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or return_annotation_args[1] is TaskOutput
-                        or return_annotation_args[1] == Union[str, TaskOutput]
-                    )
-                )
-                
-                if not (is_guardrail_result or is_tuple):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be GuardrailResult or Tuple[bool, Any]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail
@@ -491,23 +518,21 @@ class Task:
             from ..guardrails import LLMGuardrail
             if not self.agent:
                 raise ValueError("Agent is required for string-based guardrails")
-            # Prefer the configured LLM instance (with api_key/base_url/client
-            # overrides) over the bare model-name string in agent.llm, matching
-            # Agent._setup_guardrail. Using the bare string would drop custom
-            # provider/endpoint settings and authenticate against the wrong backend.
-            llm = getattr(self.agent, 'llm_instance', None) or getattr(self.agent, 'llm', None)
-            # Guardrail validation is an internal, non-user-facing LLM call.
-            # Route a plain model-name string through the auxiliary
-            # ``small_model`` when configured (unset -> primary, unchanged).
-            if isinstance(llm, str):
-                try:
-                    from ..config.loader import get_small_model
-                    llm = get_small_model(primary_model=llm, fallback=llm) or llm
-                except Exception:
-                    pass
+            # The model, endpoint and key of the agent that wrote the output.
+            if callable(getattr(type(self.agent), "_judge_model", None)):
+                llm = self.agent._judge_model()
+            else:
+                llm = getattr(self.agent, "llm_instance", None) or getattr(self.agent, "llm", None)
             self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
         else:
-            raise ValueError("Guardrail must be either a callable or a string description")
+            from ..guardrails.chain import chain_guardrail_objects, checks_output
+            chain = chain_guardrail_objects(self.guardrail)
+            # A task checks its output only: a guardrail without that check would never run.
+            if chain is None or not checks_output(chain):
+                raise ValueError(
+                    "Guardrail must be a callable, a string description, or an object (or a list of "
+                    "objects) with a validate_output method")
+            self._guardrail_fn = chain
 
     def set_status(self, new_status: str) -> None:
         """Set task status with transition validation.
@@ -534,6 +559,15 @@ class Task:
 
     def __str__(self):
         return f"Task(name='{self.name if self.name else 'None'}', description='{self.description}', agent='{self.agent.name if self.agent else 'None'}', status='{self.status}')"
+
+    @property
+    def max_retries(self):
+        return getattr(self, "_max_retries", self.__dict__.get("max_retries", 3))
+
+    @max_retries.setter
+    def max_retries(self, value):
+        self._max_retries = 3 if value is None else value
+        self._inherit_team_retries = value is None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the Task to a dictionary.
@@ -699,8 +733,9 @@ class Task:
             self.memory = await self.initialize_memory_async()
 
         logger.info(f"Memory object exists: {self.memory is not None}")
-        if self.memory and self._verify_memory_ready():
-            logger.info(f"Memory config: {self.memory.cfg}")
+        # An answer that a guardrail emptied has nothing to store or to score.
+        if task_output.raw and self.memory:
+            logger.info(f"Memory config: {getattr(self.memory, 'cfg', None)}")
             # Store task output in memory
             try:
                 logger.info(f"Task {self.id}: Storing task output in memory...")
@@ -711,7 +746,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else "Agent",
+                    (self.agent.name if self.agent else None) or task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")
@@ -724,7 +759,7 @@ class Task:
 
         logger.info(f"Task output: {task_output.raw[:100]}...")
 
-        if self.quality_check and self.memory and self._verify_memory_ready():
+        if task_output.raw and self.quality_check and self.memory and self._verify_memory_ready():
             try:
                 logger.info(f"Task {self.id}: Starting memory operations")
                 logger.info(f"Task {self.id}: Calculating quality metrics for output: {task_output.raw[:100]}...")
@@ -808,7 +843,7 @@ class Task:
                 logger.error(f"Task {self.id}: Failed to process memory operations: {e}")
                 logger.exception(e)  # Print full stack trace
                 # Continue execution even if memory operations fail
-        elif self.quality_check and self.config.get('memory_config'):
+        elif task_output.raw and self.quality_check and self.config.get('memory_config'):
             # Only log as error if quality_check was enabled AND memory was explicitly requested via config
             logger.warning(f"Task {self.id}: Memory requested for quality checks but not available, skipping memory operations")
             self.non_fatal_errors.append("memory requested for quality checks but not available")
@@ -946,52 +981,47 @@ Context:
         """
         if not self.callback:
             return
-            
+
+        # Guard only the signature inspection: a TypeError raised inside the
+        # callback itself must propagate, not trigger a second call.
         try:
-            # Inspect the callback signature to determine parameter count
-            sig = inspect.signature(self.callback)
-            param_count = len(sig.parameters)
-            
-            if param_count == 1:
-                # Backward compatible: single parameter callback
-                if asyncio.iscoroutinefunction(self.callback):
-                    await self.callback(task_output)
-                else:
-                    self.callback(task_output)
-            elif param_count >= 2:
-                # Enhanced: two parameter callback with metadata
-                metadata = {
-                    'task_id': self.id,
-                    'task_name': self.name,
-                    'agent_name': self.agent.name if self.agent else None,
-                    'task_type': self.task_type,
-                    'task_status': self.status,
-                    'task_description': self.description,
-                    'expected_output': self.expected_output,
-                    'input_file': getattr(self, 'input_file', None),
-                    'loop_state': self.loop_state,
-                    'retry_count': getattr(self, 'retry_count', 0),
-                    'async_execution': self.async_execution
-                }
-                
-                if asyncio.iscoroutinefunction(self.callback):
-                    await self.callback(task_output, metadata)
-                else:
-                    self.callback(task_output, metadata)
-            else:
-                # No parameter callback - unusual but handle gracefully
-                if asyncio.iscoroutinefunction(self.callback):
-                    await self.callback()
-                else:
-                    self.callback()
-                    
-        except TypeError as e:
-            # Fallback for signature inspection issues
+            signature = inspect.signature(self.callback)
+            param_count = len(signature.parameters)
+        except (TypeError, ValueError) as e:
             logger.warning(f"Task {self.id}: Callback signature inspection failed, falling back to single parameter: {e}")
-            if asyncio.iscoroutinefunction(self.callback):
-                await self.callback(task_output)
+            param_count = 1
+
+        if param_count >= 2:
+            # Enhanced: two parameter callback with metadata
+            metadata = {
+                'task_id': self.id,
+                'task_name': self.name,
+                'agent_name': self.agent.name if self.agent else None,
+                'task_type': self.task_type,
+                'task_status': self.status,
+                'task_description': self.description,
+                'expected_output': self.expected_output,
+                'input_file': getattr(self, 'input_file', None),
+                'loop_state': self.loop_state,
+                'retry_count': getattr(self, 'retry_count', 0),
+                'async_execution': self.async_execution
+            }
+            try:
+                signature.bind(task_output, metadata)
+            except TypeError:
+                # Optional keyword-only arguments and **kwargs do not accept
+                # a second positional argument. Preserve the one-argument call.
+                result = self.callback(task_output)
             else:
-                self.callback(task_output)
+                result = self.callback(task_output, metadata)
+        elif param_count == 1:
+            # Backward compatible: single parameter callback
+            result = self.callback(task_output)
+        else:
+            # No parameter callback - unusual but handle gracefully
+            result = self.callback()
+        if inspect.isawaitable(result):
+            await result
 
     def evaluate_when(self, context: Dict[str, Any]) -> bool:
         """

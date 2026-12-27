@@ -222,6 +222,7 @@ class ScopeRequirement:
 OPERATION_SCOPES: Dict[str, ScopeRequirement] = {
     "tools/list": ScopeRequirement(["tools:read"]),
     "tools/call": ScopeRequirement(["tools:call"]),
+    "tools/search": ScopeRequirement(["tools:read"]),
     "resources/list": ScopeRequirement(["resources:read"]),
     "resources/read": ScopeRequirement(["resources:read"]),
     "resources/subscribe": ScopeRequirement(["resources:subscribe"]),
@@ -230,6 +231,7 @@ OPERATION_SCOPES: Dict[str, ScopeRequirement] = {
     "sampling/createMessage": ScopeRequirement(["sampling:create"]),
     "tasks/create": ScopeRequirement(["tasks:write"]),
     "tasks/get": ScopeRequirement(["tasks:read"]),
+    "tasks/result": ScopeRequirement(["tasks:read"]),
     "tasks/list": ScopeRequirement(["tasks:read"]),
     "tasks/cancel": ScopeRequirement(["tasks:write"]),
     "logging/setLevel": ScopeRequirement(["admin"]),

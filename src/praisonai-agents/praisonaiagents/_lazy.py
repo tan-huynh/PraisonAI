@@ -54,6 +54,18 @@ _CORE_REQUIRED_DEPENDENCIES = frozenset({
 })
 
 
+def _import_module(module_path: str) -> Any:
+    """Import ``module_path``, its packages first.
+
+    ``import a.b`` holds the import lock of ``a.b`` while it imports ``a``. If another thread is
+    importing ``a``, which loads ``a.b`` itself, the two wait for each other and one fails.
+    """
+    package = module_path.rpartition(".")[0]
+    if package:
+        _import_module(package)
+    return importlib.import_module(module_path)
+
+
 def lazy_import(
     module_path: str,
     attr_name: str,
@@ -90,7 +102,7 @@ def lazy_import(
         if cache_key in cache:
             return cache[cache_key]
         
-        module = importlib.import_module(module_path)
+        module = _import_module(module_path)
         value = getattr(module, attr_name)
         cache[cache_key] = value
         return value
@@ -122,7 +134,7 @@ class LazyModule:
         if self._module is None:
             with self._lock:
                 if self._module is None:
-                    module = importlib.import_module(self._module_path)
+                    module = _import_module(self._module_path)
                     object.__setattr__(self, '_module', module)
         return self._module
     
@@ -138,7 +150,8 @@ class LazyModule:
 def create_lazy_getattr(
     mapping: Dict[str, Tuple[str, str]],
     module_name: str = 'unknown',
-    cache: Optional[Dict[str, Any]] = None
+    cache: Optional[Dict[str, Any]] = None,
+    lock: bool = True,
 ) -> Callable[[str], Any]:
     """
     Create a __getattr__ function for lazy loading module attributes.
@@ -149,6 +162,9 @@ def create_lazy_getattr(
         mapping: Dict mapping attribute names to (module_path, attr_name) tuples
         module_name: Name of the module (for error messages)
         cache: Optional cache dict (creates new one if None)
+        lock: False resolves without the shared lock. Use it when other modules
+            import these names while they are being imported themselves: the shared
+            lock could then deadlock with a thread that holds it and waits for them.
     
     Returns:
         A __getattr__ function suitable for use in a module
@@ -174,7 +190,10 @@ def create_lazy_getattr(
         # Check if it's in our mapping
         if name in mapping:
             module_path, attr_name = mapping[name]
-            value = lazy_import(module_path, attr_name, _cache)
+            if lock:
+                value = lazy_import(module_path, attr_name, _cache)
+            else:
+                value = getattr(_import_module(module_path), attr_name)
             _cache[name] = value
             return value
         

@@ -17,7 +17,7 @@ import os
 import json
 from praisonaiagents._logging import get_logger
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 
 from .plan import Plan
@@ -104,7 +104,12 @@ class PlanStorage:
         if filename is None:
             filename = self._get_plan_filename(plan)
             
-        path = os.path.join(self.plans_dir, filename)
+        from ..utils.atomic_io import safe_join
+        # Keep ".md" as the suffix so listing/lookup still find the file.
+        stem, ext = os.path.splitext(filename)
+        if ext.lower() != ".md":
+            stem, ext = filename, ".md"
+        path = safe_join(self.plans_dir, stem, ext)
         
         # Convert plan to markdown
         markdown = plan.to_markdown()
@@ -181,20 +186,31 @@ class PlanStorage:
                 try:
                     plan = self.load_plan_from_file(path)
                     if plan:
-                        plans.append({
+                        created_at = plan.created_at
+                        # Legacy naive timestamps come from datetime.now() in
+                        # local time. Compare instants and keep the saved offset
+                        # in the returned metadata.
+                        sort_key = float("-inf")
+                        if created_at is not None:
+                            try:
+                                sort_key = created_at.timestamp()
+                            except (OSError, OverflowError, ValueError):
+                                # Local-time conversion may fail near the
+                                # supported calendar bounds. Retain the plan
+                                # and use its calendar value as a UTC instant.
+                                sort_key = created_at.replace(tzinfo=timezone.utc).timestamp()
+                        plans.append((sort_key, {
                             "id": plan.id,
                             "name": plan.name,
                             "status": plan.status,
-                            "created_at": plan.created_at.isoformat() if plan.created_at else None,
-                            "file_path": path
-                        })
+                            "created_at": created_at.isoformat() if created_at else None,
+                            "file_path": path,
+                        }))
                 except Exception as e:
                     logger.warning(f"Failed to load plan from {path}: {e}")
                     
-        # Sort by creation date (newest first)
-        plans.sort(key=lambda p: p.get("created_at", ""), reverse=True)
-        
-        return plans
+        plans.sort(key=lambda entry: entry[0], reverse=True)
+        return [metadata for _, metadata in plans]
     
     def delete_plan(self, plan_id: str) -> bool:
         """
@@ -215,6 +231,29 @@ class PlanStorage:
             
         return False
     
+    def _todo_path(self, name: str) -> str:
+        """Confined path for a todo name, reusing a pre-existing legacy file.
+
+        Legacy files (``<name>.json`` written before Issue #6238) are reused
+        only when ``name`` is a plain filename, so upgrades keep working
+        without ever allowing traversal out of ``todos_dir``.
+        """
+        from ..utils.atomic_io import safe_join
+        path = safe_join(self.todos_dir, name, ".json")
+        name = str(name)
+        if (
+            not os.path.exists(path)
+            and name not in ("", ".", "..")
+            and "\0" not in name
+            and "%" not in name
+            and os.path.basename(name) == name
+            and not (os.altsep and os.altsep in name)
+        ):
+            legacy = os.path.join(self.todos_dir, f"{name}.json")
+            if os.path.isfile(legacy):
+                return legacy
+        return path
+
     def save_todo(self, todo: TodoList, name: str = "current") -> str:
         """
         Save a todo list to storage.
@@ -226,11 +265,10 @@ class PlanStorage:
         Returns:
             Path to the saved file
         """
-        filename = f"{name}.json"
-        path = os.path.join(self.todos_dir, filename)
+        from ..utils.atomic_io import atomic_write_text
+        path = self._todo_path(name)
 
         # Atomic write so a crash mid-write never truncates the previous todos.
-        from ..utils.atomic_io import atomic_write_text
         atomic_write_text(path, todo.to_json())
 
         logger.debug(f"Saved todo list to {path}")
@@ -246,8 +284,7 @@ class PlanStorage:
         Returns:
             TodoList instance, or None if not found
         """
-        filename = f"{name}.json"
-        path = os.path.join(self.todos_dir, filename)
+        path = self._todo_path(name)
         
         if not os.path.exists(path):
             return None
@@ -265,12 +302,13 @@ class PlanStorage:
         Returns:
             List of todo list names
         """
+        from urllib.parse import unquote
         todos = []
         
         for filename in os.listdir(self.todos_dir):
             if filename.endswith(".json"):
-                name = filename[:-5]  # Remove .json extension
-                todos.append(name)
+                # Decode so listed names round-trip through load/delete_todo.
+                todos.append(unquote(filename[:-5]))
                 
         return todos
     
@@ -284,8 +322,7 @@ class PlanStorage:
         Returns:
             True if deleted, False if not found
         """
-        filename = f"{name}.json"
-        path = os.path.join(self.todos_dir, filename)
+        path = self._todo_path(name)
         
         if os.path.exists(path):
             os.remove(path)

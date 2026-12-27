@@ -8,7 +8,11 @@ import re
 import inspect
 import asyncio
 import threading
+from contextlib import contextmanager
+from functools import partial, wraps
+from io import StringIO
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional, Union, Literal, Callable, TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -23,12 +27,23 @@ class FailoverManagerProtocol(Protocol):
 from pydantic import BaseModel
 import time
 import json
-import xml.etree.ElementTree as ET
-from ..errors import AgentErrorKind, FailoverDecision, IdleTimeoutBreaker, ToolExecutionError
+from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, IdleTimeoutBreaker, PraisonAIError, ToolExecutionError
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
-from ..tools.call_executor import ToolCall, create_tool_call_executor
-from ..tools.schema import build_tool_definition
+from ..tools.call_executor import (
+    DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
+    _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
+)
+from ..tools.schema import _offered_name, build_tool_definition
+from ._helpers import (
+    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
+)
+from .error_classifier import is_hook_failure
+from .openai_client import _drop_private_keys, _field, parse_tool_arguments, response_failed
+from ._model_middleware import around_completion, around_responses, around_responses_build
+
+logger = get_logger(__name__)
 
 
 # Sentinel returned as the "arguments" value when a tool call's argument string
@@ -38,11 +53,306 @@ from ..tools.schema import build_tool_definition
 # and surface a tool-error so the model can re-emit the call instead.
 _TOOL_ARGUMENTS_PARSE_FAILED = object()
 
+# Bounded shrink-and-retry steps after a provider context-overflow rejection.
+_CONTEXT_OVERFLOW_SHRINK_STEPS = 3
+
+
+# ---------------------------------------------------------------------------
+# Replay llm_request / llm_response for the LiteLLM path. The agent's
+# OpenAI-client path records its own pair around the whole dispatch (which can
+# reach this class through the LiteLLM adapter); ``_llm_call_open`` makes sure
+# that call is not counted twice. A no-op returning None when tracing is off.
+# ---------------------------------------------------------------------------
+
+def _replay_llm_begin(llm: Any, params: Dict[str, Any]):
+    from ..trace.context_events import get_context_emitter
+    emitter = get_context_emitter()
+    if not emitter._enabled or emitter._llm_call_open():
+        return None
+    agent = getattr(llm, "current_agent_name", None) or emitter._current_agent()
+    model = params.get("model") or getattr(llm, "model", None)
+    # Chat Completions sends ``messages``; the Responses API sends ``input``.
+    messages = params.get("messages", params.get("input"))
+    # Copy: the caller keeps appending turns to (and shrinking) the live list.
+    messages = list(messages) if isinstance(messages, list) else None
+    emitter._emit(emitter._llm_request_event(
+        agent, len(messages) if messages else 0, 0, model=model, messages=messages,
+    ))
+    return {"emitter": emitter, "agent": agent, "model": model,
+            "started": time.perf_counter(), "content": [], "usage": None, "finish": None}
+
+
+def _replay_usage_tokens(usage: Any) -> tuple:
+    if not usage:
+        return 0, 0
+    get = usage.get if isinstance(usage, dict) else (lambda k, d=None: getattr(usage, k, d))
+    # Chat Completions names, then the Responses API names.
+    prompt = get("prompt_tokens", None) or get("input_tokens", 0)
+    completion = get("completion_tokens", None) or get("output_tokens", 0)
+    return int(prompt or 0), int(completion or 0)
+
+
+def _replay_observe(span: Dict[str, Any], response: Any, chunk: bool) -> None:
+    """Collect content / finish reason / usage from a response or a stream chunk."""
+    try:
+        get = response.get if isinstance(response, dict) else (lambda k, d=None: getattr(response, k, d))
+        usage = get("usage", None)
+        if usage:
+            span["usage"] = usage
+        # The model that actually served the call (a failover profile may
+        # differ from the requested one), so name and price match it.
+        served = get("model", None)
+        if isinstance(served, str) and served:
+            span["model"] = served
+        choices = get("choices", None) or []
+        if not choices:
+            return
+        first = choices[0]
+        fget = first.get if isinstance(first, dict) else (lambda k, d=None: getattr(first, k, d))
+        if fget("finish_reason", None):
+            span["finish"] = fget("finish_reason", None)
+        body = fget("delta" if chunk else "message", None)
+        if body is not None:
+            content = body.get("content") if isinstance(body, dict) else getattr(body, "content", None)
+            if isinstance(content, str) and content:
+                span["content"].append(content)
+    except Exception:
+        # Tracing must never break a model call.
+        logger.debug("Replay tracing could not read a model response", exc_info=True)
+
+
+def _replay_llm_end(span: Optional[Dict[str, Any]], error: Optional[BaseException] = None) -> None:
+    if span is None or span.get("done"):
+        return
+    span["done"] = True
+    emitter = span["emitter"]
+    prompt_tokens, completion_tokens = _replay_usage_tokens(span.get("usage"))
+    cost = 0.0
+    if prompt_tokens or completion_tokens:
+        try:
+            import litellm
+            prompt_cost, completion_cost = litellm.cost_per_token(
+                model=span["model"], prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+            cost = float(prompt_cost or 0) + float(completion_cost or 0)
+        except Exception:
+            cost = 0.0  # Unknown price: leave it unknown rather than guess.
+    emitter._emit(emitter._llm_response_event(
+        span["agent"],
+        duration_ms=(time.perf_counter() - span["started"]) * 1000,
+        finish_reason="error" if error is not None else span.get("finish"),
+        response_content=str(error) if error is not None else "".join(span["content"]),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cost_usd=cost,
+        model=span["model"],
+    ))
+
+
+def _replay_stream_result(span: Dict[str, Any], result: Any) -> None:
+    """Finish a span from a streamed Responses API ``(text, tools, final)`` tuple."""
+    try:
+        text, final = result[0], result[2] if len(result) > 2 else None
+        if isinstance(text, str) and text:
+            span["content"].append(text)
+        if final is not None:
+            span["usage"] = getattr(final, "usage", None)
+    except Exception:
+        logger.debug("Replay tracing could not read a stream result", exc_info=True)
+    _replay_llm_end(span)
+
+
+def _answered(response: Any, params: Dict[str, Any]) -> Any:
+    """``response``, unless LiteLLM gave up on the request: with ``drop_params`` it repeats
+    one refused with status 422 once, and then returns None instead of raising."""
+    if response is None:
+        import httpx
+        import litellm
+        raise litellm.UnprocessableEntityError(
+            f"The provider refused the {'stream' if params.get('stream') else 'request'} with status 422. "
+            "LiteLLM does not pass on its message.", model=params.get("model"), llm_provider=None,
+            response=httpx.Response(422, request=httpx.Request("POST", "http://litellm")))
+    return response
+
+
+class _ReplayStream:
+    """Pass-through for a LiteLLM stream that records ``llm_response`` when it ends."""
+
+    __slots__ = ("_stream", "_iter", "_span")
+
+    def __init__(self, stream: Any, span: Dict[str, Any]) -> None:
+        self._stream = stream
+        self._iter = None
+        self._span = span
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._iter is None:
+            self._iter = iter(self._stream)
+        try:
+            chunk = next(self._iter)
+        except StopIteration:
+            _replay_llm_end(self._span)
+            raise
+        except BaseException as exc:
+            _replay_llm_end(self._span, exc)
+            raise
+        _replay_observe(self._span, chunk, chunk=True)
+        return chunk
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._iter is None:
+            self._iter = self._stream.__aiter__()
+        try:
+            chunk = await self._iter.__anext__()
+        except StopAsyncIteration:
+            _replay_llm_end(self._span)
+            raise
+        except BaseException as exc:
+            _replay_llm_end(self._span, exc)
+            raise
+        _replay_observe(self._span, chunk, chunk=True)
+        return chunk
+
+    def close(self):
+        _replay_llm_end(self._span)
+        close = getattr(self._stream, "close", None)
+        if callable(close):
+            return close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _has_reply(chunk: Any) -> bool:
+    choices = getattr(chunk, "choices", None)
+    delta = getattr(choices[0], "delta", None) if choices else None
+    return bool(getattr(delta, "content", None) or getattr(delta, "tool_calls", None))
+
+
+def _check_was_stream(stream: Any, replied: bool) -> None:
+    """Raise when a finished LiteLLM stream was never one, e.g. an error body with status 200.
+
+    LiteLLM then makes up an empty "stop" chunk but records no finish_reason and no chunks.
+    An empty Gemini reply has no finish_reason there either, but does have chunks.
+    """
+    if (not replied and getattr(stream, "received_finish_reason", "") is None
+            and not getattr(stream, "chunks", None)):
+        raise LLMResponseError("The model server sent no stream events.")
+
+
+class _AsyncUsageStream:
+    """Keep the provider stream closable while observing its usage chunks."""
+
+    def __init__(self, stream, llm):
+        self._stream = stream
+        self._llm = llm
+        self._iter = None
+        self._usage_chunk = None
+        self._closed = self._replied = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._iter is None:
+                self._iter = self._stream.__aiter__()
+            chunk = await self._iter.__anext__()
+        except StopAsyncIteration:
+            self._closed = True
+            usage_chunk, self._usage_chunk = self._usage_chunk, None
+            if usage_chunk is not None:
+                self._llm._track_token_usage(usage_chunk, self._llm._response_model_for_tracking(usage_chunk))
+            _check_was_stream(self._stream, self._replied)
+            raise
+        except BaseException:
+            self._closed = True
+            self._usage_chunk = None
+            raise
+        if self._closed:  # aclose() ran while the provider read was pending
+            raise StopAsyncIteration
+        if getattr(chunk, "usage", None):
+            self._usage_chunk = chunk
+        self._replied = self._replied or _has_reply(chunk)
+        return chunk
+
+    async def aclose(self):
+        self._closed = True
+        self._usage_chunk = None
+        close = getattr(self._stream, "aclose", None)
+        if callable(close):
+            await close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+# Default per-request timeout (seconds) when ``timeout`` is not passed. Without
+# it litellm falls back to its 6000s ceiling, so a provider that accepts the
+# connection but never answers blocks the turn for ~100 minutes per attempt.
+# 600s matches the OpenAI SDK default used by the bare-model-name path and is
+# a read-gap bound for streams. Pass ``timeout=None`` (or 0) to opt out.
+_DEFAULT_LLM_TIMEOUT_S = 600
+_TIMEOUT_UNSET = object()
+
 
 # ``litellm.success_callback``/``_async_success_callback``/``callbacks`` are
 # process-global lists shared by every LLM instance. Guard the read-modify-write
 # in ``_setup_event_tracking`` so concurrent instances don't corrupt them.
 _EVENT_TRACKING_LOCK = threading.Lock()
+
+# Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
+# first instances cannot reset the global callback lists in turn.
+_CONFIGURE_LOCK = threading.Lock()
+
+
+def _stage_tool_turns(turns, messages, start, skipped_ids):
+    if turns is None or not messages[start].get("tool_calls"):
+        return
+    results = [msg for msg in messages[start + 1:] if msg.get("role") == "tool"
+               and msg.get("tool_call_id") and msg["tool_call_id"] not in skipped_ids]
+    skipped_ids.clear()
+    completed = {msg["tool_call_id"] for msg in results}
+    calls = [call for call in messages[start]["tool_calls"] if call.get("id") in completed]
+    if calls and len(calls) == len(results):
+        # Only the approved final reply owns the text, including streamed preambles.
+        turns.append({**messages[start], "content": "", "tool_calls": calls})
+        turns.extend(results)
+
+
+# Claude models that think within a token budget. Newer ones think adaptively.
+_BUDGET_THINKING_CLAUDE = re.compile(r"claude-(?:3|(?:opus|sonnet|haiku)-4(?![-.][7-9]))")
+
+
+def _bind_tool_turns(response, turns):
+    captured = _captured_tool_turns.get()
+    if captured is not None:
+        captured.append((response, turns))
+
+
+def _request_stop_reason(method):
+    """Keep nested response calls from replacing their caller's outcome."""
+    if inspect.iscoroutinefunction(method):
+        @wraps(method)
+        async def async_call(self, *args, **kwargs):
+            with self._stop_reason_scope():
+                return await method(self, *args, **kwargs)
+        return async_call
+
+    @wraps(method)
+    def sync_call(self, *args, **kwargs):
+        with self._stop_reason_scope():
+            return method(self, *args, **kwargs)
+    return sync_call
 
 
 def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
@@ -66,33 +376,84 @@ def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     return True
 
 
-def _durable_iteration_kwargs(execute_tool_fn: Callable, index: int) -> Dict[str, int]:
-    if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
-        return {"_durable_iteration_index": index}
-    return {}
-
-
 async def _dispatch_async_tool(
     execute_tool_fn: Callable,
     function_name: str,
     arguments: Dict[str, Any],
     tool_call_id: Optional[str],
     iteration_index: int,
+    timeout_ms: Optional[int] = None,
+    skipped_ids: Optional[set] = None,
 ) -> Any:
-    """Run sync or async tool callbacks without blocking the event loop."""
+    """Run sync or async tool callbacks without blocking the event loop.
+
+    A call that got no result in time adds its id to ``skipped_ids``.
+    """
     call_kwargs = {
         "tool_call_id": tool_call_id,
         **_durable_iteration_kwargs(execute_tool_fn, iteration_index),
     }
-    if inspect.iscoroutinefunction(execute_tool_fn):
-        result = execute_tool_fn(function_name, arguments, **call_kwargs)
-    else:
-        result = await asyncio.to_thread(
-            execute_tool_fn, function_name, arguments, **call_kwargs
-        )
-    if inspect.isawaitable(result):
-        return await result
-    return result
+    def invoke():
+        return execute_tool_fn(function_name, arguments, **call_kwargs)
+
+    is_async = inspect.iscoroutinefunction(execute_tool_fn)
+    if not timeout_ms or timeout_ms <= 0:
+        result = invoke() if is_async else await asyncio.to_thread(invoke)
+        return await result if inspect.isawaitable(result) else result
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_ms / 1000
+    abandoned = threading.Event()
+
+    def discard_result(task):
+        if not task.cancelled() and task.exception() is None:
+            result = task.result()
+            if inspect.iscoroutine(result):
+                result.close()
+
+    def remaining_for_dispatch():
+        remaining = deadline - loop.time()
+        if abandoned.is_set() or remaining <= 0:
+            raise ToolTimeoutError("tool deadline abandoned before dispatch")
+        return remaining
+
+    def invoke_if_active():
+        remaining_for_dispatch()
+        return invoke()
+
+    def invoke_sync():
+        return _run_with_timeout(invoke_if_active, remaining_for_dispatch())
+
+    async def resolve():
+        if is_async:
+            result = invoke_if_active()
+        else:
+            worker = asyncio.create_task(asyncio.to_thread(invoke_sync))
+            try:
+                result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Drain a running callback that may still return a coroutine.
+                worker.add_done_callback(discard_result)
+                raise
+        return await result if inspect.isawaitable(result) else result
+
+    task = asyncio.create_task(resolve())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+        if not done:
+            raise ToolTimeoutError("tool timed out")
+        return task.result()
+    except (ToolTimeoutError, ToolCapacityError) as error:
+        if skipped_ids is not None:
+            skipped_ids.add(tool_call_id)
+        if isinstance(error, ToolCapacityError):
+            return {"error": "capacity", "tool": function_name}
+        return {"error": "timeout", "timeout_ms": timeout_ms, "tool": function_name}
+    finally:
+        if not task.done():
+            abandoned.set()
+            task.add_done_callback(discard_result)
+            task.cancel()
 # Display functions - lazy loaded to avoid importing rich at startup
 # These are only needed when output=verbose
 _display_module = None
@@ -156,6 +517,96 @@ except ImportError:
 # API calls per request. This is a DRY/maintenance concern, not a billing issue.
 from ..tools.hosted import is_hosted_tool  # noqa: E402
 
+# ``(llm, callback)`` bound by the owning Agent for one custom-LLM turn. Every
+# tracked call made by that ``llm`` reports its response to ``callback`` so the
+# Agent's cost/token counters and ``max_budget`` cover the whole tool loop.
+_usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
+_agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
+_deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
+
+
+@contextmanager
+def _bind_deferred_tool_history(llm, append):
+    """Route this model attempt's deferred results through its transcript callback."""
+    token = _deferred_history_sink.set((llm, append))
+    try:
+        yield
+    finally:
+        _deferred_history_sink.reset(token)
+
+
+@contextmanager
+def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
+    """Bind an Agent's limiter for one dispatch on a possibly shared LLM."""
+    token = _agent_request_limiter.set((llm, limiter, cancel_token))
+    try:
+        yield
+    finally:
+        _agent_request_limiter.reset(token)
+
+
+class _AnyToken:
+    """Several cancel tokens as one: set once any of them is."""
+
+    def __init__(self, *tokens):
+        self._tokens = tokens
+        limits = [d for d in (getattr(t, "deadline", None) for t in tokens) if isinstance(d, (int, float))]
+        self.deadline = min(limits, default=None)
+
+    def _first_set(self):
+        return next((t for t in self._tokens if getattr(t, "is_set", lambda: False)()), None)
+
+    def is_set(self):
+        return self._first_set() is not None
+
+    @property
+    def reason(self):
+        return getattr(self._first_set(), "reason", None)
+
+
+def _obey_passed_token(stream_method):
+    """Let a stream obey the ``cancel_token`` passed to it, and that of the Agent turn it runs in, if any."""
+    @wraps(stream_method)
+    def stream(self, *args, **kwargs):
+        chunks, token = stream_method(self, *args, **kwargs), kwargs.get("cancel_token")
+        bound = self._bound_cancel_token()
+        if token is not None and token is not bound:
+            from ..utils.turn_limit import yield_bound
+            token = token if bound is None else _AnyToken(bound, token)
+            chunks = yield_bound(partial(
+                _bind_agent_request_limiter, self, self._additional_request_limiter(), token), chunks)
+        yield from chunks
+    return stream
+
+
+class _AgentRequestCancelled(InterruptedError, PraisonAIError):
+    """An Agent turn stopped while waiting to submit a provider request."""
+
+
+def _sdk_retry_delay(error, attempt) -> Optional[float]:
+    """Seconds the OpenAI SDK would wait before it retries an answered request, or None.
+
+    None too when the server names the wait: the general policy honours that one.
+    """
+    from .error_classifier import extract_retry_after
+    for _ in range(8):  # LiteLLM wraps the SDK's error
+        if error is None or type(error).__module__.split(".")[0] == "openai":
+            break
+        error = error.__cause__ or error.__context__
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int) or extract_retry_after(error) is not None:
+        return None
+    verdict = (getattr(getattr(error, "response", None), "headers", None) or {}).get("x-should-retry")
+    retry = verdict == "true" if verdict in ("true", "false") else status in (408, 409, 429) or status >= 500
+    return 0.5 * 2 ** attempt if retry else None
+
+
+class _ResponsesEndpointMissing(InterruptedError, PraisonAIError):
+    """A custom base_url has no /responses route: send this turn to Chat Completions.
+
+    An ``InterruptedError``, so that model middleware may not retry or answer in its place.
+    """
+
 
 class LLMResponseError(Exception):
     """Raised when the LLM tool-calling loop fails and cannot produce a response.
@@ -213,6 +664,19 @@ class TokenUsage:
             'audio_output_tokens': self.audio_output_tokens,
         }
 
+# error_classifier category -> (text-derived kinds that may refine it, default kind).
+_CATEGORY_KINDS = {
+    "rate_limit": ({"rate_limit", "billing"}, "rate_limit"),
+    "auth": ({"auth", "auth_permanent"}, "auth"),
+    "context_limit": ({"context_overflow"}, "context_overflow"),
+    "invalid_request": (
+        {"context_overflow", "model_not_found", "auth", "auth_permanent", "billing", "format_error"},
+        "format_error",
+    ),
+    "transient": ({"overloaded", "idle_timeout"}, "overloaded"),
+    "permanent": ({"billing"}, "billing"),
+}
+
 class LLM:
     """
     Easy to use wrapper for language models. Supports multiple providers like OpenAI, 
@@ -249,6 +713,8 @@ class LLM:
     # Default window sizes for different models (75% of actual to be safe)
     MODEL_WINDOWS = {
         # OpenAI
+        "gpt-6-luna": 750000,             # 1,000,000 actual
+        "gpt-6": 300000,                  # 400,000 actual
         "gpt-4": 6144,                    # 8,192 actual
         "gpt-4o": 96000,                       # 128,000 actual
         "gpt-4o-mini": 96000,            # 128,000 actual
@@ -332,7 +798,7 @@ Respond with ONLY a valid JSON tool call in this format:
     OLLAMA_SUMMARY_ITERATION_THRESHOLD = 1
 
     @classmethod
-    def _configure_logging(cls):
+    def _configure_logging(cls, *, keep_callbacks: bool = False):
         """Configure logging settings once for all LLM instances."""
         # First, configure litellm via the centralized logging module
         from .._logging import configure_litellm
@@ -345,19 +811,20 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Set litellm options globally
             litellm.set_verbose = False
-            # Preserve externally-set callbacks (e.g., from observability providers)
-            _existing_callbacks = getattr(litellm, 'callbacks', []) or []
-            _existing_success = getattr(litellm, 'success_callback', []) or []
-            _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            litellm.success_callback = _obs_success
-            litellm._async_success_callback = []
-            litellm.callbacks = _obs_callbacks
-            
+            if not keep_callbacks:
+                # Preserve externally-set callbacks (e.g., from observability providers)
+                _existing_callbacks = getattr(litellm, 'callbacks', []) or []
+                _existing_success = getattr(litellm, 'success_callback', []) or []
+                _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                litellm.success_callback = _obs_success
+                litellm._async_success_callback = []
+                litellm.callbacks = _obs_callbacks
+
             # Suppress all litellm debug info
             litellm.suppress_debug_info = True
             if hasattr(litellm, '_logging'):
@@ -394,6 +861,15 @@ Respond with ONLY a valid JSON tool call in this format:
         except ImportError:
             # If litellm not installed, we'll handle it in __init__
             pass
+
+    @staticmethod
+    def _ensure_configured(*, keep_callbacks: bool = False) -> None:
+        """Run first-use LiteLLM setup, optionally keeping application callbacks."""
+        if LLM._logging_configured:
+            return
+        with _CONFIGURE_LOCK:
+            if not LLM._logging_configured:
+                LLM._configure_logging(keep_callbacks=keep_callbacks)
 
     def _should_log_config(self, verbose=None):
         """Cheap predicate for whether debug config logging is enabled.
@@ -461,18 +937,18 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Log based on method name - check more specific conditions first
             if method_name == '__init__':
-                logging.debug(f"LLM instance initialized with: {json.dumps(safe_config, indent=2, default=str)}")
+                logger.debug(f"LLM instance initialized with: {json.dumps(safe_config, indent=2, default=str)}")
             elif "parameters" in method_name:
-                logging.debug(f"{method_name}: {json.dumps(safe_config, indent=2, default=str)}")
+                logger.debug(f"{method_name}: {json.dumps(safe_config, indent=2, default=str)}")
             elif "_async" in method_name:
-                logging.debug(f"LLM async instance configuration: {json.dumps(safe_config, indent=2, default=str)}")
+                logger.debug(f"LLM async instance configuration: {json.dumps(safe_config, indent=2, default=str)}")
             else:
-                logging.debug(f"{method_name} configuration: {json.dumps(safe_config, indent=2, default=str)}")
+                logger.debug(f"{method_name} configuration: {json.dumps(safe_config, indent=2, default=str)}")
 
     def __init__(
         self,
         model: str,
-        timeout: Optional[int] = None,
+        timeout: Optional[int] = _TIMEOUT_UNSET,
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         n: Optional[int] = None,
@@ -491,17 +967,17 @@ Respond with ONLY a valid JSON tool call in this format:
         events: List[Any] = [],
         web_search: Optional[Union[bool, Dict[str, Any]]] = None,
         web_fetch: Optional[Union[bool, Dict[str, Any]]] = None,
-        prompt_caching: Optional[bool] = None,
+        prompt_caching: Optional[Union[bool, Literal["1h"]]] = None,
         claude_memory: Optional[Union[bool, Any]] = None,
         failover_manager: Optional[FailoverManagerProtocol] = None,
         auth: Optional[str] = None,           # NEW: "claude-code", "codex", "gemini-cli", "qwen-cli"
         max_iter: Optional[int] = None,       # NEW: maximum iterations for tool calling loops
+        server_side_conversation: bool = False,
         **extra_settings
     ):
         # Configure logging only once at the class level
-        if not LLM._logging_configured:
-            LLM._configure_logging()
-            
+        LLM._ensure_configured()
+
         # Use cached LiteLLM module or import once (avoids repeated import overhead)
         if LLM._litellm_module is None:
             try:
@@ -514,7 +990,8 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
 
         self.model = model
-        self.timeout = timeout
+        self._stream_usage_by_model: Dict[tuple[str, Optional[str]], bool] = {}
+        self.timeout = _DEFAULT_LLM_TIMEOUT_S if timeout is _TIMEOUT_UNSET else timeout
         self.temperature = temperature
         self.top_p = top_p
         self.n = n
@@ -532,6 +1009,8 @@ Respond with ONLY a valid JSON tool call in this format:
         self.base_url = base_url
         self.events = events
         self.extra_settings = extra_settings
+        self.server_side_conversation = server_side_conversation
+        self._responses_continuation = None
         self.web_search = web_search
         self.web_fetch = web_fetch
         self.prompt_caching = prompt_caching
@@ -542,14 +1021,16 @@ Respond with ONLY a valid JSON tool call in this format:
         # Structured stop reason for the last tool-execution loop:
         # "completed" | "max_steps" | "error". Lets callers distinguish a finished
         # task from one truncated by the step budget (see ExecutionConfig.max_steps).
-        self._last_stop_reason = "completed"
+        self._last_stop_reason_var = contextvars.ContextVar("last_stop_reason", default=None)
+        self._stop_reason_active_var = contextvars.ContextVar("stop_reason_active", default=None)
+        self._last_stop_reason_fallback = (None, "completed")
         self._idle_timeout_breaker = IdleTimeoutBreaker()  # Circuit breaker for idle timeouts
-        self.chat_history = []
         # Optional Agent-supplied thread-safe append for deferred re-injection.
-        # When an Agent owns this LLM it wires its own history append here so a
-        # background-resolved defer(...) result lands on the list follow-up
-        # turns actually replay (the LLM's own chat_history has no readers in
-        # that case). Left None for standalone LLM usage.
+        # When an Agent owns this LLM it wires its own locked, bounded history
+        # append here so a background-resolved defer(...) result replays on a
+        # follow-up turn. The LLM layer itself is stateless w.r.t. conversation
+        # history (it has no readers of its own list), so no list is kept here.
+        # Left None for standalone LLM usage.
         self._agent_history_append = None
         self.verbose = extra_settings.get('verbose', True)
         self.markdown = extra_settings.get('markdown', True)
@@ -576,6 +1057,7 @@ Respond with ONLY a valid JSON tool call in this format:
         self._keep_recent_tool_results = extra_settings.get('keep_recent_tool_results', 6)
         self._loop_compactor = None  # Lazily created on first in-loop management call
         self._loop_compactor_model = None  # Model the cached compactor was built for
+        self._loop_managed_tokens = {}  # Per-conversation token count after the last in-loop clear/compact pass
         
         # Tool calling reliability settings (for weak models like Ollama)
         # These are auto-configured for Ollama providers if not explicitly set
@@ -602,9 +1084,10 @@ Respond with ONLY a valid JSON tool call in this format:
         # by several concurrently-running agents (gateway channels, asyncio.gather),
         # so a plain attribute would let one agent's set_current_agent() clobber
         # another's mid-await and misattribute token spend (issues #5052/#3933).
-        # A ContextVar keeps the value isolated per asyncio task / thread.
+        # A ContextVar keeps each task's value isolated; the ``current_agent_name``
+        # property below preserves the historical attribute-style read/write API.
         self._current_agent_name_var: contextvars.ContextVar[Optional[str]] = (
-            contextvars.ContextVar("current_agent_name", default=None)
+            contextvars.ContextVar("praison_llm_current_agent_name", default=None)
         )
         self._current_agent_id_var: contextvars.ContextVar[Optional[str]] = (
             contextvars.ContextVar("current_agent_id", default=None)
@@ -613,8 +1096,13 @@ Respond with ONLY a valid JSON tool call in this format:
         # Rate limiting and retry settings
         self._rate_limiter = extra_settings.get('rate_limiter', None)
         self._max_retries = extra_settings.get('max_retries', 3)
-        self._retry_delay = extra_settings.get('retry_delay', 60)  # Default 60 seconds
-        
+        # Fixed delay applies only when explicitly configured; otherwise use jitter.
+        self._retry_delay = extra_settings.get('retry_delay', 60)
+        self._retry_delay_explicit = 'retry_delay' in extra_settings
+        # Seconds to keep retrying a request that never left the host (DNS
+        # failure, no route) without using max_retries (#6636). 0 disables.
+        self._network_retry_budget = extra_settings.get('network_retry_budget', 300)
+
         # Subscription auth
         self._auth_provider_id = auth
         self._cached_subscription_creds = None  # SubscriptionCredentials | None
@@ -623,19 +1111,24 @@ Respond with ONLY a valid JSON tool call in this format:
         self._failover_manager = failover_manager
         self._current_profile = None  # Track current auth profile for failover
         if self._failover_manager:
-            self._current_profile = self._failover_manager.get_next_profile()
+            # What a profile without its own model, address or key uses.
+            self._shared_route = {"model": self._resolve_openai_compatible_model(), "api_key": self.api_key,
+                                  "base_url": self.base_url, "api_base": self.base_url}
+            self._current_profile = self._next_profile()
             if self._current_profile:
                 # Apply the initial profile's values to the instance attributes
                 # (backward compatible with the documented llm.api_key/model
                 # surface). Later failover rotations are per-call only and do
                 # not mutate these attributes (issue #3613 gap 2).
                 profile = self._current_profile
+                if profile.model and self._other_provider(self._shared_route["model"], profile.model):
+                    self.api_key = self.base_url = None
                 if profile.api_key:
                     self.api_key = profile.api_key
                 if profile.base_url:
                     self.base_url = profile.base_url
                 if profile.model and profile.model != self.model:
-                    logging.info(f"Failover: using profile model {profile.model}")
+                    logger.info(f"Failover: using profile model {profile.model}")
                     self.model = profile.model
 
         # Cache for formatted tools and messages
@@ -721,7 +1214,23 @@ Respond with ONLY a valid JSON tool call in this format:
             return "anthropic"
         if provider_prefix in {"gemini", "google"} and "gemini" in model_lower:
             return "gemini"
-        
+
+        # A custom/plugin provider registered via ``add_provider_adapter`` or
+        # the ``praisonai.providers`` entry-point group, addressed explicitly as
+        # ``myprovider/model``, must route to its own adapter rather than silently
+        # falling through to "openai". Lazy + failure-tolerant: discovery never
+        # breaks detection, and built-ins are handled above so this only ever
+        # matches a genuinely custom prefix.
+        if provider_prefix:
+            try:
+                from .adapters import _provider_adapters, load_provider_entry_points
+                if provider_prefix not in _provider_adapters:
+                    load_provider_entry_points()
+                if provider_prefix in _provider_adapters:
+                    return provider_prefix
+            except Exception:  # noqa: BLE001 - detection must never raise
+                logger.debug("Provider adapter discovery failed for %r", provider_prefix, exc_info=True)
+
         # Use existing robust Ollama detection logic first
         if self._is_ollama_provider():
             return "ollama"
@@ -760,7 +1269,7 @@ Respond with ONLY a valid JSON tool call in this format:
         from .adapters import get_provider_adapter
         adapter = get_provider_adapter(provider)
         
-        logging.debug(f"[ADAPTER] Initialized {provider} adapter: {adapter.__class__.__name__}")
+        logger.debug(f"[ADAPTER] Initialized {provider} adapter: {adapter.__class__.__name__}")
         return adapter
     
     def _apply_provider_defaults(self):
@@ -775,7 +1284,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     self.force_tool_usage = defaults['force_tool_usage']
                 
                 if defaults:  # Only log if there were actual defaults
-                    logging.debug(f"[PROVIDER_DEFAULTS] Applied {self._provider_adapter.__class__.__name__} defaults: {defaults}")
+                    logger.debug(f"[PROVIDER_DEFAULTS] Applied {self._provider_adapter.__class__.__name__} defaults: {defaults}")
 
     def _is_ollama_provider(self) -> bool:
         """Detect if this is an Ollama provider regardless of naming convention"""
@@ -846,38 +1355,28 @@ Respond with ONLY a valid JSON tool call in this format:
         else:
             return False
 
-    def _parse_retry_delay(self, error_message: str) -> float:
-        """Parse retry delay from rate limit error message.
+    def _parse_retry_delay(self, error_message: Union[Exception, str]) -> Optional[float]:
+        """Parse retry delay from a rate limit error.
 
         Args:
-            error_message: The error message from the API
+            error_message: The provider exception (preferred, so the structured
+                ``Retry-After`` response header is honoured) or its message
 
         Returns:
-            Retry delay in seconds, or default if not found
+            Provider delay in seconds, explicit fixed delay, or None if unspecified
         """
-        # Try to find retry delay patterns like "retryDelay: 58s" or "retry after 58 seconds"
-        patterns = [
-            r'"retryDelay":\s*"(\d+)s"',  # JSON format: "retryDelay": "58s"
-            r'retryDelay:\s*"?(\d+)s"?',  # retryDelay: 58s or retryDelay: "58s"
-            r'retry.{0,10}?(\d+)\s*second',  # retry after 58 seconds (non-greedy)
-            r'wait\s+(\d+)\s*second',  # wait 58 seconds
-            r'try again in (\d+)',  # try again in 58
-            r'Retry-After:\s*(\d+)',  # HTTP Retry-After header
-        ]
-
         # Max delay cap to prevent unbounded sleep (5 minutes default)
         max_delay = 300
         if self._rate_limiter is not None and hasattr(self._rate_limiter, 'max_retry_delay'):
             max_delay = self._rate_limiter.max_retry_delay
 
-        for pattern in patterns:
-            match = re.search(pattern, error_message, re.IGNORECASE)
-            if match:
-                delay = float(match.group(1))
-                # Clamp to safe bounds [0, max_delay] to prevent unbounded sleep
-                return max(0, min(delay, max_delay))
+        from .error_classifier import extract_retry_after
 
-        return self._retry_delay
+        error = error_message if isinstance(error_message, BaseException) else Exception(error_message)
+        delay = extract_retry_after(error, cap_seconds=max_delay)
+        if delay is None and self._retry_delay_explicit:
+            return self._retry_delay
+        return delay
 
     def _is_rate_limit_error(self, error: Exception) -> bool:
         """Check if an exception is a rate limit error.
@@ -913,15 +1412,35 @@ Respond with ONLY a valid JSON tool call in this format:
     def classify_error_kind(self, error: Exception) -> AgentErrorKind:
         """
         Classify error into typed AgentErrorKind instead of freeform strings.
-        
-        Replaces scattered regex checks with systematic classification.
-        
+
+        The HTTP status code / exception type (via ``error_classifier``) is
+        authoritative; message text only refines the kind within that category,
+        so e.g. a 400 whose body happens to contain "500" is never retried as
+        an overload.
+
         Args:
             error: Exception to classify
-            
+
         Returns:
             AgentErrorKind: Typed error classification
         """
+        text_kind = self._classify_error_kind_from_text(error)
+        from .error_classifier import _classify_by_type_and_code, _extract_status_code
+        category = _classify_by_type_and_code(error)
+        if category is None:
+            return text_kind
+        allowed, default = _CATEGORY_KINDS[category.value]
+        if text_kind in allowed:
+            return text_kind
+        # A 404 from a completion endpoint means the model/deployment is missing.
+        if _extract_status_code(error) == 404 or type(error).__name__ == "NotFoundError":
+            return "model_not_found"
+        if default == "overloaded" and "timeout" in type(error).__name__.lower():
+            return "idle_timeout"
+        return default
+
+    def _classify_error_kind_from_text(self, error: Exception) -> AgentErrorKind:
+        """Message-substring fallback used when no status code / type is known."""
         error_str = str(error).lower()
         error_type = type(error).__name__.lower()
         
@@ -943,7 +1462,7 @@ Respond with ONLY a valid JSON tool call in this format:
         
         # Billing/quota issues (must be checked before generic 429/rate-limit)
         if any(indicator in error_str for indicator in [
-            "insufficient quota", "quota exceeded", "billing", "credit",
+            "insufficient quota", "quota exceeded", "billing", "credit balance", "insufficient credit",
             "payment required", "subscription required", "subscription expired",
             "plan limit"
         ]):
@@ -960,8 +1479,9 @@ Respond with ONLY a valid JSON tool call in this format:
         if any(indicator in error_str for indicator in [
             "maximum context length", "context window is too long", 
             "context length exceeded", "context_length_exceeded",
-            "input too long", "prompt too long"
-        ]):
+            "input too long", "prompt too long", "prompt is too long",
+            "contextwindowexceeded",
+        ]) or "contextwindowexceeded" in error_type:
             return "context_overflow"
         
         # Model not found/available
@@ -1020,6 +1540,20 @@ Respond with ONLY a valid JSON tool call in this format:
         except Exception:  # noqa: BLE001 - classification must never break retry
             return False
 
+    def _warn_connection_refused(self) -> None:
+        """Name the endpoint that refused the connection and how to start it."""
+        model = str(self.model or "")
+        url = self.base_url or ("http://localhost:11434" if model.startswith("ollama") else None)
+        if url and "@" in url:  # never log credentials embedded in the URL
+            from urllib.parse import urlsplit
+            parts = urlsplit(url)
+            url = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]).geturl()
+        start = "run `ollama serve`" if model.startswith("ollama") or ":11434" in (url or "") else "start the server"
+        logger.warning(
+            f"Could not connect to {url or 'the model endpoint'} for {model!r}: connection refused. "
+            f"Is the server running? To fix it, {start}, or point base_url at the right address."
+        )
+
     def resolve_failover_decision(self, error: Exception, attempt_state: dict) -> FailoverDecision:
         """
         Resolve failover decision based on error kind and attempt state.
@@ -1038,14 +1572,35 @@ Respond with ONLY a valid JSON tool call in this format:
         attempt = attempt_state.get("attempt", 1)
         max_retries = attempt_state.get("max_retries", self._max_retries)
         
+        # A rejected key or exhausted billing belongs to one credential: with auth
+        # profiles rotate; _handle_retry_exception surfaces it when none is left.
+        if error_kind in ("auth_permanent", "billing") and self._failover_manager and attempt <= max_retries:
+            return FailoverDecision(action="rotate_profile", reason=error_kind, backoff_ms=0, is_retryable=True)
+
+        # The process is shutting down (e.g. Ctrl-C mid-call) or the code is
+        # wrong (e.g. a TypeError): every retry fails the same way.
+        from .error_classifier import is_programming_error, is_shutdown_error, is_unverified_stream_error
+        retry_is_futile = (is_shutdown_error(error) or is_programming_error(error)
+                           or is_unverified_stream_error(error) or attempt_state.get("stream_refused"))
+
         # Non-retryable errors (includes billing errors)
-        if error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
+        if retry_is_futile or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
             return FailoverDecision(
                 action="surface_error",
                 reason=error_kind,
                 is_retryable=False
             )
         
+        # Nothing is listening: retrying the same endpoint only delays the
+        # error (X-07, as on the OpenAI-client path). Say where and what to run.
+        from .error_classifier import _is_connection_refused
+        if _is_connection_refused(error):
+            # Another auth profile may point at a server that is up: rotate to it.
+            if self._failover_manager and attempt <= max_retries:
+                return FailoverDecision(action="rotate_profile", reason=error_kind, backoff_ms=0, is_retryable=True)
+            self._warn_connection_refused()
+            return FailoverDecision(action="surface_error", reason=error_kind, is_retryable=False)
+
         # Exceeded retry limit
         if attempt > max_retries:
             return FailoverDecision(
@@ -1074,9 +1629,10 @@ Respond with ONLY a valid JSON tool call in this format:
 
         # Rate limiting - extract retry delay
         if error_kind == "rate_limit":
-            backoff = self._parse_retry_delay(str(error))  # Returns seconds
-            if backoff == 0:  # No specific delay found, use exponential backoff
-                backoff = min(2 ** (attempt - 1), 60)  # 1s, 2s, 4s, ... cap at 60s
+            backoff = self._parse_retry_delay(error)
+            if backoff is None:
+                from .error_classifier import ErrorCategory, get_retry_delay
+                backoff = get_retry_delay(ErrorCategory.RATE_LIMIT, attempt)
             return FailoverDecision(
                 action="retry",
                 reason=error_kind, 
@@ -1196,7 +1752,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if not rotate:
             return profile, kwargs
         try:
-            rotated = manager.get_next_profile()
+            rotated = self._next_profile()
         except Exception:  # pragma: no cover - defensive
             return profile, kwargs
         if rotated and rotated != profile:
@@ -1204,21 +1760,101 @@ Respond with ONLY a valid JSON tool call in this format:
             kwargs = self._apply_profile_to_kwargs(rotated, kwargs)
         return profile, kwargs
 
-    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict) -> dict:
+    @staticmethod
+    def _other_provider(model: Any, new_model: Any) -> bool:
+        """True when the two models name different providers; an unknown bare name counts as OpenAI-compatible."""
+        from .model_providers import resolve_provider, to_litellm_nvidia_nim
+        first, second = (resolve_provider(to_litellm_nvidia_nim(name) or str(name or "")) or "openai"
+                         for name in (model, new_model))
+        return first != second
+
+    def _serves_shared_model(self, profile: "AuthProfile") -> bool:
+        """False when ``profile`` is for another provider than the model it would be used with.
+
+        Only a profile with no model and no address (its own, shared or from the
+        environment) is judged: there the model alone decides where its key goes.
+        """
+        if profile.model or profile.base_url or self._shared_route["base_url"] or not profile.api_key:
+            return True
+        provider = str(profile.provider or "openai").lower()
+        import litellm
+        # "openai" is also what a profile gets that names no provider.
+        if provider == "openai" or provider not in litellm.provider_list:
+            return True
+        try:
+            serving = litellm.get_llm_provider(self._shared_route["model"])[1]
+        except Exception:
+            return True  # litellm does not know the model either
+        if serving == "openai" and (os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")):
+            return True
+        return serving == provider
+
+    def _next_profile(self) -> Optional["AuthProfile"]:
+        """The manager's next profile that can serve this model, or None."""
+        profile = self._failover_manager.get_next_profile()
+        if profile is None or self._serves_shared_model(profile):
+            return profile
+        logger.warning(
+            "Failover profile %r is not used for %s: it is for %s and names no model; set model= or base_url= on it",
+            profile.name, self._shared_route["model"], profile.provider)
+        try:
+            # Not marked as failed: another agent with this manager may be able to use it.
+            return self._failover_manager.get_next_profile(usable=self._serves_shared_model)
+        except TypeError:  # a manager of the caller's own that cannot choose
+            return None
+
+    def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
+        """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""
+        from .model_providers import to_litellm_nvidia_nim
+        own_model = profile.model and kwargs.get("model") in (
+            profile.model, f"openai/{profile.model}", to_litellm_nvidia_nim(profile.model))
+        own_key = profile.api_key
+        if own_model:
+            if not own_key and str(kwargs["model"]).startswith("nvidia_nim/"):
+                # The key that _apply_nvidia_nim_credentials gave the request.
+                own_key = os.getenv("NVIDIA_NIM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "not-used"
+            kwargs["model"] = self._shared_route["model"]
+        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", own_key)):
+            if (own and kwargs.get(key) == own) or (own_model and key not in kwargs):
+                # None, not a missing key: this request goes to the default address.
+                kwargs[key] = self._shared_route[key]
+
+    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict,
+                                 previous: Optional["AuthProfile"] = None) -> dict:
         """Return a new kwargs dict with profile overrides applied.
 
         Never mutates ``self``: the active profile is a per-call concern, so
         its credentials travel in the request kwargs only. Callers that pass
         an explicit per-call override (e.g. ``api_key=``) keep it; profile
-        values fill in the gaps.
+        values fill in the gaps. What ``previous`` (by default the initial
+        profile) set for itself does not pass on to ``profile``.
         """
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         kwargs = dict(kwargs)
+        previous = previous or self._current_profile
+        model_before = kwargs.get("model")
+        if previous and previous is not profile:
+            self._leave_profile(previous, kwargs)
+        if profile.model:
+            # Params were already built, so route nvidia/ ids to NIM here too.
+            new_model = to_litellm_nvidia_nim(profile.model) or profile.model
+            if self._other_provider(kwargs.get("model"), new_model):
+                # A key or endpoint carried over to another provider is the
+                # wrong vendor's; the profile's own values are re-applied below.
+                # What the caller gave for the provider just left stays with it.
+                left = not self._other_provider(model_before, new_model)
+                for key in ("api_key", "base_url", "api_base"):
+                    if not left or kwargs.get(key) == self._shared_route[key]:
+                        kwargs.pop(key, None)
+            kwargs["model"] = new_model
         if profile.api_key:
             kwargs["api_key"] = profile.api_key
         if profile.base_url:
             kwargs["base_url"] = profile.base_url
-        if profile.model:
-            kwargs["model"] = profile.model
+            if "input" in kwargs:  # litellm.responses() routes on api_base
+                kwargs["api_base"] = profile.base_url
+        self._apply_nvidia_nim_credentials(kwargs)
+        require_local_server_address(kwargs)
         return kwargs
 
     def _resolve_subscription_creds(self):
@@ -1278,10 +1914,10 @@ Respond with ONLY a valid JSON tool call in this format:
         loop via ``asyncio.to_thread``.
         """
         try:
-            logging.info("Authentication error detected - attempting credential refresh")
+            logger.info("Authentication error detected - attempting credential refresh")
             return self._refresh_subscription_creds()
         except Exception as refresh_error:  # noqa: BLE001 - refresh failures must stay non-fatal so retry/failover can continue
-            logging.warning(
+            logger.warning(
                 "Failed to refresh subscription credentials for auth provider %r (%s). "
                 "Verify the provider login/configuration and retry or re-authenticate.",
                 self._auth_provider_id,
@@ -1339,6 +1975,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # the provider already dedupes far less than a double tool action).
         side_effecting = bool(kwargs.get("tools"))
 
+        from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
         decision = self.resolve_failover_decision(
             e,
@@ -1346,6 +1983,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 "attempt": attempt + 1,
                 "max_retries": self._max_retries,
                 "side_effecting": side_effecting,
+                "stream_refused": _refuses_to_stream(e, kwargs),
             },
         )
 
@@ -1376,7 +2014,7 @@ Respond with ONLY a valid JSON tool call in this format:
             can_retry = True
             retry_delay = 0.0
             refreshed_auth = True
-            logging.info("Subscription credentials refreshed, retrying...")
+            logger.info("Subscription credentials refreshed, retrying...")
 
         # A successful credential refresh fully resolves the auth error: retry
         # immediately with fresh credentials and skip profile rotation so we
@@ -1394,13 +2032,13 @@ Respond with ONLY a valid JSON tool call in this format:
                 self._failover_manager.mark_failure(
                     active_profile, error_str, is_rate_limit=is_rate_limit
                 )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
-                logging.info(f"Failover: switched to profile '{next_profile.name}'")
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
+                logger.info(f"Failover: switched to profile '{next_profile.name}'")
             else:
                 # No alternate profile available - retrying would just hit the
                 # same failing profile, so surface the error instead.
@@ -1411,19 +2049,144 @@ Respond with ONLY a valid JSON tool call in this format:
             self._failover_manager.mark_failure(
                 active_profile, error_str, is_rate_limit=is_rate_limit
             )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 # Enable retry for profile switch even if originally non-retryable
                 can_retry = True
                 retry_delay = 0.0
-                logging.info(f"Failover: switched to profile '{next_profile.name}'")
+                logger.info(f"Failover: switched to profile '{next_profile.name}'")
 
         should_raise = decision.action == "surface_error" or not can_retry
         return should_raise, category, retry_delay, error_str, kwargs, active_profile
+
+    def _unreachable_retry_delay(self, error, state: Dict[str, float]) -> Optional[float]:
+        """Wait before retrying a request that never reached a server, or None.
+
+        Such a request ran nowhere, so it gets its own time budget
+        (``network_retry_budget``, 2s doubling to 30s gaps) instead of using
+        ``max_retries`` (#6636). None means: handle it with the general policy.
+        With auth profiles configured, rotating to another one is preferred.
+        """
+        if not self._network_retry_budget or self._failover_manager:
+            return None
+        from .error_classifier import _is_unreachable
+        if not _is_unreachable(error):
+            return None
+        now = time.monotonic()
+        deadline = state.setdefault("deadline", now + self._network_retry_budget)
+        if now >= deadline:
+            return None
+        state["n"] = state.get("n", 0) + 1
+        return min(2.0 * 2 ** (state["n"] - 1), 30.0, deadline - now)
+
+    def _additional_request_limiter(self):
+        binding = _agent_request_limiter.get()
+        if binding is not None and binding[0] is self and binding[1] is not self._rate_limiter:
+            return binding[1]
+        return None
+
+    def _bound_cancel_token(self):
+        """The cancel token of the agent turn this LLM is serving, if it has one."""
+        binding = _agent_request_limiter.get()
+        return binding[2] if binding is not None and binding[0] is self else None
+
+    def _check_bound_request_cancelled(self):
+        cancel_token = self._bound_cancel_token()
+        if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
+            raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
+
+    def _in_turn(self, func, *args, **kwargs):
+        """Run a blocking step, but stop waiting for it when the turn must stop."""
+        if self._bound_cancel_token() is None:
+            return func(*args, **kwargs)
+        from ..utils.turn_limit import call
+        return call(self._check_bound_request_cancelled, func, *args, **kwargs)
+
+    def _sleep_in_turn(self, seconds):
+        """Sleep before a retry, but wake when the turn must stop."""
+        if self._bound_cancel_token() is None:
+            return time.sleep(seconds)
+        from ..utils.turn_limit import sleep
+        return sleep(self._check_bound_request_cancelled, seconds)
+
+    async def _ain_turn(self, awaitable):
+        """Async twin of :meth:`_in_turn`; a stopped step is cancelled."""
+        if self._bound_cancel_token() is None:
+            return await awaitable
+        from ..utils.turn_limit import acall
+        return await acall(self._check_bound_request_cancelled, awaitable)
+
+    @staticmethod
+    def _take_retries(params):
+        """Turn the SDK's quick retries off in ``params``; return how many to make here instead."""
+        if "messages" not in params:
+            return 0
+        configured, params["max_retries"] = params.get("max_retries"), 0
+        return 2 if configured is None else configured
+
+    def _count_late_reply(self, reply):
+        self._track_token_usage(reply, self._response_model_for_tracking(reply))
+
+    def _send_in_turn(self, func, *args, **params):
+        """Send one provider request that ends with the turn, reads of a stream included."""
+        token = self._bound_cancel_token()
+        if token is None:
+            return _answered(func(*args, **params), params)
+        from ..utils.turn_limit import LimitedStream, request_timeout, time_left
+        # An abandoned worker must not outlive the turn, nor let the SDK retry after it:
+        # its quick retries are made here instead. litellm.responses() has none.
+        left = time_left(token)
+        if left is not None:
+            params["timeout"] = request_timeout(params.get("timeout"), left)
+        retries = self._take_retries(params)
+        for attempt in range(retries + 1):
+            try:
+                result = _answered(self._in_turn(func, *args, **params), params)
+                break
+            except Exception as error:
+                delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
+                if delay is None:
+                    raise
+            self._sleep_in_turn(delay)
+        return LimitedStream(self._check_bound_request_cancelled, result) if params.get("stream") else result
+
+    async def _asend_in_turn(self, func, *args, **params):
+        """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
+        token = self._bound_cancel_token()
+        if token is None:
+            return _answered(await func(*args, **params), params)
+        from ..utils.turn_limit import aopen
+
+        async def send():
+            return _answered(await func(*args, **params), params)
+
+        late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
+        # A request that may outlive the turn is not sent again by the SDK then, but here.
+        retries = self._take_retries(params) if late else 0
+        for attempt in range(retries + 1):
+            try:
+                return await aopen(self._check_bound_request_cancelled, send(), params.get("stream"), late)
+            except Exception as error:
+                delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
+                if delay is None:
+                    raise
+            await self._ain_turn(asyncio.sleep(delay))
+
+    def _acquire_responses_request_limits(self):
+        for limiter in (self._additional_request_limiter(), self._rate_limiter):
+            if limiter is not None:
+                self._in_turn(limiter.acquire)
+                self._check_bound_request_cancelled()
+
+    async def _acquire_responses_request_limits_async(self):
+        for limiter in (self._additional_request_limiter(), self._rate_limiter):
+            if limiter is not None:
+                await self._ain_turn(limiter.acquire_async())
+                self._check_bound_request_cancelled()
 
     def _call_with_retry(self, func, *args, **kwargs):
         """Call a function with automatic retry on rate limit errors and failover support.
@@ -1447,13 +2210,20 @@ Respond with ONLY a valid JSON tool call in this format:
         # actually rotates instead of pinning its construction-time profile.
         active_profile, kwargs = self._select_active_profile(kwargs)
 
-        for attempt in range(self._max_retries + 1):
+        network_state: Dict[str, float] = {}
+        attempt = 0
+        agent_limiter = self._additional_request_limiter()
+        while attempt <= self._max_retries:
+            if agent_limiter is not None:
+                self._in_turn(agent_limiter.acquire)
+                self._check_bound_request_cancelled()
             try:
                 # Apply rate limiter before the call if configured
                 if self._rate_limiter is not None:
-                    self._rate_limiter.acquire()
+                    self._in_turn(self._rate_limiter.acquire)
+                    self._check_bound_request_cancelled()
 
-                result = func(*args, **kwargs)
+                result = self._send_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
                 if self._failover_manager and active_profile:
@@ -1464,8 +2234,30 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                 return result
 
+            except (_AgentRequestCancelled, _ResponsesEndpointMissing):
+                raise
             except Exception as e:
                 last_error = e
+
+                # Never reached a server: own time budget, not max_retries (#6636).
+                network_delay = self._unreachable_retry_delay(e, network_state)
+                if network_delay is not None:
+                    logger.warning(
+                        f"network unreachable ({str(e)[:120]}), retrying in {network_delay:.1f}s..."
+                    )
+                    # max_attempts=None: this path is time-budgeted, not counted.
+                    try:
+                        from ..main import execute_sync_callback
+                        execute_sync_callback('retry',
+                            attempt=int(network_state["n"]),
+                            max_attempts=None,
+                            error=str(e)[:200],
+                            retry_in_seconds=network_delay
+                        )
+                    except ImportError:
+                        pass
+                    self._sleep_in_turn(network_delay)
+                    continue
 
                 # Blocking credential refresh runs inline in the sync path.
                 refreshed_creds = None
@@ -1484,7 +2276,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     raise
 
                 if attempt < self._max_retries:
-                    logging.warning(
+                    logger.warning(
                         f"{category} error hit (attempt {attempt + 1}/{self._max_retries + 1}), "
                         f"waiting {retry_delay:.1f}s before retry..."
                     )
@@ -1502,11 +2294,12 @@ Respond with ONLY a valid JSON tool call in this format:
                         pass
 
                     if self._rate_limiter is not None:
-                        self._rate_limiter.wait_for_retry(retry_delay)
+                        self._in_turn(self._rate_limiter.wait_for_retry, retry_delay)
                     else:
-                        time.sleep(retry_delay)
+                        self._sleep_in_turn(retry_delay)
+                    attempt += 1
                 else:
-                    logging.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
+                    logger.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
                     raise
 
         raise last_error
@@ -1533,13 +2326,20 @@ Respond with ONLY a valid JSON tool call in this format:
         # actually rotates instead of pinning its construction-time profile.
         active_profile, kwargs = self._select_active_profile(kwargs)
 
-        for attempt in range(self._max_retries + 1):
+        network_state: Dict[str, float] = {}
+        attempt = 0
+        agent_limiter = self._additional_request_limiter()
+        while attempt <= self._max_retries:
+            if agent_limiter is not None:
+                await self._ain_turn(agent_limiter.acquire_async())
+                self._check_bound_request_cancelled()
             try:
                 # Apply rate limiter before the call if configured
                 if self._rate_limiter is not None:
-                    await self._rate_limiter.acquire_async()
+                    await self._ain_turn(self._rate_limiter.acquire_async())
+                    self._check_bound_request_cancelled()
 
-                result = await func(*args, **kwargs)
+                result = await self._asend_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
                 if self._failover_manager and active_profile:
@@ -1550,8 +2350,30 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                 return result
 
+            except (_AgentRequestCancelled, _ResponsesEndpointMissing):
+                raise
             except Exception as e:
                 last_error = e
+
+                # Never reached a server: own time budget, not max_retries (#6636).
+                network_delay = self._unreachable_retry_delay(e, network_state)
+                if network_delay is not None:
+                    logger.warning(
+                        f"network unreachable ({str(e)[:120]}), retrying in {network_delay:.1f}s..."
+                    )
+                    # max_attempts=None: this path is time-budgeted, not counted.
+                    try:
+                        from ..main import execute_callback
+                        await execute_callback('retry',
+                            attempt=int(network_state["n"]),
+                            max_attempts=None,
+                            error=str(e)[:200],
+                            retry_in_seconds=network_delay
+                        )
+                    except ImportError:
+                        pass
+                    await self._ain_turn(asyncio.sleep(network_delay))
+                    continue
 
                 # Offload the blocking credential refresh to a thread so it
                 # never blocks the event loop in the async path.
@@ -1573,7 +2395,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     raise
 
                 if attempt < self._max_retries:
-                    logging.warning(
+                    logger.warning(
                         f"{category} error hit (attempt {attempt + 1}/{self._max_retries + 1}), "
                         f"waiting {retry_delay:.1f}s before retry..."
                     )
@@ -1594,15 +2416,124 @@ Respond with ONLY a valid JSON tool call in this format:
                         pass
 
                     if self._rate_limiter is not None:
-                        await self._rate_limiter.wait_for_retry_async(retry_delay)
+                        await self._ain_turn(self._rate_limiter.wait_for_retry_async(retry_delay))
                     else:
-                        await asyncio.sleep(retry_delay)
+                        await self._ain_turn(asyncio.sleep(retry_delay))
+                    attempt += 1
                 else:
-                    logging.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
+                    logger.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
                     raise
 
         raise last_error
 
+    def _shrink_on_context_overflow(self, error, completion_params, step) -> bool:
+        """Shrink the request after a provider context-overflow rejection.
+
+        Reactive recovery for when proactive compaction was disabled or its
+        estimate was wrong: halves the estimated prompt size per step (dropping
+        old turns, then trimming oversized tool results) and updates
+        ``completion_params["messages"]`` in place so the rest of the turn
+        keeps the smaller context. Returns True when a retry is worthwhile;
+        False leaves the caller to raise the original error, as before.
+        """
+        if step >= _CONTEXT_OVERFLOW_SHRINK_STEPS:
+            return False
+        messages = completion_params.get("messages")
+        if not isinstance(messages, list) or self.classify_error_kind(error) != "context_overflow":
+            return False
+        try:
+            from ..compaction import ContextCompactor
+            compactor = ContextCompactor()
+            before = compactor.count_total_tokens(messages)
+            shrunk = compactor.shrink_to_fit(messages, before // 2)
+            after = compactor.count_total_tokens(shrunk)
+        except Exception as shrink_error:
+            logger.debug(f"Context overflow recovery skipped: {shrink_error}")
+            return False
+        if after >= before:
+            return False
+        logger.warning(
+            f"Context window exceeded for {self.model}; shrank prompt "
+            f"{before}→{after} tokens and retrying "
+            f"({step + 1}/{_CONTEXT_OVERFLOW_SHRINK_STEPS})"
+        )
+        messages[:] = shrunk
+        return True
+
+    def _tool_limit_params(self, messages, temperature, tools, kwargs, responses):
+        prompt = {"role": "user", "content":
+                  "The tool call limit has been reached. Give your final answer using the tool results above."}
+        extra = {k: v for k, v in kwargs.items() if k not in ("reasoning_steps", "tool_choice", "tools")}
+        if responses:
+            return self._build_responses_params(
+                messages + [prompt], tools=tools, temperature=temperature, tool_choice="none", **extra)
+        # Retain function schemas for the transcript. LiteLLM's Ollama
+        # transport ignores tool_choice, so withhold schemas there.
+        tools = [tool for tool in tools or [] if tool.get("type") == "function"]
+        params = self._build_completion_params(
+            messages=messages + [prompt], temperature=temperature, stream=False, **extra)
+        # The completion builder can inject provider-hosted tools.
+        for key in ("tools", "tool_choice", "mcp_servers", "web_search_options"):
+            params.pop(key, None)
+        if tools and not self._is_ollama_provider():
+            params.update(tools=tools, tool_choice="none")
+        return params
+
+    def _tool_limit_result(self, results, limit, response=None, responses=False):
+        if response is not None:
+            if responses:
+                answer = self._extract_from_responses_output(response)[0]
+            else:
+                answer = response["choices"][0]["message"].get("content")
+            if isinstance(answer, str) and answer.strip():
+                return answer, response
+        notice = (f"Tool call limit reached ({limit} calls). Task may be too complex "
+                  "or there may be a broken tool causing repeated calls.")
+        if results:
+            notice += "\n\nTool results gathered so far:\n" + "\n---\n".join(map(str, results))[-8000:]
+        return notice, None
+
+    def _answer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False, agent_name=None):
+        if results:
+            try:
+                params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
+                self._notify_llm_start(agent_name)
+                response = (self._call_responses_api if responses else self._completion_with_retry)(**params)
+                if responses:  # the only one of the four calls that does not record its own usage
+                    self._track_token_usage(response, self.model)
+                return self._tool_limit_result(results, limit, response, responses)
+            except (BudgetExceededError, _AgentRequestCancelled):
+                raise
+            except Exception as error:
+                logger.warning("Final answer after the tool call limit failed: %s", error)
+        return self._tool_limit_result(results, limit)
+
+    async def _aanswer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False, agent_name=None):
+        if results:
+            try:
+                params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
+                self._notify_llm_start(agent_name)
+                complete = self._call_responses_api_async if responses else self._acompletion_with_retry
+                return self._tool_limit_result(results, limit, await complete(**params), responses)
+            except (BudgetExceededError, _AgentRequestCancelled):
+                raise
+            except Exception as error:
+                logger.warning("Final answer after the tool call limit failed: %s", error)
+        return self._tool_limit_result(results, limit)
+
+    def _notify_llm_start(self, agent_name):
+        """Fire the ``llm_start`` display callback. A retried or replayed request counts once."""
+        _get_display_functions()['execute_sync_callback']('llm_start', model=self.model, agent_name=agent_name)
+
+    @staticmethod
+    def _emit_tool_limit_answer(answer, emit_events, stream_callback):
+        if emit_events and stream_callback is not None:
+            from ..streaming.events import StreamEvent, StreamEventType
+            stream_callback(StreamEvent(
+                type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=answer,
+            ))
+
+    @around_completion
     def _completion_with_retry(self, **completion_params):
         """Execute litellm.completion with automatic retry on rate limit errors.
         
@@ -1623,11 +2554,80 @@ Respond with ONLY a valid JSON tool call in this format:
         # entirely, so scripted turns never reach (or trip) the guard.
         check_model_request(self.model, "litellm.completion")
         import litellm
-        response = self._call_with_retry(litellm.completion, **completion_params)
+        complete = partial(self._completion_with_stream_usage, litellm.completion)
+        _replay = _replay_llm_begin(self, completion_params)
+        try:
+            for step in range(_CONTEXT_OVERFLOW_SHRINK_STEPS + 1):
+                try:
+                    response = self._call_with_retry(complete, **completion_params)
+                    break
+                except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _completion_to_stream_chunk
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(complete, **fb))])
+                        break
+                    if not self._shrink_on_context_overflow(e, completion_params, step):
+                        raise
+        except BaseException as exc:
+            _replay_llm_end(_replay, exc)
+            raise
         if not completion_params.get("stream"):
             self._track_token_usage(response, self._response_model_for_tracking(response))
+            if _replay is not None:
+                _replay_observe(_replay, response, chunk=False)
+                _replay_llm_end(_replay)
+        else:
+            response = self._track_stream_usage(response)
+            if _replay is not None:
+                response = _ReplayStream(response, _replay)
         return response
 
+    def _completion_with_stream_usage(self, complete, /, **params):
+        """Request usage for the model selected for this attempt, after failover.
+
+        The engine's marks leave the messages here, not in ``_build_completion_params``:
+        the overflow recovery shrinks the caller's own list, and marks what it cut.
+        """
+        if (params.get("stream") and "stream_options" not in params
+                and self._stream_usage_supported(params.get("model", self.model), params.get("custom_llm_provider"))):
+            params["stream_options"] = {"include_usage": True}
+        return complete(**_drop_private_keys(params))
+
+    def _stream_usage_supported(self, model: str, provider: Optional[str]) -> bool:
+        """Whether LiteLLM sends ``stream_options`` for this model and provider."""
+        key = (model, provider)
+        supported = self._stream_usage_by_model.get(key)
+        if supported is None:
+            try:
+                import litellm
+                options = {"custom_llm_provider": provider} if provider else {}
+                supported = "stream_options" in (litellm.get_supported_openai_params(model=model, **options) or [])
+            except Exception:  # noqa: BLE001 - unknown model: do not send it
+                supported = False
+            self._stream_usage_by_model[key] = supported
+        return supported
+
+    def _track_stream_usage(self, stream):
+        """Yield the stream's chunks, then track the last usage seen (F-08)."""
+        usage_chunk = None
+        replied = False
+        try:
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage_chunk = chunk
+                replied = replied or _has_reply(chunk)
+                yield chunk
+            _check_was_stream(stream, replied)
+        except BaseException:
+            # A read failure or GeneratorExit leaves the provider unconsumed.
+            self._close_sync_stream(stream)
+            raise
+        if usage_chunk is not None:
+            self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
+
+    @around_completion
     async def _acompletion_with_retry(self, **completion_params):
         """Execute litellm.acompletion with automatic retry on rate limit errors.
         
@@ -1646,12 +2646,37 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         check_model_request(self.model, "litellm.acompletion")
         import litellm
-        response = await self._call_with_retry_async(
-            litellm.acompletion,
-            **completion_params,
-        )
+        complete = partial(self._completion_with_stream_usage, litellm.acompletion)
+        _replay = _replay_llm_begin(self, completion_params)
+        try:
+            for step in range(_CONTEXT_OVERFLOW_SHRINK_STEPS + 1):
+                try:
+                    response = await self._call_with_retry_async(
+                        complete,
+                        **completion_params,
+                    )
+                    break
+                except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _async_single_chunk
+                        response = _async_single_chunk(await self._call_with_retry_async(complete, **fb))
+                        break
+                    if not self._shrink_on_context_overflow(e, completion_params, step):
+                        raise
+        except BaseException as exc:
+            _replay_llm_end(_replay, exc)
+            raise
         if not completion_params.get("stream"):
             self._track_token_usage(response, self._response_model_for_tracking(response))
+            if _replay is not None:
+                _replay_observe(_replay, response, chunk=False)
+                _replay_llm_end(_replay)
+        else:
+            response = _AsyncUsageStream(response, self)
+            if _replay is not None:
+                response = _ReplayStream(response, _replay)
         return response
 
     def _supports_web_search(self) -> bool:
@@ -1712,10 +2737,10 @@ Respond with ONLY a valid JSON tool call in this format:
             return None
         
         if self._claude_memory_tool is None:
-            from ..tools.claude_memory_tool import ClaudeMemoryTool
-            
             if isinstance(self.claude_memory, bool):
-                # Create default memory tool
+                # Only the default implementation needs this dependency.
+                from ..tools.claude_memory_tool import ClaudeMemoryTool
+
                 self._claude_memory_tool = ClaudeMemoryTool()
             else:
                 # Use provided memory tool instance
@@ -1880,7 +2905,7 @@ Respond with ONLY a valid JSON tool call in this format:
             if session_id:
                 return str(session_id)
         except Exception:
-            pass
+            logger.debug("Could not read the trace session id for Ollama correlation", exc_info=True)
         # A stable per-LLM fallback still lets interleaved debug logs be grouped.
         return f"llm:{id(self):x}"
 
@@ -2060,12 +3085,17 @@ Respond with ONLY a valid JSON tool call in this format:
         Shared by both the sync and async tool loops so a `force_tool_usage`
         setting an agent accepted is honoured identically whether it calls or
         awaits. Returns the user-message content string (containing the tool
-        names) when the model ignored the tools, else None.
+        names) when the model ignored the tools, else None. Whatever the
+        setting, a first Ollama reply with neither text nor a tool call gets
+        OLLAMA_TOOL_USAGE_PROMPT; a call without text is a normal reply.
         """
-        if not self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
-            return None
-        tool_names = self._get_tool_names_for_prompt(formatted_tools)
-        return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
+            tool_names = self._get_tool_names_for_prompt(formatted_tools)
+            return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if (formatted_tools and not tool_calls and iteration_count == 0
+                and not (response_text or "").strip() and self._is_ollama_provider()):
+            return self.OLLAMA_TOOL_USAGE_PROMPT
+        return None
 
     def _tool_repair_message(self, tool_calls: Optional[List], formatted_tools: Optional[List]) -> Optional[str]:
         """Return a repair nudge for malformed tool calls, or None.
@@ -2205,22 +3235,22 @@ Respond with ONLY a valid JSON tool call in this format:
                 # Special handling for Ollama provider which may have different structure
                 if "function" in tool_call and isinstance(tool_call["function"], dict):
                     function_name = tool_call["function"]["name"]
-                    arguments = json.loads(tool_call["function"]["arguments"])
+                    arguments = parse_tool_arguments(tool_call["function"]["arguments"])
                 else:
                     # Try alternative format that Ollama might return
                     function_name = tool_call.get("name", "unknown_function")
                     arguments_str = tool_call.get("arguments", "{}")
-                    arguments = json.loads(arguments_str) if arguments_str else {}
+                    arguments = parse_tool_arguments(arguments_str) if arguments_str else {}
                 tool_call_id = tool_call.get("id", f"tool_{id(tool_call)}")
             else:
                 # Standard format for other providers with error handling
                 function_name = tool_call["function"]["name"]
                 arguments_str = tool_call["function"]["arguments"]
-                arguments = json.loads(arguments_str) if arguments_str else {}
+                arguments = parse_tool_arguments(arguments_str) if arguments_str else {}
                 tool_call_id = tool_call["id"]
                 
         except (KeyError, json.JSONDecodeError, TypeError) as e:
-            logging.error(f"Error parsing tool call arguments: {e}")
+            logger.error(f"Error parsing tool call arguments: {e}")
             function_name = (
                 tool_call.get("function", {}).get("name")
                 if isinstance(tool_call.get("function"), dict)
@@ -2251,25 +3281,35 @@ Respond with ONLY a valid JSON tool call in this format:
             Filtered arguments dictionary with only valid parameters
         """
         if not available_tools:
-            logging.debug(f"[OLLAMA_FIX] No available tools provided for validation")
+            logger.debug(f"[OLLAMA_FIX] No available tools provided for validation")
             return arguments
             
         # Find the target function
         target_function = None
-        for tool in available_tools:
-            tool_name = getattr(tool, '__name__', str(tool))
-            if tool_name == function_name:
-                target_function = tool
+        # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
+        for tool in sorted(available_tools, key=lambda t: _offered_name(t) != function_name):
+            if isinstance(tool, dict):  # definitions that a hook rewrote
+                definition = tool.get("function") or {}
+                accepted = (definition.get("parameters") or {}).get("properties")
+                extras = (definition.get("parameters") or {}).get("additionalProperties", False)
+                if definition.get("name") == function_name and accepted and extras is False:
+                    return {name: value for name, value in arguments.items() if name in accepted}
+                continue
+            if function_name in (getattr(tool, 'name', None), getattr(tool, '__name__', None)):
+                target = getattr(tool, '_signature_target', None)
+                target_function = target() if target else tool
                 break
                 
         if not target_function:
-            logging.debug(f"[OLLAMA_FIX] Function {function_name} not found in available tools")
+            logger.debug(f"[OLLAMA_FIX] Function {function_name} not found in available tools")
             return arguments
             
         try:
             # Get function signature
             sig = inspect.signature(target_function)
             valid_params = set(sig.parameters.keys())
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+            bound = getattr(target_function, "_bound_arguments", ())  # kept, so that the tool refuses them
             
             # Filter arguments to only include valid parameters
             filtered_args = {}
@@ -2293,19 +3333,21 @@ Respond with ONLY a valid JSON tool call in this format:
                             filtered_args[param_name] = param_value
                     else:
                         filtered_args[param_name] = param_value
+                elif takes_any or param_name in bound:
+                    filtered_args[param_name] = param_value
                 else:
                     invalid_params.append(param_name)
                     
             if invalid_params:
-                logging.debug(f"[OLLAMA_FIX] Function {function_name} received invalid parameters: {invalid_params}")
-                logging.debug(f"[OLLAMA_FIX] Valid parameters for {function_name}: {list(valid_params)}")
-                logging.debug(f"[OLLAMA_FIX] Original arguments: {arguments}")
-                logging.debug(f"[OLLAMA_FIX] Filtered arguments: {filtered_args}")
+                logger.debug(f"[OLLAMA_FIX] Function {function_name} received invalid parameters: {invalid_params}")
+                logger.debug(f"[OLLAMA_FIX] Valid parameters for {function_name}: {list(valid_params)}")
+                logger.debug(f"[OLLAMA_FIX] Original arguments: {arguments}")
+                logger.debug(f"[OLLAMA_FIX] Filtered arguments: {filtered_args}")
                 
             return filtered_args
 
         except Exception as e:
-            logging.debug(f"[OLLAMA_FIX] Error validating arguments for {function_name}: {e}")
+            logger.debug(f"[OLLAMA_FIX] Error validating arguments for {function_name}: {e}")
             return arguments
 
     def _filter_ollama_dispatch_arguments(
@@ -2364,6 +3406,21 @@ Respond with ONLY a valid JSON tool call in this format:
                 
         return False, None, iteration_count
 
+    def _failed_with_turn(self, result):
+        """Whether a tool reports an error once its turn is over: it was left behind or never started."""
+        if not (isinstance(result, dict) and result.get("error")):
+            return False
+        token = self._bound_cancel_token()
+        return token is not None and getattr(token, "is_set", lambda: False)()
+
+    def _track_tool_result(self, skipped_ids, tool_result):
+        if (getattr(tool_result, "_cut_short", False)
+                or getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout")):
+            skipped_ids.add(tool_result.tool_call_id)
+        elif getattr(tool_result, "deferred", None) is not None:
+            skipped_ids.add(tool_result.tool_call_id)
+            self._register_deferred_if_any(tool_result)
+
     def _register_deferred_if_any(self, tool_result: Any) -> None:
         """Register a deferred tool result so its eventual value is not lost.
 
@@ -2387,36 +3444,53 @@ Respond with ONLY a valid JSON tool call in this format:
             resolver = get_deferred_resolver()
             tool_call_id = tool_result.tool_call_id
             function_name = tool_result.function_name
+            history_append = getattr(self, "_agent_history_append", None)
+            staged = _deferred_history_sink.get()
+            if staged is not None and staged[0] is self:
+                history_append = staged[1]
 
             def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:
                 # Best-effort: this closure is invoked from a background worker
                 # thread. When driven by an Agent, follow-up turns replay the
-                # Agent's own history (passed as a parameter into
-                # _build_messages), not this LLM's ``chat_history`` — so we
-                # append via the Agent's thread-safe callback when one has been
-                # wired, and fall back to the LLM's own list only for standalone
-                # LLM usage.
+                # Agent's own locked, bounded history (passed as a parameter into
+                # _build_messages) via the thread-safe callback wired here. For
+                # standalone LLM usage no history is kept, so this is a no-op —
+                # the LLM layer is stateless w.r.t. conversation history.
                 message = {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": f"[deferred:{function_name}] {value}",
+                    "content": deferred.late_message(function_name, value),
                 }
-                history_append = getattr(self, "_agent_history_append", None)
                 if history_append is not None:
                     history_append(message)
-                else:
-                    self.chat_history.append(message)
 
             # Atomic: only register when not already pending, so a gateway that
             # registered its own resolver for this handle first is never
             # overridden and concurrent turns cannot clobber each other.
             resolver.register_if_absent(deferred.handle_id, _reinject)
         except Exception as e:  # noqa: BLE001 — registration must never break the turn
-            logging.debug("Deferred registration skipped (non-fatal): %s", e)
+            logger.debug("Deferred registration skipped (non-fatal): %s", e)
+
+    def _unwrap_deferred_result(self, skipped_ids, result: Any, function_name: str, tool_call_id: Optional[str]) -> Any:
+        """Register a ``defer(...)`` value returned by a direct tool call and
+        return its note, as the executor-based loop does. Loops that call the
+        tool function directly (async, sync Chat Completions) otherwise lost
+        the handle and sent the model ``str(DeferredToolResult)``. Any other
+        value passes through unchanged.
+        """
+        if type(result).__name__ != "DeferredToolResult":  # no import on the hot path
+            if self._failed_with_turn(result):
+                skipped_ids.add(tool_call_id)
+            return result
+        from types import SimpleNamespace
+        self._track_tool_result(skipped_ids, SimpleNamespace(
+            deferred=result, tool_call_id=tool_call_id, function_name=function_name))
+        return result.note
 
     def _finalise_on_limit(self, messages: List[Dict], response_text: str,
                            temperature: float = 0.2,
-                           wrap_up_prompt: Optional[str] = None, **kwargs) -> str:
+                           wrap_up_prompt: Optional[str] = None,
+                           agent_name: Optional[str] = None, **kwargs) -> str:
         """
         Force a final tools-disabled answer when the tool-calling loop hits max_iter.
 
@@ -2439,7 +3513,7 @@ Respond with ONLY a valid JSON tool call in this format:
         wrap_up = {"role": "user",
                    "content": wrap_up_prompt or self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -2456,23 +3530,27 @@ Respond with ONLY a valid JSON tool call in this format:
             final_params.pop("tool_choice", None)
             # Route through the retry wrapper so this bounded final call gets the
             # same rate-limit/failover resilience as every other completion.
+            self._notify_llm_start(agent_name)
             resp = self._completion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
+        except (BudgetExceededError, _AgentRequestCancelled):
+            raise
         except Exception as e:
-            logging.warning(f"Step-limit finalisation call failed, using fallback: {e}")
+            logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
             return response_text.strip()
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     async def _finalise_on_limit_async(self, messages: List[Dict], response_text: str,
-                                       temperature: float = 0.2, **kwargs) -> str:
+                                       temperature: float = 0.2,
+                                       agent_name: Optional[str] = None, **kwargs) -> str:
         """Async counterpart of :meth:`_finalise_on_limit`."""
         wrap_up = {"role": "user", "content": self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -2489,12 +3567,15 @@ Respond with ONLY a valid JSON tool call in this format:
             final_params.pop("tool_choice", None)
             # Route through the retry wrapper so this bounded final call gets the
             # same rate-limit/failover resilience as every other completion.
+            self._notify_llm_start(agent_name)
             resp = await self._acompletion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
+        except (BudgetExceededError, _AgentRequestCancelled):
+            raise
         except Exception as e:
-            logging.warning(f"Step-limit finalisation call failed, using fallback: {e}")
+            logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
             return response_text.strip()
@@ -2546,35 +3627,53 @@ Respond with ONLY a valid JSON tool call in this format:
             and self._is_anthropic_model()
         )
 
+    def _automatic_cache_control(self, prompt, chat_history, tools) -> Optional[dict]:
+        """Use one-hour breakpoints when the caller leaves placement to the SDK."""
+        if not self._explicit_cache_breakpoints():
+            return None
+        if self.prompt_caching != "1h":
+            return {"type": "ephemeral"}
+        # Existing markers own the request's ordering and four-breakpoint budget.
+        if self._count_cache_markers(chat_history or ()) or self._count_cache_markers([{"content": prompt}]):
+            return None
+        for tool in tools or ():
+            if isinstance(tool, dict):
+                function = tool.get("function")
+                if "cache_control" in tool or (isinstance(function, dict) and "cache_control" in function):
+                    return None
+        return {"type": "ephemeral", "ttl": "1h"}
+
     @staticmethod
-    def _make_cached_system_message(system_prompt: str) -> dict:
+    def _make_cached_system_message(system_prompt: str, cache_control: Optional[dict] = None) -> dict:
         """Build a system message carrying an ephemeral cache breakpoint."""
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         return {
             "role": "system",
             "content": [
                 {
                     "type": "text",
                     "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ],
         }
 
     @staticmethod
-    def _mark_message_cache_control(message: dict) -> bool:
+    def _mark_message_cache_control(message: dict, cache_control: Optional[dict] = None) -> bool:
         """Attach an ephemeral ``cache_control`` marker to a chat message.
 
         Converts string content into Anthropic's content-array form. Returns
         ``True`` if a marker was applied, ``False`` if the message shape is
         unsupported (already marked or non-text content).
         """
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         content = message.get("content")
         if isinstance(content, str):
             message["content"] = [
                 {
                     "type": "text",
                     "text": content,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ]
             return True
@@ -2584,7 +3683,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     if "cache_control" in block:
                         # Already marked: no new breakpoint was applied.
                         return False
-                    block["cache_control"] = {"type": "ephemeral"}
+                    block["cache_control"] = cc
                     return True
         return False
 
@@ -2593,14 +3692,44 @@ Respond with ONLY a valid JSON tool call in this format:
         """Count existing ``cache_control`` markers across message content."""
         count = 0
         for message in messages:
-            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(message, dict):
+                continue
+            if "cache_control" in message:
+                count += 1
+            content = message.get("content")
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and "cache_control" in block:
                         count += 1
         return count
 
-    def _mark_history_prefix(self, messages: list, history_start: int, preserve_recent: int = 2) -> None:
+    def _request_history(self, chat_history, options):
+        """Return the earlier turns to send with a request.
+
+        LiteLLM turns a Claude thinking budget off when a past tool call has no
+        thinking block, so such a request leaves the past tool exchanges out.
+        A guardrail retry keeps those of its own turn: the answer is rewritten
+        from them, and without thinking, like every request after a tool call.
+        """
+        if not chat_history or not _BUDGET_THINKING_CLAUDE.search(self.model or ""):
+            return chat_history
+        thinking = options.get("thinking") or self.extra_settings.get("thinking")
+        if not thinking:
+            from ..thinking.effort import resolve_reasoning_params
+            effort = options.get("reasoning_effort", self.reasoning_effort)
+            thinking = resolve_reasoning_params(effort, self.model).get("thinking")
+        if (thinking or {}).get("type") != "enabled":
+            return chat_history
+        replayed = getattr(_captured_tool_turns.get(), "replayed", ())
+        past = {call.get("id") for msg in chat_history for call in msg.get("tool_calls") or ()}
+        past -= {msg.get("tool_call_id") for msg in replayed}
+        return [msg for msg in chat_history
+                if past.isdisjoint(call.get("id") for call in msg.get("tool_calls") or ())
+                and (msg.get("role") != "tool" or msg.get("tool_call_id") not in past)]
+
+    def _mark_history_prefix(
+        self, messages: list, history_start: int, cache_control: dict, preserve_recent: int = 2
+    ) -> None:
         """Mark the end of the stable history prefix with a cache breakpoint.
 
         Leaves the most recent ``preserve_recent`` messages (the volatile tail)
@@ -2608,12 +3737,15 @@ Respond with ONLY a valid JSON tool call in this format:
         Respects the provider 4-breakpoint budget by counting markers already
         present (e.g. the system block, or markers in caller-supplied history)
         before adding a new one. To avoid mutating caller-owned history dicts,
-        the boundary message is replaced with a shallow copy before marking.
+        the boundary message is copied before marking.
         """
         history_len = len(messages) - history_start
         if history_len <= preserve_recent:
             return
         boundary_index = len(messages) - preserve_recent - 1
+        # A stored tool call has no text to carry the marker.
+        while boundary_index > history_start and not messages[boundary_index].get("content"):
+            boundary_index -= 1
         if boundary_index <= history_start - 1:
             return
         # Respect the provider 4-breakpoint budget, accounting for any markers
@@ -2624,7 +3756,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # history, which may be reused for OpenAI/Gemini (which reject
         # Anthropic cache metadata).
         boundary = copy.deepcopy(messages[boundary_index])
-        if self._mark_message_cache_control(boundary):
+        if self._mark_message_cache_control(boundary, cache_control):
             messages[boundary_index] = boundary
 
     def _build_messages(self, prompt, system_prompt=None, chat_history=None, output_json=None, output_pydantic=None, tools=None):
@@ -2642,7 +3774,8 @@ Respond with ONLY a valid JSON tool call in this format:
             tuple: (messages list, original prompt)
         """
         messages = []
-        
+        cache_control = self._automatic_cache_control(prompt, chat_history, tools) if system_prompt or chat_history else None
+
         # Check if this is a Gemini model that supports native structured outputs
         is_gemini_with_structured_output = False
         if output_json or output_pydantic:
@@ -2668,9 +3801,9 @@ Respond with ONLY a valid JSON tool call in this format:
             # Skip system messages for legacy o1 models as they don't support them
             if not self._needs_system_message_skip():
                 # Apply prompt caching for Anthropic models if enabled
-                if self._explicit_cache_breakpoints():
+                if cache_control is not None:
                     # Anthropic requires cache_control in content array format
-                    messages.append(self._make_cached_system_message(system_prompt))
+                    messages.append(self._make_cached_system_message(system_prompt, cache_control))
                 else:
                     messages.append({"role": "system", "content": system_prompt})
         
@@ -2681,8 +3814,8 @@ Respond with ONLY a valid JSON tool call in this format:
             # Place a cache breakpoint at the end of the stable history prefix
             # (all but the most recent messages), keeping the request prefix
             # byte-stable across turns so cached reads are reused.
-            if self._explicit_cache_breakpoints():
-                self._mark_history_prefix(messages, history_start)
+            if cache_control is not None:
+                self._mark_history_prefix(messages, history_start, cache_control)
         
         # Handle prompt modifications for JSON output
         original_prompt = prompt
@@ -2691,10 +3824,10 @@ Respond with ONLY a valid JSON tool call in this format:
             if isinstance(prompt, str):
                 prompt = prompt + "\nReturn ONLY a valid JSON object. No other text or explanation."
             elif isinstance(prompt, list):
-                # Create a copy to avoid modifying the original
-                prompt = prompt.copy()
+                # Copy the list and each part dict so the caller's prompt is not modified
+                prompt = [dict(item) if isinstance(item, dict) else item for item in prompt]
                 for item in prompt:
-                    if item.get("type") == "text":
+                    if isinstance(item, dict) and item.get("type") == "text":
                         item["text"] = item["text"] + "\nReturn ONLY a valid JSON object. No other text or explanation."
                         break
         
@@ -2723,36 +3856,9 @@ Respond with ONLY a valid JSON tool call in this format:
         return fix_array_schemas(schema)
 
     def _get_tools_cache_key(self, tools):
-        """Generate a cache key for tools list."""
-        if tools is None:
-            return "none"
-        if not tools:
-            return "empty"
-        # Create a simple hash based on tool names/content
-        tool_parts = []
-        for tool in tools:
-            # A hosted tool must contribute its FULL spec to the cache key, or
-            # two tool lists differing only by hosted config (e.g. file_search
-            # over vs_1 vs vs_2, or different MCP server_urls) would share a key
-            # and the second call would reuse the first's formatted definition.
-            if isinstance(tool, dict) and is_hosted_tool(tool):
-                try:
-                    tool_parts.append(f"hosted:{json.dumps(tool, sort_keys=True)}")
-                except (TypeError, ValueError):
-                    tool_parts.append(f"hosted:{tool.get('type')}:{id(tool)}")
-            elif isinstance(tool, dict) and 'type' in tool and tool['type'] == 'function':
-                if 'function' in tool and isinstance(tool['function'], dict) and 'name' in tool['function']:
-                    tool_parts.append(f"openai:{tool['function']['name']}")
-            elif callable(tool) and hasattr(tool, '__name__'):
-                tool_parts.append(f"callable:{tool.__name__}")
-            elif isinstance(tool, str):
-                tool_parts.append(f"string:{tool}")
-            elif isinstance(tool, dict) and len(tool) == 1:
-                tool_name = next(iter(tool.keys()))
-                tool_parts.append(f"gemini:{tool_name}")
-            else:
-                tool_parts.append(f"other:{id(tool)}")
-        return "|".join(sorted(tool_parts))
+        """Generate a content-based cache key for a tools list."""
+        from ..tools.schema import tools_cache_key
+        return tools_cache_key(tools)
 
     def _format_tools_for_litellm(self, tools: Optional[List[Any]]) -> Optional[List[Dict]]:
         """Format tools for LiteLLM - handles all tool formats.
@@ -2762,6 +3868,7 @@ Respond with ONLY a valid JSON tool call in this format:
         - Lists of pre-formatted tools
         - Callable functions
         - String function names
+        - MCP servers
         - Gemini internal tools ({"googleSearch": {}}, {"urlContext": {}}, {"codeExecution": {}})
         
         Args:
@@ -2772,11 +3879,31 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         if not tools:
             return None
+
+        # An MCP server in the list stands for all its tools. Expand it before the
+        # cache lookup, so the key follows its tools and not the server object.
+        tools = [
+            tool.to_openai_tool() if hasattr(tool, "to_openai_tool") and not callable(tool) else tool
+            for tool in tools
+        ]
         
-        # Check cache first
-        tools_key = self._get_tools_cache_key(tools)
-        if tools_key in self._formatted_tools_cache:
-            return self._formatted_tools_cache[tools_key]
+        from ..tools.registry import get_registry
+        from ..tools.schema import _has_dynamic_tool_schema, _is_tool_available
+
+        # Asked on every request, before the cache: a tool may become available later.
+        tools = [tool for tool in tools if _is_tool_available(tool, get_registry().get)]
+        if not tools:
+            return None
+        tools_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
+        if tools_key is not None and tools_key in self._formatted_tools_cache:
+            # LRU: re-insert so the entry becomes most-recently-used.
+            # A concurrent eviction of the same key just falls through to a miss.
+            try:
+                cached = self._formatted_tools_cache.pop(tools_key)
+                self._formatted_tools_cache[tools_key] = cached
+                return cached
+            except KeyError:
+                pass
             
         formatted_tools = []
         for tool in tools:
@@ -2788,36 +3915,36 @@ Respond with ONLY a valid JSON tool call in this format:
             # simply never had it. Forward them untouched, allowlisted by type
             # so a genuinely malformed tool is still reported.
             if isinstance(tool, dict) and is_hosted_tool(tool):
-                logging.debug(f"Forwarding provider-hosted tool: {tool.get('type')}")
+                logger.debug(f"Forwarding provider-hosted tool: {tool.get('type')}")
                 formatted_tools.append(tool)
             elif isinstance(tool, dict) and 'type' in tool and tool['type'] == 'function':
                 # Validate nested dictionary structure before accessing
                 if 'function' in tool and isinstance(tool['function'], dict) and 'name' in tool['function']:
-                    logging.debug(f"Using pre-formatted OpenAI tool: {tool['function']['name']}")
+                    logger.debug(f"Using pre-formatted OpenAI tool: {tool['function']['name']}")
                     # Fix array schemas in the tool parameters
                     fixed_tool = tool.copy()
                     if 'parameters' in fixed_tool['function']:
                         fixed_tool['function']['parameters'] = self._fix_array_schemas(fixed_tool['function']['parameters'])
                     formatted_tools.append(fixed_tool)
                 else:
-                    logging.debug(f"Skipping malformed OpenAI tool: missing function or name")
+                    logger.debug(f"Skipping malformed OpenAI tool: missing function or name")
             # Handle lists of tools (e.g. from MCP.to_openai_tool())
             elif isinstance(tool, list):
                 for subtool in tool:
                     if isinstance(subtool, dict) and is_hosted_tool(subtool):
-                        logging.debug(f"Forwarding provider-hosted tool from list: {subtool.get('type')}")
+                        logger.debug(f"Forwarding provider-hosted tool from list: {subtool.get('type')}")
                         formatted_tools.append(subtool)
                     elif isinstance(subtool, dict) and 'type' in subtool and subtool['type'] == 'function':
                         # Validate nested dictionary structure before accessing
                         if 'function' in subtool and isinstance(subtool['function'], dict) and 'name' in subtool['function']:
-                            logging.debug(f"Using pre-formatted OpenAI tool from list: {subtool['function']['name']}")
+                            logger.debug(f"Using pre-formatted OpenAI tool from list: {subtool['function']['name']}")
                             # Fix array schemas in the tool parameters
                             fixed_tool = subtool.copy()
                             if 'parameters' in fixed_tool['function']:
                                 fixed_tool['function']['parameters'] = self._fix_array_schemas(fixed_tool['function']['parameters'])
                             formatted_tools.append(fixed_tool)
                         else:
-                            logging.debug(f"Skipping malformed OpenAI tool in list: missing function or name")
+                            logger.debug(f"Skipping malformed OpenAI tool in list: missing function or name")
             elif callable(tool):
                 tool_def = self._generate_tool_definition(tool)
                 if tool_def:
@@ -2831,20 +3958,26 @@ Respond with ONLY a valid JSON tool call in this format:
                 tool_name = next(iter(tool.keys()))
                 from .model_capabilities import GEMINI_INTERNAL_TOOLS
                 if tool_name in GEMINI_INTERNAL_TOOLS:
-                    logging.debug(f"Using Gemini internal tool: {tool_name}")
+                    logger.debug(f"Using Gemini internal tool: {tool_name}")
                     formatted_tools.append(tool)
                 else:
-                    logging.debug(f"Skipping unknown tool: {tool_name}")
+                    logger.debug(f"Skipping unknown tool: {tool_name}")
             else:
-                logging.debug(f"Skipping tool of unsupported type: {type(tool)}")
-                
+                logger.debug(f"Skipping tool of unsupported type: {type(tool)}")
+
+        # Our own markers, such as __praisonai_deferrable__, are not for the provider.
+        formatted_tools = [
+            {key: value for key, value in tool.items() if not str(key).startswith("__praisonai_")}
+            for tool in formatted_tools
+        ]
+
         # Validate JSON serialization before returning
         if formatted_tools:
             try:
                 import json
                 json.dumps(formatted_tools)  # Validate serialization
             except (TypeError, ValueError) as e:
-                logging.error(f"Tools are not JSON serializable: {e}")
+                logger.error(f"Tools are not JSON serializable: {e}")
                 return None
         
         # Let the provider adapter rewrite anything its server cannot parse.
@@ -2857,12 +3990,17 @@ Respond with ONLY a valid JSON tool call in this format:
                 if adapter is not None:
                     formatted_tools = adapter.format_tools(formatted_tools)
             except Exception as e:  # noqa: BLE001 -- never break tool formatting
-                logging.debug(f"Adapter tool formatting skipped: {e}")
+                logger.debug(f"Adapter tool formatting skipped: {e}")
 
         # Cache the formatted tools
         result = formatted_tools if formatted_tools else None
-        if len(self._formatted_tools_cache) < self._max_cache_size:
+        if tools_key is not None:
             self._formatted_tools_cache[tools_key] = result
+            while len(self._formatted_tools_cache) > self._max_cache_size:
+                try:
+                    del self._formatted_tools_cache[next(iter(self._formatted_tools_cache))]
+                except (KeyError, StopIteration, RuntimeError):
+                    break
         return result
 
     def _resolve_context_window(self) -> int:
@@ -2876,6 +4014,15 @@ Respond with ONLY a valid JSON tool call in this format:
             return get_model_limit(self.model or "")
         except Exception:
             return 8000
+
+    #: Share of the context window the conversation must grow by, since the
+    #: last in-loop clear pass, before another clear pass rewrites the prefix.
+    _LOOP_CLEAR_RESERVE_PCT = 0.1
+
+    @staticmethod
+    def _loop_conversation_key(messages: list) -> int:
+        """Identify a conversation by its first two messages (system + task)."""
+        return hash(repr([(m.get("role"), m.get("content")) for m in messages[:2] if isinstance(m, dict)]))
 
     def _manage_context_in_loop(self, messages: list) -> list:
         """
@@ -2923,12 +4070,27 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
                 self._loop_compactor = compactor
                 self._loop_compactor_model = self.model
+                self._loop_managed_tokens = {}
 
             clear_at = int(budget * compactor.config.clear_threshold_pct)
             compact_at = int(budget * compactor.config.compact_threshold_pct)
 
             tokens = compactor.count_total_tokens(messages)
             if tokens < clear_at:
+                return messages
+
+            # Hysteresis: every pass rewrites the message prefix and so busts the
+            # provider prompt cache. Below the summarise threshold, wait until the
+            # context has grown by a reserve band since the last pass, so old tool
+            # results are cleared in batches instead of one per iteration.
+            # The baseline is kept per conversation (keyed by its stable head) so
+            # interleaved tool loops sharing this LLM don't reset each other's band.
+            managed = getattr(self, "_loop_managed_tokens", None)
+            if not isinstance(managed, dict):
+                managed = self._loop_managed_tokens = {}
+            last = managed.get(self._loop_conversation_key(messages))
+            reserve = int(budget * self._LOOP_CLEAR_RESERVE_PCT)
+            if tokens < compact_at and last is not None and last <= tokens < last + reserve:
                 return messages
 
             # Tier 1: clear re-fetchable tool results
@@ -2941,11 +4103,15 @@ Respond with ONLY a valid JSON tool call in this format:
             if compactor.count_total_tokens(messages) >= compact_at:
                 messages, _ = compactor.compact(messages)
 
+            if len(managed) >= 64:  # bound memory for long-lived shared LLMs
+                managed.clear()
+            managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
             return messages
         except Exception as e:
-            logging.debug(f"In-loop context management skipped: {e}")
+            logger.debug(f"In-loop context management skipped: {e}")
             return messages
 
+    @_request_stop_reason
     def get_response(
         self,
         prompt: Union[str, List[Dict]],
@@ -2977,7 +4143,7 @@ Respond with ONLY a valid JSON tool call in this format:
         **kwargs
     ) -> Union[str, tuple[str, TokenUsage]]:
         """Enhanced get_response with all OpenAI-like features"""
-        logging.debug(f"Getting response from {self.model}")
+        logger.debug(f"Getting response from {self.model}")
         
         # G2: Cooperative cancellation - honour InterruptController between tool iterations
         # so /stop (and cancellation generally) halts mid-flight runs on every provider.
@@ -2985,6 +4151,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # Mid-run steering: optional callable() -> list[str] draining pending
         # steering notes so they can be injected as user messages between iterations.
         steering_drain = kwargs.pop("steering_drain", None)
+        # Bounded auto-continuation on output-token truncation (True/False/int cap).
+        output_continuation = kwargs.pop("output_continuation", True)
 
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
@@ -2993,20 +4161,16 @@ Respond with ONLY a valid JSON tool call in this format:
             return getattr(cancel_token, "reason", None) or "user"
 
         def _inject_steering(msgs) -> None:
-            if steering_drain is None:
-                return
-            try:
-                for note in (steering_drain() or []):
-                    if note:
-                        msgs.append({"role": "user", "content": f"[steering] {note}"})
-            except Exception as _steer_err:
-                logging.debug(f"Steering drain failed (ignored): {_steer_err}")
+            inject_steering(msgs, steering_drain)
 
         # Variable to store final response for token usage extraction
         _final_llm_response = None
+        tool_turns = [] if _captured_tool_turns.get() is not None else None
+        skipped_ids = set()
 
         # Helper closure to return appropriate format based on return_token_usage
         def _prepare_return_value(text: str) -> Union[str, tuple]:
+            _bind_tool_turns(text, tool_turns)
             if not return_token_usage:
                 return text
             token_usage = self._extract_token_usage(_final_llm_response) if _final_llm_response else None
@@ -3091,9 +4255,10 @@ Respond with ONLY a valid JSON tool call in this format:
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
 
             start_time = time.time()
@@ -3127,13 +4292,20 @@ Respond with ONLY a valid JSON tool call in this format:
             # Structured stop reason so callers can distinguish completion from
             # truncation (unified with the OpenAI-native path). "completed" default.
             self._last_stop_reason = "completed"
+            from ._continuation import OutputContinuation, is_structured
+            # Schema-enforced output cannot be continued as a text suffix.
+            _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
+                # Continue only when *this* response hit the length limit, not on a
+                # sticky truncation left by an earlier (e.g. repaired) tool call.
+                _stop_before = self._last_stop_reason
                 # G2: Check for cancellation at the top of each tool iteration so a
                 # /stop request promptly halts a mid-flight run on every provider.
                 if _is_cancelled():
                     reason = _cancel_reason()
-                    logging.debug(f"LLM tool loop cancelled: {reason}")
+                    logger.debug(f"LLM tool loop cancelled: {reason}")
                     return _prepare_return_value(f"Task interrupted: {reason}")
                 # G2: Mid-run steering - drain any pending steering notes and inject
                 # them as user messages so the model sees them on its next step.
@@ -3147,12 +4319,17 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Trigger LLM callback for subsequent iterations (after tool calls)
                     # Initial callback is in agent._chat_completion, so this triggers for all loop iterations
-                    _get_display_functions()['execute_sync_callback']('llm_start', model=self.model, agent_name=agent_name)
+                    self._notify_llm_start(agent_name)
 
                     # ── Responses API path ──────────────────────────────────
                     # OpenAI models use the Responses API which returns text
                     # and tool calls as separate output items — no content:null.
-                    if self._supports_responses_api():
+                    if not responses_missing and self._should_use_responses_api(kwargs):
+                        # A refusal belongs to one provider response. If that
+                        # response also requested tools, classify the follow-up
+                        # independently without clearing stronger loop outcomes.
+                        if iteration_count > 0 and self._last_stop_reason == "refused":
+                            self._last_stop_reason = "completed"
                         responses_params = self._build_responses_params(
                             messages=messages,
                             tools=formatted_tools,
@@ -3175,6 +4352,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             # the public collector isn't silently zeroed.
                             if stream_response is not None:
                                 self._track_token_usage(stream_response, self.model)
+                                _final_llm_response = stream_response  # for return_token_usage
                                 if self.metrics and getattr(stream_response, 'usage', None):
                                     usage = stream_response.usage
                                     tokens_in = getattr(usage, 'input_tokens', 0) or 0
@@ -3184,10 +4362,12 @@ Respond with ONLY a valid JSON tool call in this format:
                                         'llm_end', model=self.model,
                                         tokens_in=tokens_in, tokens_out=tokens_out,
                                         cost=None, latency_ms=llm_latency_ms,
+                                        usage=usage,
                                     )
                         else:
                             resp = self._call_responses_api(**responses_params)
                             response_text, tool_calls, _reasoning = self._extract_from_responses_output(resp)
+                            _final_llm_response = resp  # for return_token_usage
 
                             # Usage accounting is independent from metrics display.
                             # Quiet/default agents must still update the public
@@ -3204,6 +4384,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     'llm_end', model=self.model,
                                     tokens_in=tokens_in, tokens_out=tokens_out,
                                     cost=None, latency_ms=llm_latency_ms,
+                                    usage=usage,
                                 )
 
                             # Emit reasoning if present
@@ -3267,12 +4448,32 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # ── Handle tool calls ───────────────────────────────
                         if tool_calls and execute_tool_fn:
+                            self._release_tool_choice(kwargs)
                             # G2: Second cancel check immediately before dispatching
                             # tools so a /stop mid-iteration skips running them.
                             if _is_cancelled():
                                 reason = _cancel_reason()
-                                logging.debug(f"LLM tool loop cancelled before tool dispatch: {reason}")
+                                logger.debug(f"LLM tool loop cancelled before tool dispatch: {reason}")
                                 return _prepare_return_value(f"Task interrupted: {reason}")
+                            # Same per-turn cap as the chat-completions loop, applied
+                            # before recording the assistant turn so every declared
+                            # tool_call_id gets exactly one tool reply.
+                            if tool_call_count >= max_tool_calls_per_turn:
+                                logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
+                                self._last_stop_reason = "max_steps"
+                                if not (final_response_text and final_response_text.strip()):
+                                    final_response_text, final_response = self._answer_after_tool_limit(
+                                        messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                        dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name, responses=True)
+                                    _final_llm_response = final_response or _final_llm_response
+                                    self._emit_tool_limit_answer(
+                                        final_response_text, emit_events, stream_callback)
+                                break
+                            if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
+                                tool_calls = tool_calls[:max_tool_calls_per_turn - tool_call_count]
+                                logger.warning(f"Limiting batch to {len(tool_calls)} tool calls to stay within limit of {max_tool_calls_per_turn}.")
+                            tool_call_count += len(tool_calls)
+                            round_start = len(messages)
                             serializable_tool_calls = self._serialize_tool_calls(tool_calls)
                             messages.append({
                                 "role": "assistant",
@@ -3289,6 +4490,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             for tool_call in tool_calls:
                                 function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama=is_ollama)
                                 if self._tool_arguments_parse_failed(arguments):
+                                    skipped_ids.add(tool_call_id)
                                     # Do NOT dispatch with {}: surface a retryable error.
                                     parse_error_messages.append(
                                         self._tool_parse_error_message(function_name, tool_call_id)
@@ -3314,60 +4516,45 @@ Respond with ONLY a valid JSON tool call in this format:
                             
                             tool_results = []
                             for tool_call_obj, tool_result_obj in zip(tool_calls_batch, tool_results_batch):
+                                self._track_tool_result(skipped_ids, tool_result_obj)
                                 if tool_result_obj.error is not None:
                                     # Report the failure back to the model instead of
                                     # aborting the whole run (safe-by-default, matching
                                     # the async path in execution_mixin.py).
-                                    logging.warning(f"Tool '{tool_result_obj.function_name}' failed: {tool_result_obj.error}")
+                                    logger.warning(f"Tool '{tool_result_obj.function_name}' failed: {tool_result_obj.error}")
                                     tool_result = {"error": str(tool_result_obj.error)}
                                 else:
-                                    # Register any deferred handle so its eventual
-                                    # background result is re-injected, not lost.
-                                    self._register_deferred_if_any(tool_result_obj)
                                     tool_result = tool_result_obj.result
-                                    # Guard against non-JSON-serializable results
-                                    # (datetime, set, bytes, custom objects) so a
-                                    # serialization failure doesn't abort the run.
-                                    if tool_result is not None:
-                                        try:
-                                            json.dumps(tool_result)
-                                        except (TypeError, ValueError):
-                                            logging.warning(f"Result of '{tool_result_obj.function_name}' not JSON serializable, converting to string")
-                                            tool_result = {"result": str(tool_result)}
                                 tool_results.append(tool_result)
                                 accumulated_tool_results.append(tool_result)
 
-                                logging.debug(f"[RESPONSES_API] Executed tool {tool_result_obj.function_name} with result: {tool_result}")
+                                logger.debug("[RESPONSES_API] Executed tool %s with result: %s", tool_result_obj.function_name, tool_result)
 
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                    _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                    _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
-                                result_str = json.dumps(tool_result) if tool_result else "empty"
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {tool_call_obj.function_name}",
-                                    tool_name=tool_call_obj.function_name,
-                                    tool_input=tool_call_obj.arguments,
-                                    tool_output=result_str[:200] if result_str else None,
-                                )
+                                notify_tool_call(
+                                    tool_call_obj.function_name, tool_call_obj.arguments, tool_result, agent_name=agent_name)
 
                                 # Append tool result as standard tool message
                                 messages.append(self._create_tool_message(
-                                    function_name, tool_result,
+                                    tool_result_obj.function_name, tool_result,
                                     tool_result_obj.tool_call_id, is_ollama=False))
 
                             # Report any unparseable tool-call arguments so the
                             # model can re-emit them (never dispatched with {}).
                             for _err_msg in parse_error_messages:
                                 messages.append(_err_msg)
+                            _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                             # Safety: break after max_iter iterations
                             if iteration_count + 1 >= max_iterations:
                                 self._last_stop_reason = "max_steps"
+                                _inject_steering(messages)
                                 final_response_text = self._finalise_on_limit(
-                                    messages, response_text, temperature=temperature,
+                                    messages, response_text, temperature=temperature, agent_name=agent_name,
                                     **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                                 )
                                 break
@@ -3377,10 +4564,12 @@ Respond with ONLY a valid JSON tool call in this format:
                             continue
                         else:
                             # No tool calls — we have a final answer
-                            if iteration_count > 0:
-                                final_response_text = response_text.strip() if response_text else ""
-                            else:
-                                final_response_text = response_text.strip() if response_text else ""
+                            if _continuation.take(messages, response_text, self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated"):
+                                self._last_stop_reason = "completed"
+                                response_text = ""
+                                continue
+                            response_text = _continuation.stitch(response_text)
+                            final_response_text = response_text.strip() if response_text else ""
                             break
 
                     # ── Chat Completions path (unchanged) ───────────────────
@@ -3443,7 +4632,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             from ._cost import calculate_cost
                             llm_cost = calculate_cost(final_response, model=self.model)
                         except Exception:
-                            pass
+                            logger.debug("Cost calculation failed for %s; reporting no cost", self.model, exc_info=True)
                         
                         _get_display_functions()['execute_sync_callback'](
                             'llm_end',
@@ -3451,7 +4640,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             tokens_in=tokens_in,
                             tokens_out=tokens_out,
                             cost=llm_cost,
-                            latency_ms=llm_latency_ms
+                            latency_ms=llm_latency_ms,
+                            usage=usage,
                         )
                         
                         # Execute callbacks and display based on verbose setting
@@ -3510,11 +4700,10 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Otherwise do the existing streaming approach
                     else:
-                        # Determine if we should use streaming based on tool support
-                        use_streaming = stream
-                        if formatted_tools and not self._supports_streaming_tools():
-                            # Provider doesn't support streaming with tools, use non-streaming
-                            use_streaming = False
+                        # Some adapters say that their provider cannot stream a reply that may
+                        # call a tool. Then no display mode may stream: the call would be lost.
+                        can_stream = not formatted_tools or self._supports_streaming_tools()
+                        use_streaming = stream and can_stream
 
                         # Track whether fallback was successful to avoid duplicate API calls
                         fallback_completed = False
@@ -3541,11 +4730,24 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 **kwargs
                                             )
                                         ):
+                                            self._record_stream_finish(chunk)
                                             if chunk and chunk.choices and chunk.choices[0].delta:
                                                 delta = chunk.choices[0].delta
                                                 response_text, tool_calls = self._process_stream_delta(
                                                     delta, response_text, tool_calls, formatted_tools
                                                 )
+                                                if _emit and getattr(delta, "content", None):
+                                                    stream_callback(StreamEvent(
+                                                        type=(
+                                                            StreamEventType.FIRST_TOKEN
+                                                            if not _first_token_emitted
+                                                            else StreamEventType.DELTA_TEXT
+                                                        ),
+                                                        timestamp=time.perf_counter(),
+                                                        content=delta.content,
+                                                    ))
+                                                    _first_token_emitted = True
+                                                    _last_content_time = time.perf_counter()
                                                 live.update(_get_display_functions()['display_generating'](response_text, current_time))
                                 else:
                                     # Non-verbose streaming: no display_generating during streaming
@@ -3560,18 +4762,31 @@ Respond with ONLY a valid JSON tool call in this format:
                                             **kwargs
                                         )
                                     ):
+                                        self._record_stream_finish(chunk)
                                         if chunk and chunk.choices and chunk.choices[0].delta:
                                             delta = chunk.choices[0].delta
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
+                                            if _emit and getattr(delta, "content", None):
+                                                stream_callback(StreamEvent(
+                                                    type=(
+                                                        StreamEventType.FIRST_TOKEN
+                                                        if not _first_token_emitted
+                                                        else StreamEventType.DELTA_TEXT
+                                                    ),
+                                                    timestamp=time.perf_counter(),
+                                                    content=delta.content,
+                                                ))
+                                                _first_token_emitted = True
+                                                _last_content_time = time.perf_counter()
                                 streaming_success = True
                             except Exception as streaming_error:
                                 # Handle streaming errors with recovery logic
                                 if self._is_streaming_error_recoverable(streaming_error):
                                     if verbose:
-                                        logging.warning(f"Streaming error (recoverable): {streaming_error}")
-                                        logging.warning("Falling back to non-streaming mode")
+                                        logger.warning(f"Streaming error (recoverable): {streaming_error}")
+                                        logger.warning("Falling back to non-streaming mode")
                                     # Immediately perform non-streaming fallback with actual API call
                                     try:
                                         if verbose:
@@ -3591,6 +4806,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                                         **kwargs
                                                     )
                                                 ):
+                                                    self._record_stream_finish(chunk)
                                                     if chunk and chunk.choices and chunk.choices[0].delta:
                                                         delta = chunk.choices[0].delta
                                                         response_text, tool_calls = self._process_stream_delta(
@@ -3668,11 +4884,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                         # Mark that fallback completed successfully
                                         fallback_completed = True
                                         streaming_success = False
-                                        
+
+                                    except (BudgetExceededError, _AgentRequestCancelled):
+                                        raise
                                     except Exception as fallback_error:
                                         # If non-streaming also fails, create a graceful fallback with partial streaming data
-                                        logging.warning(f"Non-streaming fallback also failed: {fallback_error}")
-                                        logging.warning("Using partial streaming response data")
+                                        logger.warning(f"Non-streaming fallback also failed: {fallback_error}")
+                                        logger.warning("Using partial streaming response data")
                                         response_text = response_text or ""
                                         # Create a mock response with whatever partial data we have
                                         final_response = {
@@ -3687,11 +4905,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                         streaming_success = False
                                 else:
                                     # For non-recoverable errors, re-raise immediately
-                                    logging.error(f"Non-recoverable streaming error: {streaming_error}")
+                                    logger.error(f"Non-recoverable streaming error: {streaming_error}")
                                     raise streaming_error
                             
                             if streaming_success:
-                                response_text = response_text.strip() if response_text else ""
+                                # Keep whitespace at a continuation seam; the stitched answer is stripped later.
+                                if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
+                                    response_text = response_text.strip() if response_text else ""
                                 
                                 # Execute callbacks after streaming completes (only if not verbose, since verbose will call display_interaction later)
                                 if not verbose and not callback_executed:
@@ -3723,8 +4943,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only execute non-streaming if we haven't used streaming AND fallback hasn't completed
                         if not use_streaming and not fallback_completed:
                             # Non-streaming approach (when tools require it, streaming is disabled, or streaming fallback)
-                            if verbose:
-                                # When verbose=True, always use streaming for better UX
+                            if verbose and can_stream:
+                                # When verbose=True, use streaming for better UX
                                 with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                     response_text = ""
                                     tool_calls = []
@@ -3740,6 +4960,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                             **kwargs
                                         )
                                     ):
+                                        self._record_stream_finish(chunk)
                                         if chunk and chunk.choices and chunk.choices[0].delta:
                                             delta = chunk.choices[0].delta
                                             response_text, tool_calls = self._process_stream_delta(
@@ -3760,7 +4981,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     }]
                                 }
                             else:
-                                # For non-streaming + non-verbose path
+                                # Not verbose, or the provider cannot stream with tools
                                 # When editor output is enabled, use silent streaming
                                 # to capture intermediate text (OpenAI returns content:null
                                 # on tool-call turns in non-streaming mode, but streaming
@@ -3768,9 +4989,9 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _use_silent_stream = False
                                 try:
                                     from ..output.editor import is_editor_output_enabled
-                                    _use_silent_stream = is_editor_output_enabled()
+                                    _use_silent_stream = can_stream and is_editor_output_enabled()
                                 except Exception:
-                                    pass
+                                    logger.debug("Could not check editor output mode; streaming normally", exc_info=True)
 
                                 if _use_silent_stream:
                                     # Silent streaming: no display, just accumulate
@@ -3787,6 +5008,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                             **kwargs
                                         )
                                     ):
+                                        self._record_stream_finish(chunk)
                                         if chunk and chunk.choices and chunk.choices[0].delta:
                                             delta = chunk.choices[0].delta
                                             response_text, tool_calls = self._process_stream_delta(
@@ -3867,70 +5089,23 @@ Respond with ONLY a valid JSON tool call in this format:
                             response_text, formatted_tools)
                         if recovered:
                             tool_calls = recovered
-                            logging.debug(f"Recovered tool calls from response text: {tool_calls}")
+                            logger.debug(f"Recovered tool calls from response text: {tool_calls}")
                     
-                    # Parse tool calls from XML format in response text 
-                    # Try for known XML models first, or fallback for any model that might output XML
-                    if not tool_calls and response_text and formatted_tools:
-                        # Check if this model is known to use XML format, or try as fallback
-                        should_try_xml = (self._supports_xml_tool_format() or 
-                                        # Fallback: try XML if response contains XML-like tool call tags
-                                        '<tool_call>' in response_text)
-                        
-                        if should_try_xml:
-                            tool_calls = []
-                            
-                            # Try proper XML parsing first
-                            try:
-                                # Wrap in root element if multiple tool_call tags exist
-                                xml_content = f"<root>{response_text}</root>"
-                                root = ET.fromstring(xml_content)
-                                tool_call_elements = root.findall('.//tool_call')
-                                
-                                for idx, element in enumerate(tool_call_elements):
-                                    if element.text:
-                                        try:
-                                            tool_json = json.loads(element.text.strip())
-                                            if isinstance(tool_json, dict) and "name" in tool_json:
-                                                tool_calls.append({
-                                                    "id": f"tool_{iteration_count}_{idx}",
-                                                    "type": "function",
-                                                    "function": {
-                                                        "name": tool_json["name"],
-                                                        "arguments": json.dumps(tool_json.get("arguments", {}))
-                                                    }
-                                                })
-                                        except (json.JSONDecodeError, KeyError) as e:
-                                            logging.debug(f"Could not parse tool call JSON: {e}")
-                                            continue
-                            except ET.ParseError:
-                                # Fallback to regex if XML parsing fails
-                                tool_call_pattern = r'<tool_call>\s*(\{(?:[^{}]|{[^{}]*})*\})\s*</tool_call>'
-                                matches = re.findall(tool_call_pattern, response_text, re.DOTALL)
-                                
-                                for idx, match in enumerate(matches):
-                                    try:
-                                        tool_json = json.loads(match.strip())
-                                        if isinstance(tool_json, dict) and "name" in tool_json:
-                                            tool_calls.append({
-                                                "id": f"tool_{iteration_count}_{idx}",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": tool_json["name"],
-                                                    "arguments": json.dumps(tool_json.get("arguments", {}))
-                                                }
-                                            })
-                                    except (json.JSONDecodeError, KeyError) as e:
-                                        logging.debug(f"Could not parse XML tool call: {e}")
-                                        continue
-                            
-                            if tool_calls:
-                                logging.debug(f"Parsed {len(tool_calls)} tool call(s) from XML format")
-                    
+                    # XML-format models (Qwen, or xml_tool_format=True), or any reply
+                    # carrying a <tool_call> tag: recover only <tool_call> blocks
+                    # outside fenced code (an example call is never executed) whose
+                    # name is advertised. Plain JSON answers are never promoted.
+                    if not tool_calls and response_text and formatted_tools and (
+                            self._supports_xml_tool_format() or '<tool_call>' in response_text):
+                        from .adapters import _recover_tool_call_tags
+                        tool_calls = _recover_tool_call_tags(response_text, formatted_tools)
+                        if tool_calls:
+                            logger.debug(f"Parsed {len(tool_calls)} tool call(s) from XML format")
+
                     # Force tool usage logic: if model ignores tools but should use them
                     _force = self._force_tool_usage_message(response_text, tool_calls, formatted_tools, iteration_count)
                     if _force is not None:
-                        logging.debug(f"[OLLAMA_RELIABILITY] Force tool usage triggered. Adding prompt for tools: {self._get_tool_names_for_prompt(formatted_tools)}")
+                        logger.debug(f"[OLLAMA_RELIABILITY] Force tool usage triggered. Adding prompt for tools: {self._get_tool_names_for_prompt(formatted_tools)}")
                         messages.append({
                             "role": "user",
                             "content": _force
@@ -3938,19 +5113,10 @@ Respond with ONLY a valid JSON tool call in this format:
                         iteration_count += 1
                         continue
                     
-                    # For Ollama, if response is empty but we have tools, prompt for tool usage
-                    if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                        messages.append({
-                            "role": "user",
-                            "content": self.OLLAMA_TOOL_USAGE_PROMPT
-                        })
-                        iteration_count += 1
-                        continue
-                    
                     # Tool call repair logic: validate and repair malformed tool calls
                     _repair = self._tool_repair_message(tool_calls, formatted_tools)
                     if _repair is not None:
-                        logging.debug(f"[OLLAMA_RELIABILITY] Tool call repair attempt {self._current_repair_count}/{self.max_tool_repairs}")
+                        logger.debug(f"[OLLAMA_RELIABILITY] Tool call repair attempt {self._current_repair_count}/{self.max_tool_repairs}")
                         messages.append({
                             "role": "user",
                             "content": _repair
@@ -3974,13 +5140,36 @@ Respond with ONLY a valid JSON tool call in this format:
 
                     # Handle tool calls - Sequential tool calling logic
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
                             reason = _cancel_reason()
-                            logging.debug(f"LLM tool loop cancelled before tool dispatch: {reason}")
+                            logger.debug(f"LLM tool loop cancelled before tool dispatch: {reason}")
                             return _prepare_return_value(f"Task interrupted: {reason}")
+                        # Apply the cap BEFORE recording the assistant turn so every
+                        # declared tool_call_id gets exactly one tool reply.
+                        # Guardrail: Check tool call limit to prevent infinite loops
+                        # Allow execution if we haven't reached the limit yet, but limit the batch size
+                        if tool_call_count >= max_tool_calls_per_turn:
+                            logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
+                            self._last_stop_reason = "max_steps"
+                            if not (final_response_text and final_response_text.strip()):
+                                final_response_text, final_response = self._answer_after_tool_limit(
+                                    messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
+                                _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, emit_events, stream_callback)
+                            break
+                        elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
+                            # Limit the batch to stay within the total limit
+                            remaining_calls = max_tool_calls_per_turn - tool_call_count
+                            tool_calls = tool_calls[:remaining_calls]
+                            logger.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
+                        
                         # Convert tool_calls to a serializable format for all providers
+                        round_start = len(messages)
                         serializable_tool_calls = self._serialize_tool_calls(tool_calls)
                         # Check if this is Ollama provider
                         if self._is_ollama_provider():
@@ -4001,30 +5190,48 @@ Respond with ONLY a valid JSON tool call in this format:
                         tool_results = []  # Store current iteration tool results
                         tool_result_mapping = {}  # Store function results by name for Ollama chaining
                         
-                        # Guardrail: Check tool call limit to prevent infinite loops
-                        # Allow execution if we haven't reached the limit yet, but limit the batch size
-                        if tool_call_count >= max_tool_calls_per_turn:
-                            logging.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
-                            self._last_stop_reason = "max_steps"
-                            if not (final_response_text and final_response_text.strip()):
-                                final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
-                            break
-                        elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
-                            # Limit the batch to stay within the total limit
-                            remaining_calls = max_tool_calls_per_turn - tool_call_count
-                            tool_calls = tool_calls[:remaining_calls]
-                            logging.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
-                        
                         # Collect media-bearing follow-up messages so they are
                         # flushed only AFTER every tool reply for this assistant
                         # turn, keeping all tool replies consecutive (provider contract).
                         _deferred_media_followups: List[Dict[str, Any]] = []
-                        for tool_call in tool_calls:
+                        # Preserve keyword-only tool_call_id and the sync error payload.
+                        def dispatch_tool(name, args, call_id, **kwargs):
+                            try:
+                                return execute_tool_fn(name, args, tool_call_id=call_id, **kwargs)
+                            except ToolExecutionError:
+                                raise
+                            except Exception as error:
+                                logger.warning(f"Tool '{name}' failed: {error}")
+                                return {"error": str(error)}
+
+                        if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
+                            dispatch_tool._accepts_durable_iteration = True
+
+                        # Ollama can reference an earlier result in the same batch.
+                        parallel_results = {}
+                        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+                        if parallel_tool_calls and not self._is_ollama_provider():
+                            batch = []
+                            batch_indices = []
+                            for index, call in enumerate(tool_calls):
+                                name, args, call_id = self._extract_tool_call_info(call, False)
+                                if self._tool_arguments_parse_failed(args):
+                                    continue
+                                batch.append(ToolCall(name, args, call_id, iteration_index=iteration_count))
+                                batch_indices.append(index)
+                            results = create_tool_call_executor(parallel=True).execute_batch(
+                                batch, dispatch_tool, timeout_ms=tool_timeout_ms,
+                                cancel_token=cancel_token,
+                            )
+                            parallel_results = dict(zip(batch_indices, results))
+
+                        for index, tool_call in enumerate(tool_calls):
                             # Handle both object and dict access patterns
                             is_ollama = self._is_ollama_provider()
                             function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
 
                             if self._tool_arguments_parse_failed(arguments):
+                                skipped_ids.add(tool_call_id)
                                 # Do NOT dispatch with {}: surface a retryable error.
                                 messages.append(self._tool_parse_error_message(function_name, tool_call_id))
                                 continue
@@ -4039,35 +5246,42 @@ Respond with ONLY a valid JSON tool call in this format:
                             if is_ollama and tools:
                                 arguments = self._validate_and_filter_ollama_arguments(function_name, arguments, tools)
 
-                            logging.debug(f"[TOOL_EXEC_DEBUG] About to execute tool {function_name} with args: {arguments}")
-                            # Capture tool failures and report them back to the model
-                            # instead of aborting the whole run (safe-by-default,
-                            # matching the async path in execution_mixin.py).
+                            logger.debug(f"[TOOL_EXEC_DEBUG] About to execute tool {function_name} with args: {arguments}")
+                            # A ToolExecutionError (a tool that raised, or a terminal
+                            # framework decision such as a loop-guard HALT) ends the
+                            # turn, same as the async path in execution_mixin.py.
+                            # Any other unexpected failure here is reported back to
+                            # the model instead of aborting the whole run.
                             try:
-                                tool_result = execute_tool_fn(
-                                    function_name,
-                                    arguments,
-                                    tool_call_id=tool_call_id,
-                                    **_durable_iteration_kwargs(
-                                        execute_tool_fn, iteration_count
-                                    ),
-                                )
+                                if index in parallel_results:
+                                    self._track_tool_result(skipped_ids, parallel_results[index])
+                                    tool_result = parallel_results[index].result
+                                elif tool_timeout_ms and tool_timeout_ms > 0:
+                                    executed = run_single_tool_call(
+                                        ToolCall(function_name, arguments, tool_call_id,
+                                                 is_ollama, iteration_count),
+                                        dispatch_tool, timeout_ms=tool_timeout_ms,
+                                        cancel_token=cancel_token,
+                                    )
+                                    self._track_tool_result(skipped_ids, executed)
+                                    tool_result = executed.result
+                                else:
+                                    tool_result = self._unwrap_deferred_result(skipped_ids, execute_tool_fn(
+                                        function_name,
+                                        arguments,
+                                        tool_call_id=tool_call_id,
+                                        **_durable_iteration_kwargs(
+                                            execute_tool_fn, iteration_count
+                                        ),
+                                    ), function_name, tool_call_id)
                             except ToolExecutionError:
                                 raise
                             except Exception as tool_error:
-                                logging.warning(f"Tool '{function_name}' failed: {tool_error}")
-                                tool_result = {"error": str(tool_error)}
+                                logger.warning(f"Tool '{function_name}' failed: {tool_error}")
+                                tool_result = self._unwrap_deferred_result(
+                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id)
                             tool_call_count += 1  # Increment tool call counter for guardrails
-                            # Guard against non-JSON-serializable results (datetime,
-                            # set, bytes, custom objects) so a serialization failure
-                            # doesn't abort the run downstream.
-                            if tool_result is not None:
-                                try:
-                                    json.dumps(tool_result)
-                                except (TypeError, ValueError):
-                                    logging.warning(f"Result of '{function_name}' not JSON serializable, converting to string")
-                                    tool_result = {"result": str(tool_result)}
-                            logging.debug(f"[TOOL_EXEC_DEBUG] Tool execution result: {tool_result} (call #{tool_call_count})")
+                            logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
                             accumulated_tool_results.append(tool_result)  # Accumulate across iterations
                             
@@ -4081,35 +5295,28 @@ Respond with ONLY a valid JSON tool call in this format:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 if tool_result:
                                     display_message += f"Function returned: {tool_result}"
-                                    logging.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
+                                    logger.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
                                 else:
                                     display_message += "Function returned no output"
-                                    logging.debug("[TOOL_EXEC_DEBUG] Tool returned no output")
+                                    logger.debug("[TOOL_EXEC_DEBUG] Tool returned no output")
                                 
-                                logging.debug(f"[TOOL_EXEC_DEBUG] About to display tool call with message: {display_message}")
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                logger.debug(f"[TOOL_EXEC_DEBUG] About to display tool call with message: {display_message}")
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             
                             # Always trigger callback for status output (even when verbose=False)
-                            result_str = json.dumps(tool_result) if tool_result else "empty"
-                            _get_display_functions()['execute_sync_callback'](
-                                'tool_call',
-                                message=f"Calling function: {function_name}",
-                                tool_name=function_name,
-                                tool_input=arguments,
-                                tool_output=result_str[:200] if result_str else None
-                            )
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                                 
-                            # Check if this is Ollama provider
-                            if self._is_ollama_provider():
-                                # For Ollama, use user role and format as natural language
-                                messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
-                            elif self._try_append_multimodal_tool_result(
+                            # Check for multimodal tool results FIRST (including Ollama VLMs)
+                            if self._try_append_multimodal_tool_result(
                                 messages, tool_result, tool_call_id,
                                 function_name=function_name,
                                 deferred_followups=_deferred_media_followups,
                             ):
                                 # Multimodal result (image/file) emitted as model-visible parts
                                 pass
+                            elif self._is_ollama_provider():
+                                # For Ollama, use user role and format as natural language
+                                messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
                             else:
                                 # For other providers, use tool role with tool_call_id
                                 messages.append(self._create_tool_message(
@@ -4124,6 +5331,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         # for this turn have been appended (provider contract).
                         if _deferred_media_followups:
                             messages.extend(_deferred_media_followups)
+                        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                         # Continuations must still reach the budget finalizer on the last step.
                         if should_continue and iteration_count + 1 < max_iterations:
@@ -4153,8 +5361,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Safety check: prevent infinite loops for any provider
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = self._finalise_on_limit(
-                                messages, response_text, temperature=temperature,
+                                messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                             )
                             break
@@ -4182,19 +5391,22 @@ Respond with ONLY a valid JSON tool call in this format:
                                 interaction_displayed = False
                                 break
                         
-                        # If we've executed tools in previous iterations, this response contains the final answer
-                        if iteration_count > 0:
-                            final_response_text = response_text.strip() if response_text else ""
-                            break
-                        
-                        # First iteration with no tool calls - just return the response
+                        if _continuation.take(messages, response_text, self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated"):
+                            self._last_stop_reason = "completed"
+                            response_text = ""
+                            continue
+                        response_text = _continuation.stitch(response_text)
                         final_response_text = response_text.strip() if response_text else ""
                         break
                         
-                except (LLMResponseError, ToolExecutionError):
+                except _ResponsesEndpointMissing:
+                    responses_missing = True  # repeat this step on Chat Completions
+                except (LLMResponseError, ToolExecutionError, BudgetExceededError, _AgentRequestCancelled):
                     raise
                 except Exception as e:
-                    logging.error(f"Error in LLM iteration {iteration_count}: {e}")
+                    from .error_classifier import is_shutdown_error
+                    (logger.debug if is_shutdown_error(e) else logger.error)(
+                        f"Error in LLM iteration {iteration_count}: {e}")
                     # Don't swallow the failure and return an empty string as if
                     # the call succeeded. Re-raise as a distinguishable exception
                     # so the caller (e.g. Agent.chat) can surface the real error.
@@ -4297,13 +5509,11 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Return reasoning content if reasoning_steps is True and we have it
             if reasoning_steps and stored_reasoning_content:
+                _bind_tool_turns(stored_reasoning_content, tool_turns)
                 return stored_reasoning_content
             
             # Handle output formatting
             if output_json or output_pydantic:
-                self.chat_history.append({"role": "user", "content": original_prompt})
-                self.chat_history.append({"role": "assistant", "content": response_text})
-                
                 if verbose and not interaction_displayed:
                     _get_display_functions()['display_interaction'](original_prompt, response_text, markdown=markdown,
                                      generation_time=time.time() - start_time, console=self.console,
@@ -4541,6 +5751,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
                     continue
+                except (BudgetExceededError, _AgentRequestCancelled):
+                    raise
                 except Exception as e:
                     _get_display_functions()['display_error'](f"Error in LLM response: {str(e)}")
                     return None
@@ -4548,10 +5760,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If we've exhausted reflection attempts
             if verbose and not interaction_displayed:
                 _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                 generation_time=time.time() - start_time, console=self.console)
+                                 generation_time=time.time() - start_time, console=self.console,
+                                 task_name=task_name, task_description=task_description, task_id=task_id)
                 interaction_displayed = True
             return _prepare_return_value(response_text)
 
+        except _AgentRequestCancelled as cancelled:
+            return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
             _get_display_functions()['display_error'](f"Error in get_response: {str(error)}")
             raise
@@ -4559,8 +5774,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Log completion time if in debug mode
         if get_logger().getEffectiveLevel() == logging.DEBUG:
             total_time = time.time() - start_time
-            logging.debug(f"get_response completed in {total_time:.2f} seconds")
+            logger.debug(f"get_response completed in {total_time:.2f} seconds")
 
+    @_obey_passed_token
     def get_response_stream(
         self,
         prompt: Union[str, List[Dict]],
@@ -4618,6 +5834,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Extract the optional cancel token before building completion params
         # so it is forwarded to the tool batch executor (not leaked to litellm).
         cancel_token = kwargs.pop("cancel_token", None)
+        tool_turns = kwargs.pop("_tool_turns", None)
+        skipped_ids = set()
+        steering_drain = kwargs.pop("steering_drain", None)
+        max_iterations = kwargs.pop("max_iterations", getattr(self, "max_iter", 20))
+        self._last_stop_reason = "completed"  # not the previous turn's
 
         def _stream_is_cancelled() -> bool:
             return cancel_token is not None and getattr(
@@ -4626,20 +5847,31 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         def _stream_cancel_reason() -> str:
             return getattr(cancel_token, "reason", None) or "user"
 
+        def _answer_at_cap(results):
+            if _stream_is_cancelled():
+                return f"Task interrupted: {_stream_cancel_reason()}"
+            try:
+                answer, _ = self._answer_after_tool_limit(
+                    messages, max_tool_calls_per_turn, results, temperature, formatted_tools,
+                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
+            except _AgentRequestCancelled as cancelled:
+                return f"Task interrupted: {cancelled}"
+            self._last_stop_reason = "max_steps"
+            return answer
+
         try:
             import litellm
             
+            formatted_tools = self._format_tools_for_litellm(tools)
             # Build messages using existing logic
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
-            
-            # Format tools for litellm
-            formatted_tools = self._format_tools_for_litellm(tools)
             
             # Determine if we should use streaming based on tool support
             use_streaming = True
@@ -4647,14 +5879,46 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Provider doesn't support streaming with tools, fall back to non-streaming
                 use_streaming = False
                 
+            inject_steering(messages, steering_drain)
+            self._notify_llm_start(agent_name)
             if use_streaming:
                 # Real-time streaming approach with tool call support
+                stream_committed = False
+
+                def _commit_stream():
+                    nonlocal stream_committed
+                    stream_committed = True
+
                 try:
                     tool_calls = []
                     response_text = ""
                     ollama_tool_result_mapping: Dict[str, Any] = {}
                     consecutive_errors = 0
                     max_consecutive_errors = 3  # Fallback to non-streaming after 3 consecutive errors
+
+                    # Responses API models stream over the Responses API, as
+                    # get_response() does (F-05). Tool turns keep the Chat
+                    # Completions stream below, which runs the tool loop.
+                    if self._should_use_responses_api(kwargs) and not formatted_tools:
+                        responses_params = self._build_responses_params(
+                            messages=messages,
+                            temperature=temperature,
+                            output_json=output_json,
+                            output_pydantic=output_pydantic,
+                            **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'},
+                        )
+                        try:
+                            _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
+                                responses_params, verbose=verbose, on_text_delta=_commit_stream)
+                        except _ResponsesEndpointMissing:
+                            pass  # no text was sent: use the Chat Completions stream below
+                        else:
+                            if _responses_final is not None:
+                                self._track_token_usage(_responses_final, self.model)
+                            if _responses_text and _responses_text.strip():
+                                _get_display_functions()['execute_sync_callback'](
+                                    'llm_content', content=_responses_text.strip(), agent_name=agent_name)
+                            return
                     
                     stream_iterator = self._completion_with_retry(
                         **self._build_completion_params(
@@ -4682,6 +5946,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     
                                     # Yield content chunks in real-time as they arrive
                                     if delta.content:
+                                        _commit_stream()
                                         yield delta.content
                                 
                                 # Reset consecutive error counter only after successful chunk processing
@@ -4692,25 +5957,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 
                                 # Log the specific error for debugging
                                 if verbose:
-                                    logging.warning(f"Chunk processing error ({consecutive_errors}/{max_consecutive_errors}): {chunk_error}")
+                                    logger.warning(f"Chunk processing error ({consecutive_errors}/{max_consecutive_errors}): {chunk_error}")
                                 
                                 # Check if this error is recoverable using our helper method
                                 if self._is_streaming_error_recoverable(chunk_error):
                                     if verbose:
-                                        logging.warning("Recoverable streaming error detected, skipping malformed chunk and continuing")
+                                        logger.warning("Recoverable streaming error detected, skipping malformed chunk and continuing")
                                     
                                     # Skip this malformed chunk and continue if we haven't hit the limit
                                     if consecutive_errors < max_consecutive_errors:
                                         continue
                                     else:
                                         # Too many recoverable errors, fallback to non-streaming
-                                        logging.warning(f"Too many consecutive streaming errors ({consecutive_errors}), falling back to non-streaming mode")
+                                        logger.warning(f"Too many consecutive streaming errors ({consecutive_errors}), falling back to non-streaming mode")
                                         raise Exception(f"Streaming failed with {consecutive_errors} consecutive errors") from chunk_error
                                 else:
                                     # For non-recoverable errors, re-raise immediately
-                                    logging.error(f"Non-recoverable streaming error: {chunk_error}")
+                                    logger.error(f"Non-recoverable streaming error: {chunk_error}")
                                     raise chunk_error
                     
+                    except _AgentRequestCancelled:
+                        raise
                     except Exception as iterator_error:
                         # Handle errors that occur during stream iteration itself (e.g., JSON parsing in LiteLLM)
                         error_msg = str(iterator_error).lower()
@@ -4718,15 +5985,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Check if this is a recoverable streaming error (including JSON parsing errors)
                         if self._is_streaming_error_recoverable(iterator_error):
                             if verbose:
-                                logging.warning(f"Stream iterator error detected (recoverable): {iterator_error}")
-                                logging.warning("Falling back to non-streaming mode due to stream iteration failure")
+                                logger.warning(f"Stream iterator error detected (recoverable): {iterator_error}")
+                                logger.warning("Falling back to non-streaming mode due to stream iteration failure")
                             
                             # Force fallback to non-streaming for iterator-level errors
                             raise Exception("Stream iteration failed with recoverable error, falling back to non-streaming") from iterator_error
                         else:
                             # For non-recoverable errors, re-raise immediately
-                            logging.error(f"Non-recoverable stream iterator error: {iterator_error}")
+                            logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
                             raise iterator_error
+                    finally:
+                        self._close_sync_stream(stream_iterator)
                     
                     # Emit intermediate LLM narrative for display
                     # (parity with non-streaming path above)
@@ -4739,14 +6008,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
-                        if len(tool_calls) > max_tool_calls_per_turn:
-                            logging.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
-                            error_message = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
-                            yield error_message
+                        if max_tool_calls_per_turn <= 0:
+                            logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
+                            yield _answer_at_cap([])
                             return
+                        tool_calls, _ = split_at_tool_limit(tool_calls, max_tool_calls_per_turn, 0)
                         
                         # Add assistant message with tool calls to conversation
+                        round_start = len(messages)
                         if self._is_ollama_provider():
                             messages.append({
                                 "role": "assistant",
@@ -4769,6 +6040,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         for tool_call in tool_calls:
                             function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
                             if self._tool_arguments_parse_failed(arguments):
+                                skipped_ids.add(tool_call_id)
                                 # Do NOT dispatch with {}: surface a retryable error.
                                 parse_error_messages.append(
                                     self._tool_parse_error_message(function_name, tool_call_id)
@@ -4803,6 +6075,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # here; use a distinct alias.
                         from time import perf_counter as _perf_counter
                         _batch_started = _perf_counter()
+                        if tool_calls_batch:
+                            _commit_stream()
                         if is_ollama and not parallel_tool_calls:
                             # Ollama models commonly emit a later call whose
                             # argument is the name of an earlier call. Execute
@@ -4853,57 +6127,49 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
                         _batch_elapsed = _perf_counter() - _batch_started
                         
+                        _deferred_media_followups: List[Dict[str, Any]] = []
                         for tool_result in tool_results:
                             # Register any deferred handle so its eventual
                             # background result is re-injected, not lost.
-                            self._register_deferred_if_any(tool_result)
+                            self._track_tool_result(skipped_ids, tool_result)
                             # Fire the 'tool_call' display callback exactly as
                             # the non-streaming loop does, so streaming UIs
-                            # see tool activity (Issue #4716). Best-effort: a
-                            # callback error must never break the stream.
-                            try:
-                                if tool_result.result is None:
-                                    _result_str = None
-                                else:
-                                    try:
-                                        _result_str = json.dumps(tool_result.result)
-                                    except (TypeError, ValueError):
-                                        _result_str = str(tool_result.result)
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {tool_result.function_name}",
-                                    tool_name=tool_result.function_name,
-                                    tool_input=tool_result.arguments,
-                                    tool_output=_result_str[:200] if _result_str else None,
-                                    # Only the batch is timed; per-tool timing
-                                    # is not available from the executor.
-                                    elapsed_time=_batch_elapsed if len(tool_results) == 1 else None,
-                                    success=tool_result.error is None,
-                                )
-                            except Exception as _cb_error:
-                                logging.debug(f"tool_call callback failed for '{tool_result.function_name}': {_cb_error}")
-                            if tool_result.error is None:
-                                # Successful execution
-                                tool_message = self._create_tool_message(
-                                    tool_result.function_name, 
-                                    tool_result.result, 
-                                    tool_result.tool_call_id, 
-                                    tool_result.is_ollama
-                                )
+                            # see tool activity (Issue #4716).
+                            notify_tool_call(
+                                tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
+                                success=tool_result.error is None,
+                                # Only the batch is timed; per-tool timing
+                                # is not available from the executor.
+                                elapsed_time=_batch_elapsed if len(tool_results) == 1 else None,
+                            )
+                            if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                messages,
+                                tool_result.result,
+                                tool_result.tool_call_id,
+                                function_name=tool_result.function_name,
+                                deferred_followups=_deferred_media_followups,
+                            ):
+                                # Multimodal result (image/file) emitted as model-visible parts
+                                pass
                             else:
-                                # Error during execution (already logged by executor)
                                 tool_message = self._create_tool_message(
                                     tool_result.function_name,
-                                    tool_result.result,  # Contains error message
+                                    tool_result.result,
                                     tool_result.tool_call_id,
-                                    tool_result.is_ollama
+                                    tool_result.is_ollama,
                                 )
-                            messages.append(tool_message)
+                                messages.append(tool_message)
 
                         # Report any unparseable tool-call arguments so the
                         # model can re-emit them (never dispatched with {}).
                         for _err_msg in parse_error_messages:
                             messages.append(_err_msg)
+
+                        # Flush deferred media follow-ups after all tool replies
+                        # for this turn have been appended (provider contract).
+                        if _deferred_media_followups:
+                            messages.extend(_deferred_media_followups)
+                        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                         # A cancellation may arrive while the tool batch is
                         # running.  The executor returns promptly with
@@ -4912,7 +6178,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # stopped (Issue #5073).
                         if _stream_is_cancelled():
                             reason = _stream_cancel_reason()
-                            logging.debug(
+                            logger.debug(
                                 "Streaming LLM cancelled before follow-up: %s",
                                 reason,
                             )
@@ -4925,45 +6191,258 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # message plus one tool reply per call).
                         messages = self._manage_context_in_loop(messages)
 
-                        # Continue conversation after tool execution - get follow-up response
+                        # Continue conversation after tool execution. The model
+                        # may answer the follow-up with *another* tool call (any
+                        # multi-step task): the previous single-shot follow-up
+                        # only read `content`, so that second call was silently
+                        # dropped, nothing was executed, and nothing was yielded.
+                        # Loop the follow-up, executing any further tool calls,
+                        # until the model returns plain content -- matching the
+                        # sync/async non-streaming loops. The follow-up stays
+                        # non-streaming so the assembled tool_calls are read
+                        # directly off the completed message.
                         try:
-                            follow_up_response = self._completion_with_retry(
-                                **self._build_completion_params(
-                                    messages=messages,
-                                    tools=formatted_tools,
-                                    temperature=temperature,
-                                    stream=False,
-                                    **kwargs
+                            follow_up_iterations = 0
+                            # The guardrail must bound the *total* tools executed
+                            # across every follow-up batch, not each batch alone;
+                            # otherwise several sub-limit batches together run more
+                            # (repeated side-effecting) calls than configured. Seed
+                            # with the first streamed batch already executed above.
+                            total_tool_calls_executed = len(tool_calls)
+                            while True:
+                                follow_up_iterations += 1
+                                if _stream_is_cancelled():
+                                    yield f"Task interrupted: {_stream_cancel_reason()}"
+                                    return
+                                inject_steering(messages, steering_drain)
+                                # The streamed request already ran one round.
+                                if follow_up_iterations >= max_iterations:
+                                    logger.warning(
+                                        f"Tool round limit reached ({max_iterations}) on the streaming path.")
+                                    self._last_stop_reason = "max_steps"
+                                    yield self._finalise_on_limit(
+                                        messages, "", temperature=temperature, agent_name=agent_name, **kwargs)
+                                    break
+                                self._notify_llm_start(agent_name)
+
+                                follow_up_response = self._completion_with_retry(
+                                    **self._build_completion_params(
+                                        messages=messages,
+                                        tools=formatted_tools,
+                                        temperature=temperature,
+                                        stream=False,
+                                        **kwargs
+                                    )
                                 )
-                            )
-                            
-                            if follow_up_response and follow_up_response.choices:
-                                follow_up_content = follow_up_response.choices[0].message.content
-                                if follow_up_content:
-                                    # Yield the follow-up response after tool execution
-                                    yield follow_up_content
+
+                                if not (follow_up_response and follow_up_response.choices):
+                                    raise LLMResponseError("The model server returned no choices.")
+                                follow_message = follow_up_response.choices[0].message
+                                follow_content = getattr(follow_message, "content", None)
+                                follow_tool_calls = getattr(follow_message, "tool_calls", None)
+
+                                # Terminal turn: no further tool calls. Yield the
+                                # final answer and stop.
+                                if not (follow_tool_calls and execute_tool_fn):
+                                    if follow_content:
+                                        yield follow_content
+                                    break
+
+                                if total_tool_calls_executed >= max_tool_calls_per_turn:
+                                    logger.warning(
+                                        f"Tool call limit reached ({max_tool_calls_per_turn}). "
+                                        "Stopping to prevent infinite loop.")
+                                    if follow_content:
+                                        yield follow_content
+                                    yield _answer_at_cap([result.result for result in tool_results])
+                                    break
+                                follow_tool_calls, _ = split_at_tool_limit(
+                                    follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
+                                total_tool_calls_executed += len(follow_tool_calls)
+
+                                # Any prose emitted alongside the calls is part
+                                # of the answer.
+                                if follow_content:
+                                    yield follow_content
+
+                                # Record the assistant turn, then execute the new
+                                # tool calls with the same executor path as the
+                                # first turn.
+                                round_start = len(messages)
+                                if is_ollama:
+                                    messages.append({"role": "assistant", "content": follow_content or ""})
+                                else:
+                                    messages.append({
+                                        "role": "assistant",
+                                        "content": follow_content or "",
+                                        "tool_calls": self._serialize_tool_calls(follow_tool_calls),
+                                    })
+
+                                follow_batch = []
+                                follow_parse_errors = []
+                                for tool_call in follow_tool_calls:
+                                    function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
+                                    if self._tool_arguments_parse_failed(arguments):
+                                        skipped_ids.add(tool_call_id)
+                                        follow_parse_errors.append(
+                                            self._tool_parse_error_message(function_name, tool_call_id))
+                                        continue
+                                    if is_ollama:
+                                        arguments = self._resolve_ollama_chained_args(
+                                            arguments, ollama_tool_result_mapping, function_name, tools)
+                                    if is_ollama and tools:
+                                        arguments = self._validate_and_filter_ollama_arguments(
+                                            function_name, arguments, tools)
+                                    follow_batch.append(ToolCall(
+                                        function_name=function_name,
+                                        arguments=arguments,
+                                        tool_call_id=tool_call_id,
+                                        is_ollama=is_ollama,
+                                        iteration_index=0,
+                                    ))
+
+                                _follow_deferred_media: List[Dict[str, Any]] = []
+                                _batch_started = _perf_counter()
+                                if is_ollama and not parallel_tool_calls:
+                                    # Mirror the first streamed batch: an Ollama
+                                    # follow-up batch can also contain a call whose
+                                    # argument names an earlier call in the *same*
+                                    # batch. Execute one at a time so each result is
+                                    # recorded before the next call's args are
+                                    # resolved; otherwise the dependent call runs
+                                    # with an unresolved placeholder.
+                                    follow_results = []
+                                    for _tool_call in follow_batch:
+                                        _tool_call.arguments = self._resolve_ollama_chained_args(
+                                            _tool_call.arguments, ollama_tool_result_mapping,
+                                            _tool_call.function_name, tools,
+                                        )
+                                        _tool_call.arguments = self._filter_ollama_dispatch_arguments(
+                                            _tool_call.function_name,
+                                            _tool_call.arguments,
+                                            tools,
+                                        )
+                                        _result = executor.execute_batch(
+                                            [_tool_call], execute_tool_fn,
+                                            timeout_ms=self.tool_timeout_ms,
+                                            cancel_token=cancel_token,
+                                        )
+                                        follow_results.extend(_result)
+                                        if _result and _result[0].error is None:
+                                            self._record_ollama_tool_result(
+                                                ollama_tool_result_mapping,
+                                                _tool_call.function_name,
+                                                _result[0].result,
+                                            )
+                                    for tool_result in follow_results:
+                                        self._track_tool_result(skipped_ids, tool_result)
+                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                            messages,
+                                            tool_result.result,
+                                            tool_result.tool_call_id,
+                                            function_name=tool_result.function_name,
+                                            deferred_followups=_follow_deferred_media,
+                                        ):
+                                            pass
+                                        else:
+                                            messages.append(self._create_tool_message(
+                                                tool_result.function_name,
+                                                tool_result.result,
+                                                tool_result.tool_call_id,
+                                                tool_result.is_ollama,
+                                            ))
+                                else:
+                                    follow_results = executor.execute_batch(
+                                        follow_batch, execute_tool_fn,
+                                        timeout_ms=self.tool_timeout_ms,
+                                        cancel_token=cancel_token,
+                                    )
+                                    for tool_result in follow_results:
+                                        self._track_tool_result(skipped_ids, tool_result)
+                                        if is_ollama and tool_result.error is None:
+                                            self._record_ollama_tool_result(
+                                                ollama_tool_result_mapping,
+                                                tool_result.function_name,
+                                                tool_result.result,
+                                            )
+                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                            messages,
+                                            tool_result.result,
+                                            tool_result.tool_call_id,
+                                            function_name=tool_result.function_name,
+                                            deferred_followups=_follow_deferred_media,
+                                        ):
+                                            pass
+                                        else:
+                                            messages.append(self._create_tool_message(
+                                                tool_result.function_name,
+                                                tool_result.result,
+                                                tool_result.tool_call_id,
+                                                tool_result.is_ollama,
+                                            ))
+                                _batch_elapsed = _perf_counter() - _batch_started
+                                for tool_result in follow_results:
+                                    notify_tool_call(
+                                        tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
+                                        success=tool_result.error is None,
+                                        elapsed_time=_batch_elapsed if len(follow_results) == 1 else None,
+                                    )
+                                tool_results.extend(follow_results)
+                                for _err_msg in follow_parse_errors:
+                                    messages.append(_err_msg)
+                                if _follow_deferred_media:
+                                    messages.extend(_follow_deferred_media)
+                                _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
+
+                                messages = self._manage_context_in_loop(messages)
+                        except (BudgetExceededError, _AgentRequestCancelled):
+                            raise
                         except Exception as e:
-                            import time
-                            error_ref = f"followup-{int(time.time() * 1000)}"
-                            logging.error(
-                                "Follow-up response failed after retries (ref=%s, model=%s): %s",
-                                error_ref, getattr(self, 'model', 'unknown'), e
+                            # Raise, as documented and as the native stream does:
+                            # error text would pass for the model's answer.
+                            _commit_stream()  # a tool turn is never replayed
+                            logger.error(
+                                "Follow-up response failed after retries (model=%s): %s",
+                                getattr(self, 'model', 'unknown'), e
                             )
-                            yield (
-                                f"\n\n[Error: Failed to generate final response after tool execution "
-                                f"(ref: {error_ref}). Please retry. If it continues, try reducing prompt size.]"
-                            )
+                            raise
                             
+                except (BudgetExceededError, _AgentRequestCancelled):
+                    raise
                 except Exception as e:
+                    if stream_committed or is_hook_failure(e) or isinstance(e, _AgentRequestCancelled):
+                        # The caller received text, a local tool may have run, a hook failed, or
+                        # the turn was cancelled.
+                        raise
                     error_msg = str(e).lower()
                     
                     # Provide more specific error messages based on the error type
                     if any(keyword in error_msg for keyword in ['json', 'expecting property name', 'parse', 'decode']):
-                        logging.warning(f"Streaming failed due to JSON parsing errors (likely malformed chunks from provider): {e}")
+                        logger.warning(f"Streaming failed due to JSON parsing errors (likely malformed chunks from provider): {e}")
                     elif 'connection' in error_msg or 'timeout' in error_msg:
-                        logging.warning(f"Streaming failed due to connection issues: {e}")
+                        logger.warning(f"Streaming failed due to connection issues: {e}")
                     else:
-                        logging.error(f"Streaming failed with unexpected error: {e}")
+                        logger.error(f"Streaming failed with unexpected error: {e}")
+
+                    # Replay-safety gate (#3860): switching response mode is still
+                    # a provider replay. The retry driver already surfaces a
+                    # post-dispatch failure (read timeout, connection reset
+                    # mid-response) on a side-effecting turn rather than replaying
+                    # it — a tool call may already have run server-side. Reissuing
+                    # the same request with stream=False here would silently bypass
+                    # that decision. The streaming path re-raises wrapping the
+                    # cause (raise Exception(...) from read_timeout), so inspect
+                    # the whole chain. Only block when the turn exposes tools; a
+                    # pure text turn (or a pre-dispatch failure) stays falling back.
+                    from .error_classifier import is_replay_unsafe_chain
+                    side_effecting = bool(formatted_tools) or execute_tool_fn is not None
+                    if side_effecting and is_replay_unsafe_chain(e):
+                        logger.warning(
+                            "Not falling back to non-streaming on a tool turn: the "
+                            "streaming failure is replay-unsafe (post-dispatch); "
+                            "surfacing the original error to avoid re-executing the turn."
+                        )
+                        raise
                     
                     # Fall back to non-streaming if streaming fails
                     use_streaming = False
@@ -4988,9 +6467,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tool_call_count = 0
                     last_tool_call_fingerprint = None
                     stall_reason = None
-                    max_fallback_iterations = kwargs.pop("max_iterations", self.max_iter)
-                    while fallback_iterations < max_fallback_iterations:
+                    tool_results = []
+                    while fallback_iterations < max_iterations:
                         fallback_iterations += 1
+                        if fallback_iterations > 1:
+                            if _stream_is_cancelled():
+                                yield f"Task interrupted: {_stream_cancel_reason()}"
+                                return
+                            inject_steering(messages, steering_drain)
+                            self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)
                         # Chaining references are scoped to one assistant turn;
                         # do not let a later turn reuse an earlier result.
@@ -5008,7 +6493,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
 
                         if not (response and response.choices):
-                            break
+                            raise LLMResponseError("The model server returned no choices.")
 
                         message = response.choices[0].message
                         content = getattr(message, "content", None)
@@ -5031,16 +6516,41 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
                         if (not content and tool_call_count
                                 and fingerprint == last_tool_call_fingerprint):
-                            logging.warning(
+                            logger.warning(
                                 "Provider repeated the same tool call with no answer at "
                                 f"fallback iteration {fallback_iterations}; finalising "
                                 "with tools disabled.")
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
+                        self._release_tool_choice(kwargs)
+
+                        # Any prose the model emitted alongside the calls is
+                        # still part of the answer -- yield it before the cap
+                        # check so it is not lost when the limit is reached.
+                        if content:
+                            yield content
+
+                        # Enforce the same per-turn guardrail the streaming and
+                        # non-streaming loops apply (before recording the assistant turn, so no
+                        # declared tool_call_id is left without a reply), so the fallback cannot run
+                        # tools past the caller's configured limit.
+                        if tool_call_count >= max_tool_calls_per_turn:
+                            logger.warning(
+                                f"Tool call limit reached ({max_tool_calls_per_turn}). "
+                                "Stopping to prevent infinite loop.")
+                            yield _answer_at_cap(tool_results)
+                            return
+                        if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
+                            remaining_calls = max_tool_calls_per_turn - tool_call_count
+                            tool_calls = tool_calls[:remaining_calls]
+                            logger.warning(
+                                f"Limiting batch to {remaining_calls} tool calls to stay "
+                                f"within limit of {max_tool_calls_per_turn}.")
 
                         # Record the assistant turn before the tool replies, so
                         # the follow-up request is a valid conversation.
+                        round_start = len(messages)
                         if is_ollama:
                             messages.append({"role": "assistant", "content": content or ""})
                         else:
@@ -5050,32 +6560,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "tool_calls": self._serialize_tool_calls(tool_calls),
                             })
 
-                        # Any prose the model emitted alongside the calls is
-                        # still part of the answer.
-                        if content:
-                            yield content
+                        def dispatch_tool(function_name, arguments, _call_id):
+                            try:
+                                return execute_tool_fn(function_name, arguments)
+                            except Exception as tool_error:  # noqa: BLE001
+                                logger.warning(f"Tool '{function_name}' failed: {tool_error}")
+                                return {"error": str(tool_error)}
 
-                        # Enforce the same per-turn guardrail the streaming and
-                        # non-streaming loops apply, so the fallback cannot run
-                        # tools past the caller's configured limit.
-                        if tool_call_count >= max_tool_calls_per_turn:
-                            logging.warning(
-                                f"Tool call limit reached ({max_tool_calls_per_turn}). "
-                                "Stopping to prevent infinite loop.")
-                            stall_reason = "tool call limit"
-                            break
-                        if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
-                            remaining_calls = max_tool_calls_per_turn - tool_call_count
-                            tool_calls = tool_calls[:remaining_calls]
-                            logging.warning(
-                                f"Limiting batch to {remaining_calls} tool calls to stay "
-                                f"within limit of {max_tool_calls_per_turn}.")
-
+                        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+                        _fallback_deferred_media: List[Dict[str, Any]] = []
                         for tool_call in tool_calls:
                             tool_call_count += 1
                             function_name, arguments, tool_call_id = (
                                 self._extract_tool_call_info(tool_call, is_ollama))
                             if self._tool_arguments_parse_failed(arguments):
+                                skipped_ids.add(tool_call_id)
                                 messages.append(
                                     self._tool_parse_error_message(function_name, tool_call_id))
                                 continue
@@ -5091,41 +6590,47 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 )
                                 arguments = self._validate_and_filter_ollama_arguments(
                                     function_name, arguments, tools)
-                            try:
-                                tool_result = execute_tool_fn(function_name, arguments)
-                            except Exception as tool_error:  # noqa: BLE001
-                                # Report the failure to the model rather than
-                                # aborting the run, matching the streaming loop.
-                                logging.warning(
-                                    f"Tool '{function_name}' failed: {tool_error}")
-                                tool_result = {"error": str(tool_error)}
+                            if tool_timeout_ms and tool_timeout_ms > 0:
+                                executed = run_single_tool_call(
+                                    ToolCall(function_name, arguments, tool_call_id, is_ollama),
+                                    dispatch_tool, timeout_ms=tool_timeout_ms,
+                                    cancel_token=cancel_token,
+                                )
+                                self._track_tool_result(skipped_ids, executed)
+                                tool_result = executed.result
+                            else:
+                                tool_result = dispatch_tool(function_name, arguments, tool_call_id)
+                                if isinstance(tool_result, DeferredToolResult) or self._failed_with_turn(tool_result):
+                                    skipped_ids.add(tool_call_id)
                             if is_ollama and _ollama_tool_result_is_successful(tool_result):
                                 self._record_ollama_tool_result(
                                     ollama_tool_result_mapping,
                                     function_name,
                                     tool_result,
                                 )
-                            try:
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {function_name}",
-                                    tool_name=function_name,
-                                    tool_input=arguments,
-                                    tool_output=str(tool_result)[:200],
-                                    success=not (isinstance(tool_result, dict)
-                                                 and 'error' in tool_result),
-                                )
-                            except Exception as cb_error:  # noqa: BLE001
-                                logging.debug(
-                                    f"tool_call callback failed for '{function_name}': {cb_error}")
-                            messages.append(self._create_tool_message(
-                                function_name, tool_result, tool_call_id, is_ollama))
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
+                            tool_results.append(tool_result)
+                            if self._try_append_multimodal_tool_result(
+                                messages,
+                                tool_result,
+                                tool_call_id,
+                                function_name=function_name,
+                                deferred_followups=_fallback_deferred_media,
+                            ):
+                                pass
+                            else:
+                                messages.append(self._create_tool_message(
+                                    function_name, tool_result, tool_call_id, is_ollama))
+                        if _fallback_deferred_media:
+                            messages.extend(_fallback_deferred_media)
+                        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
                         # Loop: ask again now the results are in the messages.
                     else:
-                        logging.warning(
-                            f"Iteration limit reached ({max_fallback_iterations}) on the "
+                        logger.warning(
+                            f"Iteration limit reached ({max_iterations}) on the "
                             "non-streaming fallback.")
                         stall_reason = "iteration limit"
+                        self._last_stop_reason = "max_steps"
 
                     # The loop ended without the provider ever writing an answer,
                     # but every tool result is in `messages`. Ask once more with
@@ -5134,9 +6639,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # get_response and get_response_async already perform -- the
                     # stream path was the only one that skipped it.
                     if stall_reason and tool_call_count:
+                        inject_steering(messages, steering_drain)
                         final_text = self._finalise_on_limit(
                             messages, "", temperature=temperature,
-                            wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT,
+                            wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
                             **kwargs)
                         if (final_text and final_text.strip()
                                 and final_text != self.STEP_LIMIT_FALLBACK_MESSAGE):
@@ -5147,18 +6653,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 f"tool call(s) on the streaming path ({stall_reason}).")
 
                 except Exception as e:
-                    logging.error(f"Non-streaming fallback failed: {e}")
+                    logger.error(f"Non-streaming fallback failed: {e}")
                     raise
                     
+        except _AgentRequestCancelled as cancelled:
+            yield f"Task interrupted: {cancelled}"
         except Exception as e:
-            logging.error(f"Error in get_response_stream: {e}")
+            logger.error(f"Error in get_response_stream: {e}")
             raise
 
-    def _is_gemini_model(self) -> bool:
+    def _is_gemini_model(self, model: Optional[str] = None) -> bool:
         """Check if the model is a Gemini model."""
-        if not self.model:
+        model = self.model if model is None else model
+        if not model:
             return False
-        return any(prefix in self.model.lower() for prefix in ['gemini', 'gemini/', 'google/gemini'])
+        return any(prefix in model.lower() for prefix in ['gemini', 'gemini/', 'google/gemini'])
     
     def _is_anthropic_model(self) -> bool:
         """Check if the model is an Anthropic Claude model."""
@@ -5168,6 +6677,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     
     def _is_streaming_error_recoverable(self, error: Exception) -> bool:
         """Check if a streaming error is recoverable (e.g., malformed chunk vs connection error)."""
+        if is_hook_failure(error):
+            return False
         error_msg = str(error).lower()
         
         # JSON parsing errors are often recoverable (skip malformed chunk and continue)
@@ -5183,6 +6694,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Other errors are generally not recoverable
         return False
 
+    @_request_stop_reason
     async def get_response_async(
         self,
         prompt: Union[str, List[Dict]],
@@ -5212,12 +6724,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         **kwargs
     ) -> Union[str, tuple[str, TokenUsage]]:
         """Async version of get_response with identical functionality."""
+        dispatch_async = _dispatch_async_tool
+        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+        skipped_ids = set()
+        if tool_timeout_ms and tool_timeout_ms > 0:
+            dispatch_async = partial(dispatch_async, timeout_ms=tool_timeout_ms, skipped_ids=skipped_ids)
+
+        async def _dispatch_tool(fn, args, tc_id, iteration_index):
+            # Judged as each tool ends: a parallel sibling may outlast the turn.
+            return self._unwrap_deferred_result(skipped_ids, await dispatch_async(
+                execute_tool_fn, fn, args, tc_id, iteration_index), fn, tc_id)
+
         # G2: Cooperative cancellation - honour InterruptController between tool iterations
         # so /stop (and cancellation generally) halts mid-flight runs on every provider.
         cancel_token = kwargs.pop("cancel_token", None)
         # Mid-run steering: optional callable() -> list[str] draining pending
         # steering notes so they can be injected as user messages between iterations.
         steering_drain = kwargs.pop("steering_drain", None)
+        # Bounded auto-continuation on output-token truncation (True/False/int cap).
+        output_continuation = kwargs.pop("output_continuation", True)
 
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
@@ -5226,14 +6751,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return getattr(cancel_token, "reason", None) or "user"
 
         def _inject_steering(msgs) -> None:
-            if steering_drain is None:
-                return
-            try:
-                for note in (steering_drain() or []):
-                    if note:
-                        msgs.append({"role": "user", "content": f"[steering] {note}"})
-            except Exception as _steer_err:
-                logging.debug(f"Steering drain failed (ignored): {_steer_err}")
+            inject_steering(msgs, steering_drain)
 
         async def _dispatch_tool_batch(dispatch_specs, iteration_index):
             """Run a batch of (function_name, arguments, tool_call_id) dispatches.
@@ -5245,29 +6763,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             order so the existing message-building loop stays unchanged.
             """
             if parallel_tool_calls and len(dispatch_specs) > 1:
+                from ..agent.turn_lock import awaited
                 # return_exceptions=True so a single failing tool does not cancel
                 # its still-in-flight siblings and orphan their coroutines (the
                 # exact leak class this PR fixes). We then re-raise the first
                 # error after every sibling has settled, preserving the
                 # sequential path's fail-fast propagation semantics.
-                gathered = await asyncio.gather(*(
-                    _dispatch_async_tool(execute_tool_fn, fn, args, tc_id, iteration_index)
-                    for (fn, args, tc_id) in dispatch_specs
+                results = await asyncio.gather(*(
+                    awaited(_dispatch_tool(*spec, iteration_index), batch=True) for spec in dispatch_specs
                 ), return_exceptions=True)
-                for item in gathered:
+                for item in results:
                     if isinstance(item, BaseException):
                         raise item
-                return gathered
-            results = []
-            for (fn, args, tc_id) in dispatch_specs:
-                results.append(await _dispatch_async_tool(
-                    execute_tool_fn, fn, args, tc_id, iteration_index
-                ))
-            return results
+                return results
+            return [await _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs]
 
         try:
             import litellm
-            logging.debug(f"Getting async response from {self.model}")
+            logger.debug(f"Getting async response from {self.model}")
             # Log all self values when in debug mode (skip building dicts otherwise)
             if self._should_log_config(self.verbose):
                 self._log_llm_config(
@@ -5321,22 +6834,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             reasoning_steps = kwargs.pop('reasoning_steps', self.reasoning_steps)
             litellm.set_verbose = False
 
+            formatted_tools = self._format_tools_for_litellm(tools)
             # Build messages list using shared helper
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
 
             start_time = time.time()
             reflection_count = 0
             callback_executed = False  # Track if callback has been executed for this interaction
             interaction_displayed = False  # Track if interaction has been displayed
-
-            # Format tools for LiteLLM using the shared helper
-            formatted_tools = self._format_tools_for_litellm(tools)
 
             # Initialize variables for iteration loop
             max_iterations = kwargs.pop("max_iterations", self.max_iter)
@@ -5346,8 +6858,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Track the final raw LLM response so return_token_usage can extract
             # usage, mirroring the sync get_response path.
             _final_llm_response = None
+            tool_turns = [] if _captured_tool_turns.get() is not None else None
 
             def _prepare_return_value(text: str) -> Union[str, tuple]:
+                _bind_tool_turns(text, tool_turns)
                 if not return_token_usage:
                     return text
                 token_usage = (
@@ -5361,13 +6875,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             accumulated_tool_results = []  # Store all tool results across iterations
             # Structured stop reason (unified with the OpenAI-native path).
             self._last_stop_reason = "completed"
+            from ._continuation import OutputContinuation, is_structured
+            # Schema-enforced output cannot be continued as a text suffix.
+            _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
+                # Continue only when *this* response hit the length limit, not on a
+                # sticky truncation left by an earlier (e.g. repaired) tool call.
+                _stop_before = self._last_stop_reason
                 # G2: Check for cancellation at the top of each tool iteration so a
                 # /stop request promptly halts a mid-flight run on every provider.
                 if _is_cancelled():
                     reason = _cancel_reason()
-                    logging.debug(f"Async LLM tool loop cancelled: {reason}")
+                    logger.debug(f"Async LLM tool loop cancelled: {reason}")
                     return _prepare_return_value(f"Task interrupted: {reason}")
                 # G2: Mid-run steering - drain any pending steering notes and inject
                 # them as user messages so the model sees them on its next step.
@@ -5375,6 +6896,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # In-loop context management: clear re-fetchable tool results at a
                 # low threshold, summarise at a higher one. No-op below threshold.
                 messages = self._manage_context_in_loop(messages)
+                self._notify_llm_start(agent_name)
                 response_text = ""
                 reasoning_content = None
                 tool_calls = []
@@ -5383,7 +6905,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ollama_tool_result_mapping: Dict[str, Any] = {}
                 
                 # ── Responses API path (async) ──────────────────────────
-                if self._supports_responses_api():
+                if not responses_missing and self._should_use_responses_api(kwargs):
+                    if iteration_count > 0 and self._last_stop_reason == "refused":
+                        self._last_stop_reason = "completed"
                     responses_params = self._build_responses_params(
                         messages=messages,
                         tools=formatted_tools,
@@ -5394,21 +6918,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     current_time = time.time()
 
-                    if stream:
-                        response_text, tool_calls, stream_response = await self._stream_responses_api_async(
-                            responses_params,
-                            stream_callback=kwargs.get('stream_callback'),
-                            emit_events=kwargs.get('emit_events', False),
-                        )
-                        # Streamed calls still incur real token cost; track
-                        # usage from the final response.completed event.
-                        if stream_response is not None:
-                            self._track_token_usage(stream_response, self.model)
-                            _final_llm_response = stream_response
-                    else:
-                        resp = await self._call_responses_api_async(**responses_params)
-                        response_text, tool_calls, _reasoning = self._extract_from_responses_output(resp)
-                        _final_llm_response = resp
+                    try:
+                        if stream:
+                            response_text, tool_calls, stream_response = await self._stream_responses_api_async(
+                                responses_params,
+                                stream_callback=kwargs.get('stream_callback'),
+                                emit_events=kwargs.get('emit_events', False),
+                            )
+                            # Streamed calls still incur real token cost; track
+                            # usage from the final response.completed event.
+                            if stream_response is not None:
+                                self._track_token_usage(stream_response, self.model)
+                                _final_llm_response = stream_response
+                        else:
+                            resp = await self._call_responses_api_async(**responses_params)
+                            response_text, tool_calls, _reasoning = self._extract_from_responses_output(resp)
+                            _final_llm_response = resp
+                    except _ResponsesEndpointMissing:
+                        responses_missing = True  # repeat this step on Chat Completions
+                        continue
 
                     # Build Chat-Completions-compatible final_response
                     final_response = {
@@ -5444,12 +6972,35 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # ── Handle tool calls ────────────────────────────
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
                             reason = _cancel_reason()
-                            logging.debug(f"Async LLM tool loop cancelled before tool dispatch: {reason}")
+                            logger.debug(f"Async LLM tool loop cancelled before tool dispatch: {reason}")
                             return _prepare_return_value(f"Task interrupted: {reason}")
+                        # Apply the cap BEFORE recording the assistant turn so every
+                        # declared tool_call_id gets exactly one tool reply.
+                        # Guardrail: Check tool call limit to prevent infinite loops
+                        # Allow execution if we haven't reached the limit yet, but limit the batch size
+                        if tool_call_count >= max_tool_calls_per_turn:
+                            logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
+                            self._last_stop_reason = "max_steps"
+                            if not (final_response_text and final_response_text.strip()):
+                                final_response_text, final_response = await self._aanswer_after_tool_limit(
+                                    messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name, responses=True)
+                                _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
+                            break
+                        elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
+                            # Limit the batch to stay within the total limit
+                            remaining_calls = max_tool_calls_per_turn - tool_call_count
+                            tool_calls = tool_calls[:remaining_calls]
+                            logger.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
+                        
+                        round_start = len(messages)
                         serializable_tool_calls = self._serialize_tool_calls(tool_calls)
                         messages.append({
                             "role": "assistant",
@@ -5457,20 +7008,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "tool_calls": serializable_tool_calls,
                         })
 
-                        # Guardrail: Check tool call limit to prevent infinite loops
-                        # Allow execution if we haven't reached the limit yet, but limit the batch size
-                        if tool_call_count >= max_tool_calls_per_turn:
-                            logging.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
-                            self._last_stop_reason = "max_steps"
-                            if not (final_response_text and final_response_text.strip()):
-                                final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
-                            break
-                        elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
-                            # Limit the batch to stay within the total limit
-                            remaining_calls = max_tool_calls_per_turn - tool_call_count
-                            tool_calls = tool_calls[:remaining_calls]
-                            logging.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
-                        
                         # Pre-resolve each tool call, then dispatch the valid ones
                         # as a batch (concurrently when parallel_tool_calls is set).
                         _parsed_calls = []
@@ -5478,10 +7015,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         for tool_call in tool_calls:
                             function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call)
                             if self._tool_arguments_parse_failed(arguments):
+                                skipped_ids.add(tool_call_id)
                                 # Do NOT dispatch with {}: surface a retryable error.
                                 messages.append(self._tool_parse_error_message(function_name, tool_call_id))
                                 continue
-                            logging.debug(f"[RESPONSES_API_ASYNC] Executing tool {function_name}")
+                            logger.debug(f"[RESPONSES_API_ASYNC] Executing tool {function_name}")
                             _parsed_calls.append((function_name, arguments, tool_call_id))
                             _dispatch_specs.append((function_name, arguments, tool_call_id))
                         _batch_results = await _dispatch_tool_batch(_dispatch_specs, iteration_count)
@@ -5492,16 +7030,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
                             # Append tool result
                             messages.append(self._create_tool_message(
                                 function_name, tool_result, tool_call_id, is_ollama=False))
+                        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = await self._finalise_on_limit_async(
-                                messages, response_text, temperature=temperature,
+                                messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                             )
                             break
@@ -5509,6 +7050,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         iteration_count += 1
                         continue
                     else:
+                        if _continuation.take(messages, response_text, self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated"):
+                            self._last_stop_reason = "completed"
+                            response_text = ""
+                            continue
+                        response_text = _continuation.stitch(response_text)
                         final_response_text = response_text.strip() if response_text else ""
                         break
 
@@ -5587,6 +7133,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     **kwargs
                                 )
                             ):
+                                self._record_stream_finish(chunk)
                                 if chunk and chunk.choices and chunk.choices[0].delta:
                                     delta = chunk.choices[0].delta
                                     response_text, tool_calls = self._process_stream_delta(
@@ -5609,6 +7156,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     **kwargs
                                 )
                             ):
+                                self._record_stream_finish(chunk)
                                 if chunk and chunk.choices and chunk.choices[0].delta:
                                     delta = chunk.choices[0].delta
                                     if delta.content:
@@ -5618,7 +7166,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if formatted_tools and self._supports_streaming_tools():
                                         tool_calls = self._process_tool_calls_from_stream(delta, tool_calls)
                         
-                        response_text = response_text.strip() if response_text else ""
+                        # Keep whitespace at a continuation seam; the stitched answer is stripped later.
+                        if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
+                            response_text = response_text.strip() if response_text else ""
                         
                         # We already have tool_calls from streaming if supported
                         # No need for a second API call!
@@ -5652,13 +7202,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text, formatted_tools)
                             if recovered:
                                 tool_calls = recovered
-                                logging.debug(
+                                logger.debug(
                                     f"Recovered tool calls from response text: {tool_calls}")
                         
                         # Debug logging for Gemini responses
                         if self._is_gemini_model():
-                            logging.debug(f"Gemini response content: {response_content} -> {response_text}")
-                            logging.debug(f"Gemini tool calls: {tool_calls}")
+                            logger.debug(f"Gemini response content: {response_content} -> {response_text}")
+                            logger.debug(f"Gemini tool calls: {tool_calls}")
                         
                         if verbose and not interaction_displayed:
                             # Display the complete response at once
@@ -5686,7 +7236,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # moment the agent was awaited.
                     _force = self._force_tool_usage_message(response_text, tool_calls, formatted_tools, iteration_count)
                     if _force is not None:
-                        logging.debug(f"[OLLAMA_RELIABILITY] Force tool usage triggered (async). Adding prompt for tools: {self._get_tool_names_for_prompt(formatted_tools)}")
+                        logger.debug(f"[OLLAMA_RELIABILITY] Force tool usage triggered (async). Adding prompt for tools: {self._get_tool_names_for_prompt(formatted_tools)}")
                         messages.append({
                             "role": "user",
                             "content": _force
@@ -5696,7 +7246,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     _repair = self._tool_repair_message(tool_calls, formatted_tools)
                     if _repair is not None:
-                        logging.debug(f"[OLLAMA_RELIABILITY] Tool call repair attempt (async) {self._current_repair_count}/{self.max_tool_repairs}")
+                        logger.debug(f"[OLLAMA_RELIABILITY] Tool call repair attempt (async) {self._current_repair_count}/{self.max_tool_repairs}")
                         messages.append({
                             "role": "user",
                             "content": _repair
@@ -5706,24 +7256,38 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         continue
                     self._current_repair_count = 0
 
-                # For Ollama, if response is empty but we have tools, prompt for tool usage
-                if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                    messages.append({
-                        "role": "user",
-                        "content": self.OLLAMA_TOOL_USAGE_PROMPT
-                    })
-                    iteration_count += 1
-                    continue
-                
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
+                    self._release_tool_choice(kwargs)
                     # G2: Second cancel check immediately before dispatching
                     # tools so a /stop mid-iteration skips running them.
                     if _is_cancelled():
                         reason = _cancel_reason()
-                        logging.debug(f"Async LLM tool loop cancelled before tool dispatch: {reason}")
+                        logger.debug(f"Async LLM tool loop cancelled before tool dispatch: {reason}")
                         return _prepare_return_value(f"Task interrupted: {reason}")
+                    # Apply the cap BEFORE recording the assistant turn so every
+                    # declared tool_call_id gets exactly one tool reply.
+                    # Guardrail: Check tool call limit to prevent infinite loops
+                    # Allow execution if we haven't reached the limit yet, but limit the batch size
+                    if tool_call_count >= max_tool_calls_per_turn:
+                        logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
+                        self._last_stop_reason = "max_steps"
+                        if not (final_response_text and final_response_text.strip()):
+                            final_response_text, final_response = await self._aanswer_after_tool_limit(
+                                messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
+                            _final_llm_response = final_response or _final_llm_response
+                            self._emit_tool_limit_answer(
+                                final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
+                        break
+                    elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
+                        # Limit the batch to stay within the total limit
+                        remaining_calls = max_tool_calls_per_turn - tool_call_count
+                        tool_calls = tool_calls[:remaining_calls]
+                        logger.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
+                    
                     # Convert tool_calls to a serializable format for all providers
+                    round_start = len(messages)
                     serializable_tool_calls = self._serialize_tool_calls(tool_calls)
                     # Check if it's Ollama provider
                     if self._is_ollama_provider():
@@ -5739,20 +7303,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "content": response_text,
                             "tool_calls": serializable_tool_calls
                         })
-                    
-                    # Guardrail: Check tool call limit to prevent infinite loops
-                    # Allow execution if we haven't reached the limit yet, but limit the batch size
-                    if tool_call_count >= max_tool_calls_per_turn:
-                        logging.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
-                        self._last_stop_reason = "max_steps"
-                        if not (final_response_text and final_response_text.strip()):
-                            final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
-                        break
-                    elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
-                        # Limit the batch to stay within the total limit
-                        remaining_calls = max_tool_calls_per_turn - tool_call_count
-                        tool_calls = tool_calls[:remaining_calls]
-                        logging.warning(f"Limiting batch to {remaining_calls} tool calls to stay within limit of {max_tool_calls_per_turn}.")
                     
                     tool_results = []  # Store current iteration tool results
                     # Collect media-bearing follow-up messages so they are
@@ -5771,6 +7321,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
 
                         if self._tool_arguments_parse_failed(arguments):
+                            skipped_ids.add(tool_call_id)
                             # Do NOT dispatch with {}: surface a retryable error.
                             _call_plan.append(('error', self._tool_parse_error_message(function_name, tool_call_id)))
                             continue
@@ -5800,13 +7351,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         _call_plan.append(('call', function_name, arguments, tool_call_id))
                         if is_ollama and not parallel_tool_calls:
-                            _batch_results.append(await _dispatch_async_tool(
-                                execute_tool_fn,
-                                function_name,
-                                arguments,
-                                tool_call_id,
-                                iteration_count,
-                            ))
+                            _batch_results.append(await _dispatch_tool(
+                                function_name, arguments, tool_call_id, iteration_count))
                             if _ollama_tool_result_is_successful(_batch_results[-1]):
                                 self._record_ollama_tool_result(
                                     ollama_tool_result_mapping, function_name,
@@ -5841,18 +7387,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
-                            _get_display_functions()['display_tool_call'](display_message, console=self.console)
-                        # Check if it's Ollama provider
-                        if self._is_ollama_provider():
-                            # For Ollama, use user role and format as natural language
-                            messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
-                        elif self._try_append_multimodal_tool_result(
+                            _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
+                        notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
+                        # Check for multimodal tool results FIRST (including Ollama VLMs)
+                        if self._try_append_multimodal_tool_result(
                             messages, tool_result, tool_call_id,
                             function_name=function_name,
                             deferred_followups=_deferred_media_followups,
                         ):
                             # Multimodal result (image/file) emitted as model-visible parts
                             pass
+                        elif self._is_ollama_provider():
+                            # For Ollama, use user role and format as natural language
+                            messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
                         else:
                             # For other providers, use tool role with tool_call_id
                             messages.append(self._create_tool_message(
@@ -5862,6 +7409,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # for this turn have been appended (provider contract).
                     if _deferred_media_followups:
                         messages.extend(_deferred_media_followups)
+                    _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                     # For Ollama, add explicit prompt if we need a final answer
                     if self._is_ollama_provider() and iteration_count > 0:
@@ -5871,139 +7419,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "content": self.OLLAMA_FINAL_ANSWER_PROMPT
                         })
                     
-                    # Get response after tool calls
-                    response_text = ""
-                    
-                    # If no special handling was needed
-                    if reasoning_steps:
-                        # Non-streaming call to capture reasoning
-                        resp = await self._acompletion_with_retry(
-                            **self._build_completion_params(
-                                messages=messages,
-                                temperature=temperature,
-                                stream=False,  # force non-streaming
-                                tools=formatted_tools,  # Include tools
-                                output_json=output_json,
-                                output_pydantic=output_pydantic,
-                                **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                            )
-                        )
-                        self._record_finish_reason(resp)
-                        _final_llm_response = resp
-                        reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                        response_text = resp["choices"][0]["message"]["content"]
-                        
-                        if verbose and reasoning_content and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](
-                                "Tool response reasoning:",
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
-                                markdown=markdown,
-                                generation_time=time.time() - start_time,
-                                console=self.console,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            interaction_displayed = True
-                        elif verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](
-                                "Tool response:",
-                                response_text,
-                                markdown=markdown,
-                                generation_time=time.time() - start_time,
-                                console=self.console,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            interaction_displayed = True
-                    else:
-                        # Get response after tool calls with streaming if not already handled
-                        _use_stream = stream
-                        if _use_stream and hasattr(self, '_provider_adapter') and self._provider_adapter:
-                            if not self._provider_adapter.supports_streaming():
-                                _use_stream = False
-                        if not _use_stream:
-                            resp = await self._acompletion_with_retry(
-                                **self._build_completion_params(
-                                    messages=messages,
-                                    temperature=temperature,
-                                    stream=False,
-                                    tools=formatted_tools,
-                                    output_json=output_json,
-                                    output_pydantic=output_pydantic,
-                                    **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                                )
-                            )
-                            self._record_finish_reason(resp)
-                            _final_llm_response = resp
-                            response_text = resp["choices"][0]["message"].get("content") or ""
-                            # If the response also contains new tool_calls, treat this as a
-                            # tool-calling round rather than a final answer (Anthropic pattern)
-                            _next_tool_calls = resp["choices"][0]["message"].get("tool_calls") or []
-                            if _next_tool_calls:
-                                tool_calls = _next_tool_calls
-                        elif verbose:
-                            async for chunk in await self._acompletion_with_retry(
-                                **self._build_completion_params(
-                                    messages=messages,
-                                    temperature=temperature,
-                                    stream=_use_stream,
-                                    tools=formatted_tools,
-                                    output_json=output_json,
-                                    output_pydantic=output_pydantic,
-                                    **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                                )
-                            ):
-                                if chunk and chunk.choices and chunk.choices[0].delta.content:
-                                    content = chunk.choices[0].delta.content
-                                    response_text += content
-                                    print("\033[K", end="\r")
-                                    print(f"Reflecting... {time.time() - start_time:.1f}s", end="\r")
-                        else:
-                            response_text = ""
-                            async for chunk in await self._acompletion_with_retry(
-                                **self._build_completion_params(
-                                    messages=messages,
-                                    temperature=temperature,
-                                    stream=_use_stream,
-                                    output_json=output_json,
-                                    output_pydantic=output_pydantic,
-                                    **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
-                                )
-                            ):
-                                if chunk and chunk.choices and chunk.choices[0].delta.content:
-                                    response_text += chunk.choices[0].delta.content
+                    # A tool may have cancelled the turn: stop before the
+                    # next model call, as the sync loop does (F-14).
+                    if _is_cancelled():
+                        reason = _cancel_reason()
+                        logger.debug(f"Async LLM tool loop cancelled after tool dispatch: {reason}")
+                        return _prepare_return_value(f"Task interrupted: {reason}")
 
-                    response_text = response_text.strip() if response_text else ""
-                    
-                    # After tool execution, update messages and continue the loop
-                    # Only append as plain assistant message if there are no new tool_calls
-                    # (if tool_calls were set, the tool execution block will format correctly)
-                    if response_text and not tool_calls:
-                        messages.append({
-                            "role": "assistant",
-                            "content": response_text
-                        })
-                    
-                    # Store reasoning content if captured
-                    if reasoning_steps and reasoning_content:
-                        stored_reasoning_content = reasoning_content
-                    
-                    # Check if the LLM provided a final answer alongside the tool calls
-                    # If response_text contains substantive content, treat it as the final answer
-                    if response_text and len(response_text.strip()) > 10 and not tool_calls:
-                        # LLM provided a final answer after tool execution with no further tool calls
-                        final_response_text = response_text.strip()
-                        break
-                    
-                    
                     # Special handling for Ollama to prevent infinite loops
                     # Only generate summary after multiple iterations to allow sequential execution
                     should_break, tool_summary_text, iteration_count = self._handle_ollama_sequential_logic(
@@ -6014,18 +7436,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Reset interaction_displayed to ensure final summary is shown
                         interaction_displayed = False
                         break
-                    
+
                     # Safety check: prevent infinite loops for any provider
                     if iteration_count + 1 >= max_iterations:
                         self._last_stop_reason = "max_steps"
+                        _inject_steering(messages)
                         final_response_text = await self._finalise_on_limit_async(
-                            messages, response_text, temperature=temperature,
+                            messages, response_text, temperature=temperature, agent_name=agent_name,
                             **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                         )
                         break
-                    
-                    # Continue the loop to check if more tools are needed
+
+                    # Continue the loop so the next iteration makes the
+                    # single post-tool model call, as the sync loop does.
                     iteration_count += 1
+                    response_text = ""
                     continue
                 else:
                     # No tool calls, we're done with this iteration
@@ -6045,6 +7470,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             interaction_displayed = False
                             break
                     
+                    if _continuation.take(messages, response_text, self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated"):
+                        self._last_stop_reason = "completed"
+                        response_text = ""
+                        continue
+                    response_text = _continuation.stitch(response_text)
                     # If we've executed tools in previous iterations, this response contains the final answer
                     if iteration_count > 0 and not final_response_text:
                         final_response_text = response_text.strip()
@@ -6055,8 +7485,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             # Handle output formatting
             if output_json or output_pydantic:
-                self.chat_history.append({"role": "user", "content": original_prompt})
-                self.chat_history.append({"role": "assistant", "content": response_text})
                 if verbose and not interaction_displayed:
                     _get_display_functions()['display_interaction'](original_prompt, response_text, markdown=markdown,
                                      generation_time=time.time() - start_time, console=self.console,
@@ -6236,6 +7664,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _prepare_return_value(response_text)
                     continue  # Now properly in a loop
             
+        except _AgentRequestCancelled as cancelled:
+            return _prepare_return_value(f"Task interrupted: {cancelled}")
         except Exception as error:
             if LLMContextLengthExceededException(str(error))._is_context_limit_error(str(error)):
                 raise LLMContextLengthExceededException(str(error))
@@ -6245,7 +7675,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Log completion time if in debug mode
         if get_logger().getEffectiveLevel() == logging.DEBUG:
             total_time = time.time() - start_time
-            logging.debug(f"get_response_async completed in {total_time:.2f} seconds")
+            logger.debug(f"get_response_async completed in {total_time:.2f} seconds")
 
     def can_use_tools(self) -> bool:
         """Check if this model can use tool functions"""
@@ -6345,6 +7775,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _track_token_usage(self, response: Any, model: str) -> Optional[TokenMetrics]:
         """Extract and track token usage from LLM response."""
+        try:
+            return self._collect_token_metrics(response, model)
+        finally:
+            # Outside the collector's error swallowing so the Agent's budget
+            # check can raise BudgetExceededError and stop the tool loop.
+            sink = _usage_sink.get()
+            if sink is not None and sink[0] is self:
+                sink[1](response, model)
+
+    def _collect_token_metrics(self, response: Any, model: str) -> Optional[TokenMetrics]:
         if not TokenMetrics or not get_token_collector:
             return None
 
@@ -6357,31 +7797,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return None
 
             def _usage_value(*names: str) -> int:
-                for name in names:
-                    if isinstance(usage, dict):
-                        value = usage.get(name)
-                    else:
-                        value = getattr(usage, name, None)
-                    if value is not None:
-                        return int(value or 0)
-                return 0
+                return usage_value(usage, *names)
 
-            def _detail_value(detail_names: tuple[str, ...], name: str) -> int:
-                for detail_name in detail_names:
-                    details = (
-                        usage.get(detail_name)
-                        if isinstance(usage, dict)
-                        else getattr(usage, detail_name, None)
-                    )
-                    if details:
-                        value = (
-                            details.get(name)
-                            if isinstance(details, dict)
-                            else getattr(details, name, None)
-                        )
-                        if value is not None:
-                            return int(value or 0)
-                return 0
+            def _detail_value(detail_names: tuple, name: str) -> int:
+                return usage_detail(usage, detail_names, name)
 
             # Extract token counts
             metrics = TokenMetrics(
@@ -6431,7 +7850,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
         except Exception as e:
             if self.verbose:
-                logging.warning(f"Failed to track token usage: {e}")
+                logger.warning(f"Failed to track token usage: {e}")
             return None
     
     def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> None:
@@ -6441,42 +7860,43 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         truncation reason (``content_filtered | refused | length_truncated``)
         when the last completion was blocked, so a blocked/refused/truncated turn
         is surfaced as an explicit terminal reason instead of a silent empty
-        ``completed``. Only updates when the reason is still ``"completed"`` so a
-        prior ``max_steps`` (sticky truncation) is never downgraded. Absent or
+        ``completed``. A known Responses incomplete reason also replaces an
+        earlier refusal delta so tool continuation cannot clear that outcome.
+        Other prior terminal reasons, including ``max_steps``, remain sticky. Absent or
         unrecognised finish reasons are a no-op — zero overhead on success.
         """
         try:
-            finish_reason = None
-            refusal = None
-            if isinstance(response, dict):
-                choices = response.get("choices") or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = choice.get("finish_reason")
-                    msg = choice.get("message") or {}
-                    if isinstance(msg, dict):
-                        refusal = msg.get("refusal")
-                    else:
-                        refusal = getattr(msg, "refusal", None)
+            choices = _field(response, "choices") or []
+            if choices:
+                choice = choices[0]
+                finish_reason = _field(choice, "finish_reason")
+                msg = _field(choice, "message")
+                refusal = _field(msg, "refusal")
+                if not refusal:
+                    # LiteLLM can keep the provider's refusal in this mapping.
+                    refusal = _field(_field(msg, "provider_specific_fields"), "refusal")
             else:
-                choices = getattr(response, "choices", None) or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = getattr(choice, "finish_reason", None)
-                    msg = getattr(choice, "message", None)
-                    refusal = getattr(msg, "refusal", None) if msg is not None else None
-            if not choices:
                 from .openai_client import OpenAIClient
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
+                refusal = OpenAIClient._extract_responses_refusal(response)
             if finish_reason is None and not refusal:
                 return
             from ..agent.run_outcome import classify_finish_reason
-            reason = classify_finish_reason(finish_reason, refusal)
-            if reason is not None and self._last_stop_reason == "completed":
+            responses_incomplete = not choices and finish_reason is not None
+            reason = classify_finish_reason(finish_reason, None if responses_incomplete else refusal)
+            if reason is not None and (
+                self._last_stop_reason == "completed"
+                or (responses_incomplete and self._last_stop_reason == "refused")
+            ):
                 self._last_stop_reason = reason
         except Exception:
             # Never let outcome classification break the response path.
             return
+
+    def _record_stream_finish(self, chunk: Any) -> None:
+        """Record a streamed chunk's ``finish_reason`` (e.g. ``length``) if present."""
+        if chunk and getattr(chunk, "choices", None) and getattr(chunk.choices[0], "finish_reason", None):
+            self._record_finish_reason(chunk)
 
     def _extract_token_usage(self, response: Union[Dict[str, Any], Any]) -> Optional[TokenUsage]:
         """Extract token usage from LiteLLM response for public API."""
@@ -6498,31 +7918,100 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # instead of prompt_tokens/completion_tokens, so accept both spellings
             # (mirroring _track_token_usage) to avoid returning zero counts.
             def _usage_value(*names: str) -> int:
-                for name in names:
-                    value = (
-                        usage.get(name)
-                        if isinstance(usage, dict)
-                        else getattr(usage, name, None)
-                    )
-                    if value is not None:
-                        return int(value or 0)
-                return 0
+                return usage_value(usage, *names)
 
             return TokenUsage(
                 prompt_tokens=_usage_value("prompt_tokens", "input_tokens"),
                 completion_tokens=_usage_value("completion_tokens", "output_tokens"),
                 total_tokens=_usage_value("total_tokens"),
-                cached_tokens=_usage_value("cached_tokens"),
-                reasoning_tokens=_usage_value("reasoning_tokens"),
+                cached_tokens=_usage_value("cached_tokens") or usage_detail(
+                    usage, ("prompt_tokens_details", "input_tokens_details"), "cached_tokens"
+                ),
+                reasoning_tokens=_usage_value("reasoning_tokens") or usage_detail(
+                    usage, ("completion_tokens_details", "output_tokens_details"), "reasoning_tokens"
+                ),
                 audio_input_tokens=_usage_value("audio_input_tokens"),
                 audio_output_tokens=_usage_value("audio_output_tokens"),
             )
                 
         except Exception as e:
             if self.verbose:
-                logging.warning(f"Failed to extract token usage: {e}")
+                logger.warning(f"Failed to extract token usage: {e}")
             return None
     
+    @staticmethod
+    def _stop_reason_context():
+        """Identify the calling thread and, when present, asyncio task."""
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        return threading.get_ident(), id(task) if task is not None else None
+
+    @contextmanager
+    def _stop_reason_scope(self):
+        """Restore an active parent's binding when a nested call returns."""
+        owner = self._stop_reason_context()
+        active = getattr(self, "_stop_reason_active_var", None)
+        if active is None:
+            active = contextvars.ContextVar("stop_reason_active", default=None)
+            self._stop_reason_active_var = active
+        nested = active.get() == owner
+        active_token = active.set(owner)
+        reason = getattr(self, "_last_stop_reason_var", None)
+        if reason is None:
+            reason = contextvars.ContextVar("last_stop_reason", default=None)
+            self._last_stop_reason_var = reason
+        reason_token = reason.set((owner, "completed"))
+        try:
+            yield
+        finally:
+            result = reason.get()
+            reason.reset(reason_token)
+            active.reset(active_token)
+            if nested:
+                self._last_stop_reason_fallback = reason.get()
+            else:
+                reason.set(result)
+                self._last_stop_reason_fallback = result
+
+    @property
+    def _last_stop_reason(self) -> str:
+        """Terminal outcome in the calling task or thread.
+
+        Concurrent request callers retain their own reason. A synchronous
+        observer after asyncio.run on the same thread reads the latest async
+        result, rather than a stale reason left in its outer context.
+        """
+        var = getattr(self, "_last_stop_reason_var", None)
+        binding = var.get() if var is not None else None
+        owner = self._stop_reason_context()
+        latest_owner, latest_reason = getattr(
+            self, "_last_stop_reason_fallback", (None, "completed")
+        )
+        if binding is None or binding[0] != owner:
+            return latest_reason
+        active = getattr(self, "_stop_reason_active_var", None)
+        if active is not None and active.get() == owner:
+            return binding[1]
+        if (
+            owner[1] is None and latest_owner is not None
+            and latest_owner[0] == owner[0] and latest_owner[1] is not None
+        ):
+            return latest_reason
+        return binding[1]
+
+    @_last_stop_reason.setter
+    def _last_stop_reason(self, reason: str) -> None:
+        """Record an outcome without changing concurrent callers' bindings."""
+        var = getattr(self, "_last_stop_reason_var", None)
+        if var is None:
+            var = contextvars.ContextVar("last_stop_reason", default=None)
+            self._last_stop_reason_var = var
+        binding = (self._stop_reason_context(), reason)
+        var.set(binding)
+        self._last_stop_reason_fallback = binding
+
     @property
     def current_agent_name(self) -> Optional[str]:
         """Task-local name of the agent currently driving this LLM.
@@ -6572,24 +8061,47 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self.current_agent_id = agent_id
 
     def __deepcopy__(self, memo):
-        """Deep-copy the LLM while giving the clone fresh attribution ContextVars.
+        """Deep-copy the LLM with fresh attribution and outcome ContextVars.
 
         ``contextvars.ContextVar`` has no ``__deepcopy__``/``__reduce__`` and is
         not copyable/pickleable, so ``Agent.__deepcopy__`` (which recursively
         copies ``_llm_instance`` per gateway channel, issue #5052) would raise
         ``TypeError: cannot pickle ContextVar``. Every other attribute is copied
         normally, brand-new ContextVars start the clone's attribution clean, and
-        thread locks on LLM subclasses (RateLimiter/FailoverManager) get fresh
-        locks so configured LLMs clone cleanly (issues #1746 / #5052 / #3933).
+        direct thread locks on LLM subclasses get fresh locks. The configured
+        built-in rate limiter remains shared so copies use the same quota.
         """
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None:
+            from .rate_limiter import RateLimiter
+
+            if type(limiter) is RateLimiter:
+                memo.setdefault(id(limiter), limiter)
+
         cls = self.__class__
         clone = cls.__new__(cls)
         memo[id(self)] = clone
         for key, value in self.__dict__.items():
+            if key == "_responses_continuation":
+                clone.__dict__[key] = None
+                continue
             if key == "_current_agent_name_var":
                 clone.__dict__[key] = contextvars.ContextVar(
-                    "current_agent_name", default=None
+                    "praison_llm_current_agent_name", default=None
                 )
+                continue
+            if key == "_last_stop_reason_var":
+                clone.__dict__[key] = contextvars.ContextVar(
+                    "last_stop_reason", default=None
+                )
+                continue
+            if key == "_stop_reason_active_var":
+                clone.__dict__[key] = contextvars.ContextVar(
+                    "stop_reason_active", default=None
+                )
+                continue
+            if key == "_last_stop_reason_fallback":
+                clone.__dict__[key] = (None, "completed")
                 continue
             if key == "_current_agent_id_var":
                 clone.__dict__[key] = contextvars.ContextVar(
@@ -6631,6 +8143,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         for _local_prefix in ("llama_cpp/", "llamacpp/"):
             if model.startswith(_local_prefix):
                 return f"openai/{model[len(_local_prefix):]}"
+        # NVIDIA NIM ids start with "nvidia/", which litellm does not know;
+        # its route is "nvidia_nim/".
+        from .model_providers import to_litellm_nvidia_nim
+        nim_model = to_litellm_nvidia_nim(model)
+        if nim_model:
+            return nim_model
         if "/" in model:
             return model
         effective_base_url = self.base_url
@@ -6639,10 +8157,53 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if creds and getattr(creds, "base_url", None):
                 effective_base_url = creds.base_url
         if not effective_base_url:
-            return model
+            # LiteLLM's OpenAI client reads the address from the environment itself, also
+            # an Ollama one. Only a name that LiteLLM cannot place needs the prefix to get there.
+            from .openai_client import _env_base_url
+            if not _env_base_url() or self._litellm_knows(model):
+                return model
+            return f"openai/{model}" if self._detect_provider() in ("openai", "ollama") else model
         if self._detect_provider() != "openai":
             return model
         return f"openai/{model}"
+
+    @staticmethod
+    def _litellm_knows(model: str) -> bool:
+        import litellm
+        try:
+            litellm.get_llm_provider(model)
+        except litellm.BadRequestError:
+            return False
+        return True
+
+    @staticmethod
+    def _crosses_nim_boundary(old_model: Any, new_model: Any) -> bool:
+        """True when a model switch moves onto or off the NVIDIA NIM route."""
+        return str(old_model or "").startswith("nvidia_nim/") != str(new_model or "").startswith("nvidia_nim/")
+
+    @staticmethod
+    def _apply_nvidia_nim_credentials(params: Dict[str, Any]) -> None:
+        """Give an ``nvidia_nim/`` request an NVIDIA key, never the OpenAI one.
+
+        litellm reads only NVIDIA_NIM_API_KEY; when that is missing the OpenAI
+        SDK falls back to OPENAI_API_KEY and sends it to NVIDIA. Precedence:
+        explicit api_key, NVIDIA_NIM_API_KEY, NVIDIA_API_KEY, then a placeholder
+        for a local NIM (which accepts any non-empty key).
+        """
+        if params.get("api_key") or not str(params.get("model", "")).startswith("nvidia_nim/"):
+            return
+        key = os.environ.get("NVIDIA_NIM_API_KEY") or os.environ.get("NVIDIA_API_KEY")
+        if key:
+            params["api_key"] = key
+            return
+        base = params.get("base_url") or params.get("api_base") or os.environ.get("NVIDIA_NIM_API_BASE")
+        if base and "integrate.api.nvidia.com" not in base:
+            params["api_key"] = "not-used"
+            return
+        raise ValueError(
+            "NVIDIA_API_KEY is not set — get one at build.nvidia.com, "
+            "or pass base_url= for a local NIM"
+        )
 
     def _guard_format_with_tools(self, params: Dict[str, Any]) -> None:
         """Refuse a combination that makes the model fabricate.
@@ -6687,21 +8248,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Set max_tokens here; for reasoning models this is normalized to
             # max_completion_tokens after per-call override_params are merged.
             params["max_tokens"] = self.max_tokens
-        if self.top_p:
+        if self.top_p is not None:
             params["top_p"] = self.top_p
-        if self.presence_penalty:
+        if self.presence_penalty is not None:
             params["presence_penalty"] = self.presence_penalty
-        if self.frequency_penalty:
+        if self.frequency_penalty is not None:
             params["frequency_penalty"] = self.frequency_penalty
         if self.logit_bias:
             params["logit_bias"] = self.logit_bias
         if self.response_format:
             params["response_format"] = self.response_format
-        if self.seed:
+        if self.seed is not None:
             params["seed"] = self.seed
-        if self.logprobs:
+        if self.logprobs is not None:
             params["logprobs"] = self.logprobs
-        if self.top_logprobs:
+        if self.top_logprobs is not None:
             params["top_logprobs"] = self.top_logprobs
         if self.stop_phrases:
             params["stop"] = self.stop_phrases
@@ -6709,7 +8270,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Add extra settings for provider-specific parameters (e.g., num_ctx for Ollama)
         if self.extra_settings:
             # Filter out internal parameters that shouldn't be passed to the API
-            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k != 'metrics'}
+            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k not in ('metrics', 'network_retry_budget', 'rate_limiter')}
             params.update(filtered_extra_settings)
         
         # Inject subscription credentials if auth provider is set
@@ -6725,7 +8286,28 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 params["extra_headers"] = extra_headers
         
         # Override with any provided parameters
+        base_model = params.get("model")
         params.update(override_params)
+        if self._responses_fallback_marked(self._responses_target_url(override_params)):
+            self._rename_responses_options(params)
+            # Stay on the same server: completion() lets base_url win, responses() api_base.
+            if override_params.get("api_base"):
+                params["base_url"] = override_params["api_base"]
+
+        # A per-call or failover-profile model override bypasses
+        # _resolve_openai_compatible_model, so route nvidia/ ids here too.
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
+        nim_model = to_litellm_nvidia_nim(params.get("model"))
+        if nim_model:
+            params["model"] = nim_model
+        if self._crosses_nim_boundary(base_model, params.get("model")):
+            # The instance key and endpoint belong to the other vendor; let the
+            # target's own apply. Per-call values are still honoured.
+            for key in ("api_key", "base_url", "api_base"):
+                if key not in override_params:
+                    params.pop(key, None)
+        self._apply_nvidia_nim_credentials(params)
+        require_local_server_address(params)
 
         # Resolve temperature from the instance when the caller did not specify
         # one. Public entry points now default temperature to None so a value
@@ -6749,7 +8331,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             'verbose', 'markdown',  # Display options
             'agent_name', 'agent_role', 'agent_tools',  # Agent metadata
             'task_name', 'task_description', 'task_id',  # Task metadata
-            'execute_tool_fn', 'stream_callback', 'emit_events',  # Callbacks
+            'execute_tool_fn', 'stream_callback', 'emit_events', 'deferred_history_sink',  # Callbacks
             'console',  # Rich console
             'max_tool_calls_per_turn', 'parallel_tool_calls',  # Tool execution settings
             'in_loop_compaction', 'clear_threshold_pct', 'compact_threshold_pct',  # In-loop context management
@@ -6767,40 +8349,68 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         effort = override_params.get('reasoning_effort', self.reasoning_effort)
         if effort is not None:
             from ..thinking.effort import resolve_reasoning_params
-            reasoning_params = resolve_reasoning_params(effort, self.model)
-            # Don't clobber an explicit native param the caller already set.
+            reasoning_params = resolve_reasoning_params(effort, params['model'])
+            # Don't clobber an explicit native param the caller already set,
+            # whether top-level or nested in extra_body.
+            extra_body = params.get('extra_body') or {}
             for key, value in reasoning_params.items():
-                params.setdefault(key, value)
+                if key not in extra_body:
+                    params.setdefault(key, value)
 
-        # Reasoning models (o1/o3/gpt-5.x) require max_completion_tokens and
+        # Reasoning models (o1/o3/gpt-5.x/gpt-6.x) require max_completion_tokens and
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(self.model):
+        from .model_capabilities import is_gpt6_luna_model, is_gpt6_model, is_reasoning_model
+        effective_model = params.get('model') or self.model or ''
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
+            extra_body = params.get('extra_body') or {}
+            current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
+            has_non_default_sampling = (
+                ('temperature' in params and params['temperature'] != 1.0)
+                or ('top_p' in params and params['top_p'] is not None and params['top_p'] != 1.0)
+                or bool(params.get('logprobs'))
+            )
+            if (params.get('tools') or has_non_default_sampling) and (
+                current_effort is None or current_effort == 'none'
+            ):
+                params['reasoning_effort'] = 'none'
+        if is_reasoning_model(effective_model):
             # Map max_tokens -> max_completion_tokens unless the caller already
             # provided max_completion_tokens explicitly (which takes precedence).
             if 'max_tokens' in params:
                 params.setdefault('max_completion_tokens', params['max_tokens'])
                 params.pop('max_tokens', None)
+            keep_sampling = (
+                {'temperature', 'top_p', 'logprobs', 'top_logprobs'}
+                if (is_luna and params.get('reasoning_effort') == 'none')
+                else ()
+            )
             for param in ('temperature', 'top_p', 'presence_penalty',
-                          'frequency_penalty', 'logit_bias'):
-                params.pop(param, None)
+                          'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
+                if param not in keep_sampling:
+                    params.pop(param, None)
+        if 'reasoning_effort' in params and is_gpt6_model(effective_model):
+            allowed = list(params.get('allowed_openai_params') or [])
+            if 'reasoning_effort' not in allowed:
+                allowed.append('reasoning_effort')
+            params['allowed_openai_params'] = allowed
 
         if output_json or output_pydantic:
             from .model_capabilities import supports_structured_outputs
             schema_model = output_json or output_pydantic
             
             # Check if model supports structured outputs
-            if supports_structured_outputs(self.model):
+            if supports_structured_outputs(params['model']):
                 # Check if this is a Gemini model (uses different params)
-                if self._is_gemini_model():
-                    if schema_model and hasattr(schema_model, 'model_json_schema'):
-                        schema = schema_model.model_json_schema()
+                if self._is_gemini_model(params['model']):
+                    schema = schema_model.model_json_schema() if hasattr(schema_model, 'model_json_schema') else schema_model
+                    if isinstance(schema, dict):
                         # Gemini uses response_mime_type and response_schema
                         params['response_mime_type'] = 'application/json'
                         params['response_schema'] = schema
-                        logging.debug(f"Using Gemini native structured output with schema: {json.dumps(schema, indent=2)}")
+                        logger.debug(f"Using Gemini native structured output with schema: {json.dumps(schema, indent=2)}")
                 else:
                     # OpenAI and other models use response_format
                     # Handle Pydantic model
@@ -6815,7 +8425,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "strict": True
                             }
                         }
-                        logging.debug(f"Using OpenAI structured output with schema: {json.dumps(schema, indent=2)}")
+                        logger.debug(f"Using OpenAI structured output with schema: {json.dumps(schema, indent=2)}")
                     # Handle dict schema (inline JSON schema from YAML)
                     elif isinstance(schema_model, dict):
                         # Inline JSON schema - wrap in response_format
@@ -6827,20 +8437,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "strict": True
                             }
                         }
-                        logging.debug(f"Using inline JSON schema: {json.dumps(schema_model, indent=2)}")
+                        logger.debug(f"Using inline JSON schema: {json.dumps(schema_model, indent=2)}")
         
         # Add tool_choice="auto" when tools are provided (unless already specified)
         # This encourages the model to use tools when appropriate
         if 'tools' in params and params['tools'] and 'tool_choice' not in params:
             try:
                 import litellm
-                # Check if model supports function calling before setting tool_choice
-                if litellm.supports_function_calling(model=self.model):
+                # Check if model supports function calling before setting tool_choice.
+                # litellm's map has no NIM chat entries, so NIM is opted in explicitly.
+                if (str(params['model']).startswith('nvidia_nim/')
+                        or litellm.supports_function_calling(model=self.model)):
                     params['tool_choice'] = 'auto'
-                    logging.debug(f"Set tool_choice='auto' for model {self.model}")
+                    logger.debug(f"Set tool_choice='auto' for model {self.model}")
             except Exception as e:
                 # If check fails, still set tool_choice to encourage tool usage
-                logging.debug(f"Could not verify function calling support: {e}. Setting tool_choice='auto' anyway.")
+                logger.debug(f"Could not verify function calling support: {e}. Setting tool_choice='auto' anyway.")
                 params['tool_choice'] = 'auto'
         
         # Add web_search_options if web_search is enabled and model supports it
@@ -6851,7 +8463,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             else:
                 # Use default web_search_options
                 params['web_search_options'] = {"search_context_size": "medium"}
-            logging.debug(f"Web search enabled with options: {params['web_search_options']}")
+            logger.debug(f"Web search enabled with options: {params['web_search_options']}")
             
             # Some web search models (like gpt-4o-search-preview) don't support certain parameters
             # Remove incompatible parameters to avoid BadRequestError
@@ -6859,7 +8471,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             for param in incompatible_params:
                 if param in params:
                     del params[param]
-                    logging.debug(f"Removed incompatible parameter '{param}' for web search model")
+                    logger.debug(f"Removed incompatible parameter '{param}' for web search model")
         
         # Add web_fetch tool if web_fetch is enabled and model supports it
         # Web fetch is passed as a tool (unlike web_search which uses web_search_options)
@@ -6887,12 +8499,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 web_fetch_tool['max_uses'] = 5
             
             # Add web_fetch tool to existing tools or create tools list
-            if 'tools' in params and params['tools']:
-                params['tools'].append(web_fetch_tool)
-            else:
-                params['tools'] = [web_fetch_tool]
+            params['tools'] = list(params.get('tools') or []) + [web_fetch_tool]
             
-            logging.debug(f"Web fetch enabled with tool: {web_fetch_tool}")
+            logger.debug(f"Web fetch enabled with tool: {web_fetch_tool}")
         
         # Add Claude Memory Tool if enabled and model supports it
         if self._supports_claude_memory():
@@ -6902,26 +8511,128 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 memory_tool_def = memory_tool.get_tool_definition()
                 
                 # Add memory tool to existing tools or create tools list
-                if 'tools' in params and params['tools']:
-                    params['tools'].append(memory_tool_def)
-                else:
-                    params['tools'] = [memory_tool_def]
+                params['tools'] = list(params.get('tools') or []) + [memory_tool_def]
                 
                 # Add the beta header for Anthropic
                 beta_header = memory_tool.get_beta_header()
-                if 'extra_headers' in params:
-                    params['extra_headers']['anthropic-beta'] = beta_header
-                else:
-                    params['extra_headers'] = {'anthropic-beta': beta_header}
+                extra_headers = dict(params.get('extra_headers') or {})
+                extra_headers['anthropic-beta'] = beta_header
+                params['extra_headers'] = extra_headers
                 
-                logging.debug(f"Claude memory tool enabled with beta header: {beta_header}")
-        
+                logger.debug(f"Claude memory tool enabled with beta header: {beta_header}")
+
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
+
+        # Map hosted MCP tools to Anthropic mcp_servers + mcp_toolset + beta header
+        model_lower = str(params.get("model") or self.model or "").lower()
+        if params.get("tools") and ("claude" in model_lower or "anthropic/" in model_lower):
+            from ..tools.hosted import ANTHROPIC_MCP_BETA_HEADER, hosted_mcp_to_anthropic
+            remaining_tools, mcp_servers = [], list(params.get("mcp_servers") or [])
+            has_hosted_mcp = False
+            for tool in params["tools"]:
+                if isinstance(tool, dict) and tool.get("type") == "mcp" and is_hosted_tool(tool):
+                    mapped = hosted_mcp_to_anthropic(tool)
+                    mcp_servers.append(mapped["mcp_server"])
+                    remaining_tools.append(mapped["mcp_toolset"])
+                    has_hosted_mcp = True
+                else:
+                    remaining_tools.append(tool)
+            if has_hosted_mcp:
+                params["mcp_servers"], params["tools"] = mcp_servers, remaining_tools
+                extra_headers = dict(params.get("extra_headers") or {})
+                betas = [b.strip() for b in str(extra_headers.get("anthropic-beta", "")).split(",") if b.strip()]
+                if ANTHROPIC_MCP_BETA_HEADER not in betas:
+                    betas.append(ANTHROPIC_MCP_BETA_HEADER)
+                extra_headers["anthropic-beta"] = ",".join(betas)
+                params["extra_headers"] = extra_headers
+
+        if not params.get("tools"):
+            params.pop("tool_choice", None)  # providers reject it without tools
+        elif "tool_choice" in params:
+            params["tool_choice"] = chat_tool_choice(params["tool_choice"])
         self._guard_format_with_tools(params)
         return params
 
     # ── Responses API support ───────────────────────────────────────────
     # These methods add a Responses API call path alongside the existing
     # Chat Completions path.  Model detection gates which path is used.
+
+    # Custom endpoints (vLLM, LM Studio, a gateway) found to have no /responses.
+    _responses_unsupported_bases: frozenset = frozenset()
+
+    def _should_use_responses_api(self, overrides: Dict[str, Any]) -> bool:
+        """Whether this request's model and server take the Responses route."""
+        return self._supports_responses_api() and not self._responses_fallback_marked(
+            self._responses_target_url(overrides))
+
+    def _responses_target_url(self, params: Dict[str, Any]) -> Optional[str]:
+        """Base URL a Responses call with ``params`` is sent to; None is OpenAI's own."""
+        return (params.get("api_base") or params.get("base_url", getattr(self, "base_url", None))
+                or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"))
+
+    @staticmethod
+    def _responses_endpoint_key(url: Optional[str]) -> str:
+        """Scheme, host, port and path of ``url``: no credentials or query string."""
+        parsed = urlsplit(str(url or ""))
+        if not parsed.hostname:
+            return ""
+        port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+        return f"{parsed.scheme}://{parsed.hostname}:{port}{parsed.path.rstrip('/')}"
+
+    def _responses_fallback_marked(self, url: Optional[str]) -> bool:
+        marked = self._responses_unsupported_bases
+        return bool(marked) and self._responses_endpoint_key(url) in marked
+
+    def _mark_responses_fallback(self, url: Optional[str]) -> None:
+        key = self._responses_endpoint_key(url)
+        self._responses_unsupported_bases |= {key}
+        logger.info("%s has no Responses API; using Chat Completions from now on", key)
+
+    def _custom_responses_missing(self, error: BaseException, params: Dict[str, Any]) -> bool:
+        """True for a 404/405 that means a custom server has no /responses route.
+
+        On OpenAI and Azure hosts it is a real model error. An expired
+        ``previous_response_id`` is a 404 from a server that has the route, and
+        Chat Completions cannot load the turns behind an id the caller passed.
+        """
+        if params.get("previous_response_id"):
+            return False
+        from .error_classifier import _extract_status_code
+        host = urlsplit(str(self._responses_target_url(params) or "")).hostname
+        if not host or f".{host}".endswith((
+                ".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")):
+            return False
+        status, seen = None, []
+        current: Optional[BaseException] = error
+        while current is not None and current not in seen:
+            seen.append(current)
+            if "previous_response_not_found" in f"{current} {getattr(current, 'code', '')} {getattr(current, 'body', '')}":
+                return False
+            if status in (None, 400):  # LiteLLM can wrap a 405 in a 400
+                status = _extract_status_code(current)
+            current = current.__cause__ or current.__context__
+        return status in (404, 405)
+
+    def _release_tool_choice(self, kwargs: Dict[str, Any]) -> None:
+        release_tool_choice(kwargs, (getattr(self, "extra_settings", None) or {}).get("tool_choice"))
+
+    @staticmethod
+    def _rename_responses_options(params: Dict[str, Any]) -> None:
+        """Give the options a caller spelled the Responses way their Chat Completions names."""
+        limit, text = params.pop("max_output_tokens", None), params.pop("text", None)
+        if limit is not None:
+            params["max_tokens"] = limit
+        if isinstance(text, dict) and text.get("format"):
+            spec = dict(text["format"])
+            kind = spec.pop("type", None)
+            params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
+
+    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
+        """Remember a server without /responses and send the caller to Chat Completions."""
+        if self._custom_responses_missing(error, params):
+            self._mark_responses_fallback(self._responses_target_url(params))
+            raise _ResponsesEndpointMissing("this base_url has no /responses route") from error
 
     def _supports_responses_api(self) -> bool:
         """
@@ -6948,9 +8659,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # normalises them to "azure/<model>" – the prefixes below handle both.
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         # Match on prefix (gpt-4o, gpt-4o-mini, gpt-4o-2024-08-06, etc.)
@@ -6967,6 +8680,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         return False
 
+    @around_responses_build
     def _build_responses_params(
         self,
         messages: List[Dict[str, Any]],
@@ -6992,12 +8706,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         for msg in messages:
             role = msg.get("role", "")
             if role in ("system", "developer"):
-                # Accumulate system / developer messages as instructions
-                content = msg.get("content", "")
+                # Accumulate system / developer messages as instructions.
+                # Normalise Chat Completions-style text-part content into a
+                # plain string before combining so we never mutate the
+                # caller-owned list nor send raw parts as instructions.
+                from .openai_client import OpenAIClient
+                content = OpenAIClient._normalise_instruction_content(
+                    msg.get("content", "")
+                )
                 if instructions is None:
                     instructions = content
                 else:
-                    instructions += "\n" + content
+                    instructions = instructions + "\n" + content
             else:
                 # user / assistant / tool messages become input items
                 # Special handling for Chat Completions→Responses API format:
@@ -7005,13 +8725,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Assistant message with tool_calls → emit text (if any)
                     # then emit function_call items for each tool call
                     content = msg.get("content")
-                    if content and content.strip():
+                    if isinstance(content, list):
+                        from .openai_client import OpenAIClient
+                        converted = OpenAIClient._build_responses_content(content)
+                        if converted:
+                            input_items.append({"role": "assistant", "content": converted})
+                    elif content and content.strip():
                         input_items.append({"role": "assistant", "content": content})
                     for tc in msg["tool_calls"]:
-                        fn = tc.get("function", tc) if isinstance(tc, dict) else tc
+                        fn = tc.get("function", tc) if isinstance(tc, dict) else getattr(tc, "function", tc)
                         fn_name = fn.get("name", "") if isinstance(fn, dict) else getattr(fn, "name", "")
                         fn_args = fn.get("arguments", "{}") if isinstance(fn, dict) else getattr(fn, "arguments", "{}")
                         tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
+                        # Skip items with empty name — API rejects them
+                        if not fn_name:
+                            continue
                         input_items.append({
                             "type": "function_call",
                             "call_id": tc_id,
@@ -7042,6 +8770,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if instructions:
             params["instructions"] = instructions
         params["input"] = input_items
+        extra_settings = getattr(self, "extra_settings", None) or {}
+        if "store" in extra_settings:
+            params["store"] = extra_settings["store"]
 
         # ── Tools ───────────────────────────────────────────────────────
         if tools:
@@ -7064,24 +8795,39 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if fn.get("strict") is not None:
                         responses_tool["strict"] = fn["strict"]
                     responses_tools.append(responses_tool)
+                elif isinstance(tool, dict) and tool.get("type") == "mcp":
+                    from ..tools.hosted import hosted_mcp_to_openai
+                    responses_tools.append(hosted_mcp_to_openai(tool))
                 else:
                     # Already in Responses API format or unknown — pass through
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             if "tool_choice" not in kwargs:
-                params["tool_choice"] = "auto"
+                params["tool_choice"] = extra_settings.get("tool_choice") or "auto"
 
         # ── Scalar params ───────────────────────────────────────────────
+        if temperature is None:
+            temperature = self.temperature
         if temperature is not None:
             params["temperature"] = temperature
-        if self.max_tokens:
-            params["max_output_tokens"] = self.max_tokens
-        if self.top_p:
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is None and self.max_tokens:
+            max_output_tokens = self.max_tokens
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
+        if self.top_p is not None:
             params["top_p"] = self.top_p
         if self.base_url:
             params["base_url"] = self.base_url
         if self.api_key:
             params["api_key"] = self.api_key
+        api_version = getattr(self, "api_version", None)
+        if api_version:
+            params["api_version"] = api_version
         if self.timeout:
             params["timeout"] = self.timeout
 
@@ -7101,39 +8847,129 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # ── Structured output ───────────────────────────────────────────
         output_json = kwargs.pop("output_json", None)
         output_pydantic = kwargs.pop("output_pydantic", None)
+        response_format = kwargs.pop("response_format", None)
+        if response_format is None:
+            response_format = getattr(self, "response_format", None)
         schema_model = output_json or output_pydantic
         if schema_model:
             from .model_capabilities import supports_structured_outputs
-            if supports_structured_outputs(self.model):
-                if hasattr(schema_model, 'model_json_schema'):
-                    schema = schema_model.model_json_schema()
+            request_model = kwargs.get('model') if kwargs.get('model') is not None else params['model']
+            if supports_structured_outputs(request_model):
+                schema = schema_model.model_json_schema() if hasattr(schema_model, 'model_json_schema') else schema_model
+                if isinstance(schema, dict):
                     params['text'] = {
                         "format": {
                             "type": "json_schema",
-                            "name": getattr(schema_model, '__name__', 'response'),
+                            "name": getattr(schema_model, '__name__', 'structured_output' if isinstance(schema_model, dict) else 'response'),
                             "schema": schema,
                             "strict": True,
                         }
                     }
+        elif response_format and "text" not in kwargs:
+            from .openai_client import OpenAIClient
+            text_format = OpenAIClient._responses_text_format(response_format)
+            if text_format:
+                params["text"] = {"format": text_format}
 
         # ── Pass through remaining kwargs (stream, etc.) ────────────────
         # Filter out internal PraisonAI params that are not Responses API params
         _internal = {
             'output_json', 'output_pydantic',
+            'max_tokens', 'max_completion_tokens', 'response_format',
             'reflection', 'self_reflect', 'max_reflect', 'min_reflect', 'reflect_llm',
             'verbose', 'markdown',
             'agent_name', 'agent_role', 'agent_tools',
             'task_name', 'task_description', 'task_id',
             'execute_tool_fn', 'stream_callback', 'emit_events',
             'console', 'reasoning_steps',
+            'reasoning_effort', 'thinking_budget',  # translated below
         }
         for k, v in kwargs.items():
             if k not in _internal and v is not None:
                 params[k] = v
+        # litellm.responses() routes on api_base and ignores base_url, which
+        # sent base_url= requests (and their key) to api.openai.com. Mirror the
+        # final base_url (after per-call overrides); an explicit api_base wins.
+        if params.get("base_url") and kwargs.get("api_base") is None:
+            params["api_base"] = params["base_url"]
+        from .model_providers import require_local_server_address
+        require_local_server_address(params)
 
+        # ── Reasoning effort ────────────────────────────────────────────
+        # Translate the unified level (Issue #4452) like
+        # _build_completion_params does, but in the Responses API shape
+        # ``reasoning: {"effort": ...}``. A per-call value wins over the
+        # instance setting; an explicit ``reasoning`` object is kept as is.
+        effort = kwargs.get('reasoning_effort', getattr(self, 'reasoning_effort', None))
+        if effort is not None and 'reasoning' not in params:
+            from ..thinking.effort import resolve_reasoning_params
+            native = resolve_reasoning_params(effort, params['model'])
+            if 'reasoning_effort' in native:
+                params['reasoning'] = {'effort': native['reasoning_effort']}
+
+        # Match Chat Completions after merging overrides: reasoning models
+        # must not regain unsupported sampling parameters through either path.
+        from .model_capabilities import is_reasoning_model
+        if is_reasoning_model(params["model"]):
+            for param in ('temperature', 'top_p', 'presence_penalty',
+                          'frequency_penalty', 'logit_bias'):
+                params.pop(param, None)
+
+        if "tool_choice" in params:
+            params["tool_choice"] = responses_tool_choice(params["tool_choice"])
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
         return params
 
+    def _prepare_responses_continuation(self, params: Dict[str, Any]) -> Any:
+        if not getattr(self, "server_side_conversation", False):
+            return None
+        if self._responses_continuation is None:
+            from ._responses_continuation import ResponsesContinuation
+            self._responses_continuation = ResponsesContinuation()
+        from ..trace.context_events import get_context_emitter
+        scope = (self.current_agent_id, get_context_emitter()._session_id)
+        return self._responses_continuation.prepare(params, scope)
+
+    def _as_responses_input(self, message: Dict[str, Any]) -> List[Any]:
+        """``message`` as Responses input items. Nothing is sent, so the address does not matter."""
+        return self._build_responses_params([message], api_base="unused")["input"]
+
+    def _remember_responses_continuation(self, request, response, text, calls) -> None:
+        if request is not None:
+            message = {"role": "assistant", "content": text, "tool_calls": calls}
+            output = self._as_responses_input(message)
+            request.complete(response, output)
+
+    @around_responses
     def _call_responses_api(self, **params) -> Any:
+        """``litellm.responses()`` with retry, recorded on the replay trace."""
+        span = _replay_llm_begin(self, params)
+        if span is None:
+            return self._call_responses_api_impl(**params)
+        try:
+            response = self._call_responses_api_impl(**params)
+        except BaseException as exc:
+            _replay_llm_end(span, exc)
+            raise
+        self._replay_observe_responses(span, response)
+        _replay_llm_end(span)
+        return response
+
+    def _replay_observe_responses(self, span: Dict[str, Any], response: Any) -> None:
+        """Usage and text of a Responses API result, for the replay trace."""
+        try:
+            span["usage"] = getattr(response, "usage", None) or (
+                response.get("usage") if isinstance(response, dict) else None
+            )
+            text = self._extract_from_responses_output(response)[0]
+            if isinstance(text, str) and text:
+                span["content"].append(text)
+        except Exception:
+            # Tracing must never break a model call.
+            logger.debug("Replay tracing could not read a Responses API result", exc_info=True)
+
+    def _call_responses_api_impl(self, **params) -> Any:
         """
         Call ``litellm.responses()`` synchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -7144,9 +8980,42 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """
         check_model_request(self.model, "litellm.responses")
         import litellm
-        return self._call_with_retry(litellm.responses, **params)
 
+        def call_responses(**provider_params):
+            try:
+                request = self._prepare_responses_continuation(provider_params)
+                if request is None:
+                    return litellm.responses(**provider_params)
+                # The outer retry driver already acquired permits for the first
+                # submission. Continuation fallback sends a second request.
+                response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
+                text, calls, _reasoning = self._extract_from_responses_output(response)
+                message = {"role": "assistant", "content": text, "tool_calls": calls}
+                output = self._as_responses_input(message)
+                request.complete(response, output)
+                return response
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
+
+        return self._call_with_retry(call_responses, **params)
+
+    @around_responses
     async def _call_responses_api_async(self, **params) -> Any:
+        """``litellm.aresponses()`` with retry, recorded on the replay trace."""
+        span = _replay_llm_begin(self, params)
+        if span is None:
+            return await self._call_responses_api_async_impl(**params)
+        try:
+            response = await self._call_responses_api_async_impl(**params)
+        except BaseException as exc:
+            _replay_llm_end(span, exc)
+            raise
+        self._replay_observe_responses(span, response)
+        _replay_llm_end(span)
+        return response
+
+    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -7157,18 +9026,45 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """
         check_model_request(self.model, "litellm.aresponses")
         import litellm
-        response = await self._call_with_retry_async(litellm.aresponses, **params)
-        self._track_token_usage(response, self._response_model_for_tracking(response))
+
+        async def call_responses(**provider_params):
+            try:
+                request = self._prepare_responses_continuation(provider_params)
+                if request is None:
+                    return await litellm.aresponses(**provider_params)
+                response = await request.acall(
+                    litellm.aresponses, before_fallback=self._acquire_responses_request_limits_async
+                )
+                text, calls, _reasoning = self._extract_from_responses_output(response)
+                message = {"role": "assistant", "content": text, "tool_calls": calls}
+                output = self._as_responses_input(message)
+                request.complete(response, output)
+                return response
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
+
+        response = await self._call_with_retry_async(call_responses, **params)
+        if _track_usage:
+            self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
 
     def _raise_responses_failure(self, error) -> None:
         """Surface a failed Responses request without accepting partial output."""
+        nested_error = error.get("error") if isinstance(error, dict) else getattr(error, "error", None)
+        error = nested_error or error
         code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
         message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
         if self._last_stop_reason == "completed":
             self._last_stop_reason = "error"
         label = f"Responses API failed ({code})" if code else "Responses API failed"
         raise LLMResponseError(f"{label}: {message or 'Provider returned a failed response.'}")
+
+    def _check_streamed_response(self, response, streamed) -> None:
+        """Raise for a failed final response; one still marked in progress is fine if output was streamed."""
+        status = _field(response, "status")
+        if status in ("failed", "cancelled") or (not streamed and response_failed(response)):
+            self._raise_responses_failure(_field(response, "error"))
 
     def _extract_from_responses_output(self, response) -> tuple:
         """
@@ -7181,8 +9077,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         Unlike Chat Completions, text and tool calls are *always* separate
         items, so ``content`` is never null when text is present.
         """
-        status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
-        if status == "failed":
+        if response_failed(response):
             error = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
             self._raise_responses_failure(error)
         self._record_finish_reason(response)
@@ -7204,7 +9099,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content_list = item.get("content", [])
                 else:
                     content_list = getattr(item, "content", [])
-                for content_block in content_list:
+                for content_block in content_list or []:  # null from some servers
                     if isinstance(content_block, dict):
                         block_type = content_block.get("type", "")
                         block_text = content_block.get("text", "") or ""
@@ -7249,16 +9144,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return response_text, tool_calls if tool_calls else None, reasoning_content
 
     @staticmethod
-    def _close_responses_stream(stream) -> None:
+    def _close_sync_stream(stream) -> None:
         """Close a stream or its LiteLLM transport without masking its error."""
         try:
             close = getattr(stream, "close", None)
             if not callable(close):
                 close = getattr(getattr(stream, "response", None), "close", None)
+            if not callable(close):
+                close = getattr(getattr(stream, "completion_stream", None), "close", None)
             if callable(close):
                 close()
         except Exception:
-            logging.debug("Responses stream cleanup failed", exc_info=True)
+            logger.debug("Synchronous stream cleanup failed", exc_info=True)
 
     @staticmethod
     async def _aclose_responses_stream(stream) -> None:
@@ -7274,9 +9171,23 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if inspect.isawaitable(result):
                     await result
         except Exception:
-            logging.debug("Responses stream cleanup failed", exc_info=True)
+            logger.debug("Responses stream cleanup failed", exc_info=True)
 
-    def _stream_responses_api(
+    @around_responses
+    def _stream_responses_api(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
+        """Streamed ``litellm.responses()``, recorded on the replay trace."""
+        span = _replay_llm_begin(self, params)
+        if span is None:
+            return self._stream_responses_api_impl(params, *args, **kwargs)
+        try:
+            result = self._stream_responses_api_impl(params, *args, **kwargs)
+        except BaseException as exc:
+            _replay_llm_end(span, exc)
+            raise
+        _replay_stream_result(span, result)
+        return result
+
+    def _stream_responses_api_impl(
         self,
         params: Dict[str, Any],
         verbose: bool = True,
@@ -7284,8 +9195,154 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         emit_events: bool = False,
         current_time: Optional[float] = None,
     ) -> tuple:
+        """Stream a Responses API call and return ``(text, tool_calls, final_response)``."""
+        events = self._responses_stream_events(
+            params, verbose=verbose, stream_callback=stream_callback,
+            emit_events=emit_events, current_time=current_time)
+        while True:
+            try:
+                next(events)
+            except StopIteration as done:
+                return done.value
+
+    @around_responses
+    def _stream_responses_api_events(self, params: Dict[str, Any], **kwargs: Any):
+        """Generator form of :meth:`_stream_responses_api`: yields text deltas as
+        they arrive and returns the same tuple; recorded on the replay trace."""
+        span = _replay_llm_begin(self, params)
+        try:
+            result = yield from self._responses_stream_events(params, **kwargs)
+        except BaseException as exc:
+            if span is not None:
+                _replay_llm_end(span, exc)
+            raise
+        if span is not None:
+            _replay_stream_result(span, result)
+        return result
+
+    def _emit_responses_fallback(self, resp, stream_callback, _emit):
+        text, tool_calls, reasoning = self._extract_from_responses_output(resp)
+        if _emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+            if reasoning:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=reasoning, is_reasoning=True))
+            if text:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=text, is_reasoning=False))
+        return text, tool_calls, resp
+
+    def _apply_responses_stream_event(
+        self,
+        event: Any,
+        state: Dict[str, Any],
+        stream_callback: Optional[Callable],
+        emit: bool,
+    ) -> str:
+        """Apply one Responses stream event to ``state`` for the sync and async paths.
+
+        ``state`` holds a ``text`` buffer, ``tools`` (``{output_index: {id, name, arguments}}``)
+        ``final`` and ``ended``. Returns the output-text delta the caller should surface, or "".
         """
-        Stream a Responses API call, accumulating text and tool calls.
+        def field(obj, name, default=None):
+            return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+        def emit_text(text, is_reasoning):
+            if emit and text:
+                from ..streaming.events import StreamEvent, StreamEventType
+                stream_callback(StreamEvent(
+                    type=StreamEventType.DELTA_TEXT,
+                    timestamp=time.perf_counter(),
+                    content=text,
+                    is_reasoning=is_reasoning,
+                ))
+
+        evt_type = field(event, "type", "")
+
+        if evt_type == "response.failed":
+            self._raise_responses_failure(field(field(event, "response"), "error"))
+        if evt_type == "error":
+            self._raise_responses_failure(event)
+
+        # ── Completed — capture the final response for usage accounting ──
+        if evt_type in ("response.completed", "response.incomplete"):
+            state["ended"], state["final"] = True, field(event, "response")
+            self._check_streamed_response(state["final"], state["text"].tell() or state["tools"])
+            self._record_finish_reason(state["final"])
+
+        if evt_type == "response.refusal.delta":
+            state["ended"] = True  # a refusal is the whole answer
+            refusal = field(event, "delta", "")
+            self._record_finish_reason({"choices": [{"message": {"refusal": refusal}}]})
+
+        pending = state["tools"]
+        if evt_type == "response.output_text.delta":
+            delta_text = field(event, "delta", "")
+            state["text"].write(delta_text)
+            emit_text(delta_text, False)
+            return delta_text or ""
+
+        if evt_type == "response.reasoning_summary_text.delta":
+            emit_text(field(event, "delta", ""), True)
+
+        elif evt_type == "response.function_call_arguments.delta":
+            idx = field(event, "output_index", 0)
+            delta_args = field(event, "delta", "")
+            if idx not in pending:
+                pending[idx] = {"id": field(event, "item_id", f"tool_{idx}"), "name": "", "arguments": ""}
+            pending[idx]["arguments"] += delta_args
+
+        # ── Output item done — finalise tool call metadata ──────
+        elif evt_type == "response.output_item.done":
+            if isinstance(event, dict):
+                item = event.get("item", {})
+            else:
+                item = getattr(event, "item", None) or {}
+            idx = field(event, "output_index", 0)
+
+            if field(item, "type", "") == "function_call":
+                if isinstance(item, dict):
+                    call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
+                else:
+                    call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
+                fn_name = field(item, "name", "")
+                fn_args = field(item, "arguments", "")
+
+                if idx in pending:
+                    pending[idx]["id"] = call_id
+                    pending[idx]["name"] = fn_name
+                    # Prefer the accumulated delta args if available, else use final
+                    if not pending[idx]["arguments"]:
+                        pending[idx]["arguments"] = fn_args
+                else:
+                    pending[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
+        return ""
+
+    @staticmethod
+    def _responses_pending_to_tool_calls(pending_tools: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Build the tool_calls list in output_index order."""
+        return [
+            {
+                "id": pending_tools[idx]["id"],
+                "type": "function",
+                "function": {
+                    "name": pending_tools[idx]["name"],
+                    "arguments": pending_tools[idx]["arguments"],
+                },
+            }
+            for idx in sorted(pending_tools.keys())
+        ]
+
+    def _responses_stream_events(
+        self,
+        params: Dict[str, Any],
+        verbose: bool = True,
+        stream_callback: Optional[Callable] = None,
+        emit_events: bool = False,
+        current_time: Optional[float] = None,
+        on_text_delta: Optional[Callable[[], None]] = None,
+    ):
+        """
+        Stream a Responses API call, accumulating text and tool calls, and yield
+        each text delta as it arrives (a generator; its return value is the tuple).
 
         Returns the same (response_text, tool_calls) tuple as the Chat
         Completions streaming path.  Emits StreamEvents when configured.
@@ -7298,134 +9355,74 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        response_text = ""
-        # tool_calls accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
-        _pending_tools: Dict[int, Dict[str, Any]] = {}
+        # tools accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False, "sent": params}
         _emit = emit_events and stream_callback is not None
-        _final_response = None
 
-        if _emit:
-            from ..streaming.events import StreamEvent, StreamEventType
+        def send(**provider_params):
+            state["sent"] = provider_params
+            try:
+                return litellm.responses(**provider_params)
+            except Exception as exc:
+                if request is None:  # else it may only have refused the stored conversation
+                    self._raise_if_responses_missing(exc, provider_params)
+                raise
 
-        response_stream = litellm.responses(**params)
+        # Repeats a request that got no reply, as for one that does not stream.
+        submit = partial(self._call_with_retry, send)
+        request = self._prepare_responses_continuation(params)
+        response_stream = None
         try:
+            response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
             for event in response_stream:
-                # Access event type — handle both object and dict
-                if isinstance(event, dict):
-                    evt_type = event.get("type", "")
-                else:
-                    evt_type = getattr(event, "type", "")
+                delta_text = self._apply_responses_stream_event(event, state, stream_callback, _emit)
+                if delta_text:
+                    if on_text_delta is not None:
+                        on_text_delta()
+                    yield delta_text
 
-                if evt_type == "response.failed":
-                    failed_response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
-                    error = failed_response.get("error") if isinstance(failed_response, dict) else getattr(failed_response, "error", None)
-                    self._raise_responses_failure(error)
-                if evt_type == "error":
-                    self._raise_responses_failure(event)
-
-                # ── Completed — capture the final response for usage accounting ──
-                if evt_type in ("response.completed", "response.incomplete"):
-                    _final_response = (event.get("response") if isinstance(event, dict)
-                                       else getattr(event, "response", None))
-                    self._record_finish_reason(_final_response)
-
-                # ── Text delta ──────────────────────────────────────────
-                if evt_type == "response.output_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    response_text += delta_text
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=False,
-                        ))
-
-                # ── Reasoning delta ─────────────────────────────────────
-                elif evt_type == "response.reasoning_summary_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=True,
-                        ))
-
-                # ── Function call arguments delta ───────────────────────
-                elif evt_type == "response.function_call_arguments.delta":
-                    idx = (event.get("output_index", 0) if isinstance(event, dict)
-                           else getattr(event, "output_index", 0))
-                    delta_args = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if idx not in _pending_tools:
-                        item_id = (event.get("item_id", f"tool_{idx}") if isinstance(event, dict)
-                                   else getattr(event, "item_id", f"tool_{idx}"))
-                        _pending_tools[idx] = {
-                            "id": item_id,
-                            "name": "",
-                            "arguments": "",
-                        }
-                    _pending_tools[idx]["arguments"] += delta_args
-
-                # ── Output item done — finalise tool call metadata ──────
-                elif evt_type == "response.output_item.done":
-                    if isinstance(event, dict):
-                        item = event.get("item", {})
-                        idx = event.get("output_index", 0)
-                    else:
-                        item = getattr(event, "item", None) or {}
-                        idx = getattr(event, "output_index", 0)
-
-                    if isinstance(item, dict):
-                        i_type = item.get("type", "")
-                    else:
-                        i_type = getattr(item, "type", "")
-
-                    if i_type == "function_call":
-                        if isinstance(item, dict):
-                            call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
-                            fn_name = item.get("name", "")
-                            fn_args = item.get("arguments", "")
-                        else:
-                            call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
-                            fn_name = getattr(item, "name", "")
-                            fn_args = getattr(item, "arguments", "")
-
-                        if idx in _pending_tools:
-                            _pending_tools[idx]["id"] = call_id
-                            _pending_tools[idx]["name"] = fn_name
-                            # Prefer the accumulated delta args if available, else use final
-                            if not _pending_tools[idx]["arguments"]:
-                                _pending_tools[idx]["arguments"] = fn_args
-                        else:
-                            _pending_tools[idx] = {
-                                "id": call_id,
-                                "name": fn_name,
-                                "arguments": fn_args,
-                            }
-
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, state["sent"])
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            if text:
+                if on_text_delta is not None:
+                    on_text_delta()
+                yield text
+            return text, calls, resp
         finally:
-            self._close_responses_stream(response_stream)
+            if response_stream is not None:
+                self._close_sync_stream(response_stream)
 
-        # ── Build tool_calls list in output_index order ─────────────
-        tool_calls: List[Dict[str, Any]] = []
-        for idx in sorted(_pending_tools.keys()):
-            tc = _pending_tools[idx]
-            tool_calls.append({
-                "id": tc["id"],
-                "type": "function",
-                "function": {
-                    "name": tc["name"],
-                    "arguments": tc["arguments"],
-                },
-            })
+        if not state["ended"]:
+            self._last_stop_reason = "error"
+            raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+        tool_calls = self._responses_pending_to_tool_calls(state["tools"])
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
-        return response_text, tool_calls if tool_calls else None, _final_response
+    @around_responses
+    async def _stream_responses_api_async(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
+        """Async streamed ``litellm.aresponses()``, recorded on the replay trace."""
+        span = _replay_llm_begin(self, params)
+        if span is None:
+            return await self._stream_responses_api_async_impl(params, *args, **kwargs)
+        try:
+            result = await self._stream_responses_api_async_impl(params, *args, **kwargs)
+        except BaseException as exc:
+            _replay_llm_end(span, exc)
+            raise
+        _replay_stream_result(span, result)
+        return result
 
-    async def _stream_responses_api_async(
+    async def _stream_responses_api_async_impl(
         self,
         params: Dict[str, Any],
         stream_callback: Optional[Callable] = None,
@@ -7443,112 +9440,51 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        response_text = ""
-        _pending_tools: Dict[int, Dict[str, Any]] = {}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False, "sent": params}
         _emit = emit_events and stream_callback is not None
-        _final_response = None
 
-        if _emit:
-            from ..streaming.events import StreamEvent, StreamEventType
+        async def send(**provider_params):
+            state["sent"] = provider_params
+            try:
+                return await litellm.aresponses(**provider_params)
+            except Exception as exc:
+                if request is None:  # else it may only have refused the stored conversation
+                    self._raise_if_responses_missing(exc, provider_params)
+                raise
 
-        response_stream = await litellm.aresponses(**params)
+        submit = partial(self._call_with_retry_async, send)
+        request = self._prepare_responses_continuation(params)
+        response_stream = None
         try:
+            response_stream = request.astream(submit, self._aclose_responses_stream) if request is not None else await submit(**params)
             async for event in response_stream:
-                if isinstance(event, dict):
-                    evt_type = event.get("type", "")
-                else:
-                    evt_type = getattr(event, "type", "")
+                self._apply_responses_stream_event(event, state, stream_callback, _emit)
 
-                if evt_type == "response.failed":
-                    failed_response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
-                    error = failed_response.get("error") if isinstance(failed_response, dict) else getattr(failed_response, "error", None)
-                    self._raise_responses_failure(error)
-                if evt_type == "error":
-                    self._raise_responses_failure(event)
-
-                if evt_type in ("response.completed", "response.incomplete"):
-                    _final_response = (event.get("response") if isinstance(event, dict)
-                                       else getattr(event, "response", None))
-                    self._record_finish_reason(_final_response)
-
-                if evt_type == "response.output_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    response_text += delta_text
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=False,
-                        ))
-
-                elif evt_type == "response.reasoning_summary_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=True,
-                        ))
-
-                elif evt_type == "response.function_call_arguments.delta":
-                    idx = (event.get("output_index", 0) if isinstance(event, dict)
-                           else getattr(event, "output_index", 0))
-                    delta_args = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if idx not in _pending_tools:
-                        item_id = (event.get("item_id", f"tool_{idx}") if isinstance(event, dict)
-                                   else getattr(event, "item_id", f"tool_{idx}"))
-                        _pending_tools[idx] = {"id": item_id, "name": "", "arguments": ""}
-                    _pending_tools[idx]["arguments"] += delta_args
-
-                elif evt_type == "response.output_item.done":
-                    if isinstance(event, dict):
-                        item = event.get("item", {})
-                        idx = event.get("output_index", 0)
-                    else:
-                        item = getattr(event, "item", None) or {}
-                        idx = getattr(event, "output_index", 0)
-
-                    if isinstance(item, dict):
-                        i_type = item.get("type", "")
-                    else:
-                        i_type = getattr(item, "type", "")
-
-                    if i_type == "function_call":
-                        if isinstance(item, dict):
-                            call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
-                            fn_name = item.get("name", "")
-                            fn_args = item.get("arguments", "")
-                        else:
-                            call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
-                            fn_name = getattr(item, "name", "")
-                            fn_args = getattr(item, "arguments", "")
-
-                        if idx in _pending_tools:
-                            _pending_tools[idx]["id"] = call_id
-                            _pending_tools[idx]["name"] = fn_name
-                            if not _pending_tools[idx]["arguments"]:
-                                _pending_tools[idx]["arguments"] = fn_args
-                        else:
-                            _pending_tools[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
-
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, state["sent"])
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            return self._emit_responses_fallback(
+                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                stream_callback,
+                _emit,
+            )
         finally:
-            await self._aclose_responses_stream(response_stream)
+            if response_stream is not None:
+                await self._aclose_responses_stream(response_stream)
 
-        tool_calls: List[Dict[str, Any]] = []
-        for idx in sorted(_pending_tools.keys()):
-            tc = _pending_tools[idx]
-            tool_calls.append({
-                "id": tc["id"],
-                "type": "function",
-                "function": {"name": tc["name"], "arguments": tc["arguments"]},
-            })
-
-        return response_text, tool_calls if tool_calls else None, _final_response
+        if not state["ended"]:
+            self._last_stop_reason = "error"
+            raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+        tool_calls = self._responses_pending_to_tool_calls(state["tools"])
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
     def _process_streaming_chunk(self, chunk) -> Optional[str]:
         """Extract content from a streaming chunk"""
@@ -7558,22 +9494,74 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _process_tool_calls_from_stream(self, delta, tool_calls: List[Dict]) -> List[Dict]:
         """Process tool calls from streaming delta chunks.
-        
-        This handles the accumulation of tool call data from streaming chunks,
-        building up the complete tool call information incrementally.
+
+        Accumulates tool-call fragments across chunks, keyed by the provider's
+        ``index``. Three hardening points over the naive version:
+
+        - A first-seen ``index`` larger than the current list is grown with
+          placeholder slots instead of indexing past the end (previously an
+          ``IndexError``).
+        - A ``name``/``id`` that only arrives in a later chunk is filled in
+          rather than ignored (the ``id`` is otherwise never updated).
+        - When a *different* non-empty ``id`` reuses an already-populated index
+          (some providers reuse ``index=0`` for distinct parallel calls), a new
+          slot is started instead of concatenating two calls' arguments into one
+          invalid-JSON blob. Once an index has been re-pointed to that new slot,
+          later *id-less* argument chunks carrying the same index are routed to
+          the new slot too (via ``_stream_index_route``) rather than reopening
+          the first call and corrupting its JSON.
         """
-        if hasattr(delta, 'tool_calls') and delta.tool_calls:
-            for tc in delta.tool_calls:
-                if tc.index >= len(tool_calls):
-                    tool_calls.append({
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": "", "arguments": ""}
-                    })
-                if tc.function.name:
-                    tool_calls[tc.index]["function"]["name"] = tc.function.name
-                if tc.function.arguments:
-                    tool_calls[tc.index]["function"]["arguments"] += tc.function.arguments
+        # Per-accumulation routing: maps a provider ``index`` to the latest
+        # appended slot when that index has been reused for a new call. Reset
+        # whenever a fresh (empty) ``tool_calls`` list begins a new stream so the
+        # map never leaks across turns.
+        route_key = id(tool_calls)
+        index_route = getattr(self, "_stream_index_route", None)
+        if index_route is None or not isinstance(index_route, dict):
+            index_route = {}
+            self._stream_index_route = index_route
+        if not tool_calls:
+            index_route.pop(route_key, None)
+        routes: Dict[int, int] = index_route.setdefault(route_key, {})
+
+        for tc in getattr(delta, "tool_calls", None) or []:
+            idx = getattr(tc, "index", None)
+            if idx is None:
+                idx = len(tool_calls)
+            while len(tool_calls) <= idx:
+                tool_calls.append({
+                    "id": None,
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+            # Honour an earlier re-point for this index so continuation chunks
+            # land on the new call rather than the original slot.
+            slot_idx = routes.get(idx, idx)
+            if slot_idx >= len(tool_calls):
+                slot_idx = idx
+            slot = tool_calls[slot_idx]
+
+            tc_id = getattr(tc, "id", None)
+            # A different, non-empty id at an already-identified slot means the
+            # provider is reusing the index for a new parallel call: start a new
+            # slot so arguments are not merged across calls.
+            if tc_id and slot["id"] and tc_id != slot["id"]:
+                slot = {
+                    "id": None,
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                }
+                tool_calls.append(slot)
+                routes[idx] = len(tool_calls) - 1
+            if tc_id and not slot["id"]:
+                slot["id"] = tc_id
+
+            fn = getattr(tc, "function", None)
+            if fn is not None:
+                if getattr(fn, "name", None):
+                    slot["function"]["name"] = fn.name
+                if getattr(fn, "arguments", None):
+                    slot["function"]["arguments"] += fn.arguments
         return tool_calls
 
     def _create_tool_message(self, function_name: str, result: Any,
@@ -7651,10 +9639,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Handle object-style tool calls
             try:
                 function_name = tool_call.function.name
-                arguments = json.loads(tool_call.function.arguments) if tool_call.function.arguments else {}
+                arguments = parse_tool_arguments(tool_call.function.arguments) if tool_call.function.arguments else {}
                 tool_call_id = tool_call.id
-            except (json.JSONDecodeError, AttributeError) as e:
-                logging.error(f"Error parsing object-style tool call: {e}")
+            except (json.JSONDecodeError, AttributeError, TypeError) as e:
+                logger.error(f"Error parsing object-style tool call: {e}")
                 function_name = getattr(getattr(tool_call, 'function', None), 'name', None) or "unknown_function"
                 # See _parse_tool_call_arguments: a parse failure is not {}.
                 arguments = _TOOL_ARGUMENTS_PARSE_FAILED
@@ -7666,23 +9654,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """True when tool-call arguments could not be parsed (vs. legitimately empty)."""
         return arguments is _TOOL_ARGUMENTS_PARSE_FAILED
 
-    @staticmethod
-    def _tool_parse_error_message(function_name: str, tool_call_id: str) -> Dict[str, str]:
-        """Build a tool-role message telling the model its arguments were lost.
-
-        Surfacing this instead of dispatching with {} converts a silent
-        wrong-action-reported-as-success into a visible, retryable error.
-        """
-        return {
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "content": (
-                f"Error: arguments for tool '{function_name}' could not be parsed "
-                f"(the argument string was invalid or truncated). "
-                f"The tool was NOT executed. Please re-emit the tool call with "
-                f"complete, valid JSON arguments."
-            ),
-        }
+    _tool_parse_error_message = staticmethod(tool_parse_error_message)
 
     # Response without tool calls
     def response(
@@ -7775,7 +9747,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response: {str(error)}")
             raise
 
     # Async version of response function. Response without tool calls
@@ -7870,7 +9843,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
             raise
 
     def _generate_tool_definition(self, function_or_name) -> Optional[Dict]:
@@ -7893,14 +9867,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tool_def["function"]["parameters"] = self._fix_array_schemas(
                         tool_def["function"]["parameters"]
                     )
-                logging.debug(f"Generated tool definition from get_schema(): {tool_def}")
+                logger.debug(f"Generated tool definition from get_schema(): {tool_def}")
                 return tool_def
             function_name = func.__name__
-            logging.debug(f"Generating tool definition for callable: {function_name}")
+            logger.debug(f"Generating tool definition for callable: {function_name}")
         else:
             # Function name string passed
             function_name = function_or_name
-            logging.debug(f"Attempting to generate tool definition for: {function_name}")
+            logger.debug(f"Attempting to generate tool definition for: {function_name}")
             
             # First try to get from the tool registry (preferred method)
             try:
@@ -7908,7 +9882,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 registry = get_registry()
                 tool = registry.get(function_name)
                 if tool:
-                    logging.debug(f"Found tool in registry: {function_name}")
+                    logger.debug(f"Found tool in registry: {function_name}")
                     # If it's a BaseTool, get its schema
                     if hasattr(tool, 'get_schema'):
                         tool_def = tool.get_schema()
@@ -7928,49 +9902,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if callable(tool):
                         func = tool
                     else:
-                        logging.debug(f"Tool {function_name} in registry is not callable")
+                        logger.debug(f"Tool {function_name} in registry is not callable")
                         return None
                 else:
-                    logging.debug(f"Tool {function_name} not found in registry, falling back to globals/__main__")
-                    # Fall back to globals and __main__ for backward compatibility
-                    tool_def_name = f"{function_name}_definition"
-                    tool_def = globals().get(tool_def_name)
-                    if not tool_def:
-                        import __main__
-                        tool_def = getattr(__main__, tool_def_name, None)
-                    if tool_def:
-                        return tool_def
-                    
-                    func = globals().get(function_name)
-                    if not func:
-                        import __main__
-                        func = getattr(__main__, function_name, None)
-                    if not func or not callable(func):
-                        logging.debug(f"Function {function_name} not found or not callable")
-                        return None
-            except ImportError:
-                logging.debug("Tool registry not available, falling back to globals/__main__")
-                # Fall back to globals and __main__ when registry unavailable
-                tool_def_name = f"{function_name}_definition"
-                tool_def = globals().get(tool_def_name)
-                if not tool_def:
-                    import __main__
-                    tool_def = getattr(__main__, tool_def_name, None)
-                if tool_def:
-                    return tool_def
-                
-                func = globals().get(function_name)
-                if not func:
-                    import __main__
-                    func = getattr(__main__, function_name, None)
-                if not func or not callable(func):
-                    logging.debug(f"Function {function_name} not found or not callable")
+                    # Registry only, like OpenAIClient._generate_tool_definition_from_name:
+                    # never globals() or __main__, which tool execution refuses too.
+                    logger.debug(f"Tool {function_name} not found in registry")
                     return None
+            except ImportError:
+                logger.debug("Tool registry not available")
+                return None
 
         # Delegate signature introspection + schema generation to the shared
         # core helper so all layers produce identical, provider-safe schemas
         # (including array 'items' normalisation via fix_array_schemas).
         from ..tools.schema import build_tool_definition
         tool_def = build_tool_definition(func, function_name)
-        logging.debug(f"Generated tool definition: {tool_def}")
+        logger.debug(f"Generated tool definition: {tool_def}")
         return tool_def

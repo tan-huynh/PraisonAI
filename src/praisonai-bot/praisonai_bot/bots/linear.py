@@ -32,7 +32,6 @@ from praisonaiagents.bots import (
     MessageType,
 )
 
-from ._commands import format_status, format_help
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
@@ -116,30 +115,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "linear", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session_mgr.reset(user_id)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help")
-            }
-            return format_help(self._agent, "linear", extra or None)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
+        self._register_builtins("_session_mgr", with_stop=False)
 
     # ── Properties ──────────────────────────────────────────────────
 
@@ -199,7 +175,12 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         
-        self._site = web.TCPSite(self._runner, "0.0.0.0", self._webhook_port)
+        from praisonai_bot.bots.webhook_security import webhook_bind_host
+
+        host = webhook_bind_host(
+            self._signing_secret, server="Linear webhook", hint="Set LINEAR_WEBHOOK_SECRET"
+        )
+        self._site = web.TCPSite(self._runner, host, self._webhook_port)
         await self._site.start()
 
         self._is_running = True
@@ -208,7 +189,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         # Get bot user info
         await self._fetch_bot_user()
         
-        logger.info(f"Linear bot started on http://0.0.0.0:{self._webhook_port}{self._webhook_path}")
+        logger.info(f"Linear bot started on http://{host}:{self._webhook_port}{self._webhook_path}")
 
     async def stop(self) -> None:
         """Stop the Linear webhook server."""
@@ -413,35 +394,30 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.warning(f"Could not fetch bot user: {e}")
 
     async def _send_comment(self, issue_id: str, comment: str, session_id: Optional[str] = None) -> None:
-        """Send a comment to a Linear issue."""
+        """Send a comment to a Linear issue. A failure is only logged."""
         try:
-            mutation = """mutation($input: CommentCreateInput!) {
-              commentCreate(input: $input) {
-                success
-                comment { id url }
-              }
-            }"""
-            
-            variables = {
-                "input": {
-                    "issueId": issue_id,
-                    "body": comment
-                }
-            }
-            
-            data = await self._gql_query(mutation, variables)
-            
-            if data.get("commentCreate", {}).get("success"):
-                logger.info(f"Comment posted to issue {issue_id}")
-                
-                # Optionally update agent session status
-                if session_id:
-                    await self._update_agent_session(session_id, "response", comment)
-            else:
-                logger.error("Failed to post comment to Linear")
-                
+            await self._post_comment(issue_id, comment)
+
+            # Optionally update agent session status
+            if session_id:
+                await self._update_agent_session(session_id, "response", comment)
         except Exception as e:
             logger.error(f"Error sending comment: {e}")
+
+    async def _post_comment(self, issue_id: str, comment: str) -> None:
+        """Post a comment to a Linear issue; raises when Linear did not take it."""
+        mutation = """mutation($input: CommentCreateInput!) {
+          commentCreate(input: $input) {
+            success
+            comment { id url }
+          }
+        }"""
+        data = await self._gql_query(
+            mutation, {"input": {"issueId": issue_id, "body": comment}}
+        )
+        if not ((data or {}).get("commentCreate") or {}).get("success"):
+            raise RuntimeError("Linear did not accept the comment")
+        logger.info(f"Comment posted to issue {issue_id}")
 
     async def _update_agent_session(self, session_id: str, activity_type: str, content: str) -> None:
         """Update agent session with activity."""
@@ -523,7 +499,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # the reply in the outbound DLQ on permanent failure instead of
             # dropping it.
             await self.deliver_outbound(
-                lambda: self._send_comment(channel_id, text),
+                lambda: self._post_comment(channel_id, text),
                 channel_id=channel_id,
                 reply_text=text,
                 thread_id=thread_id,

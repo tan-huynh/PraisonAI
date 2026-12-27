@@ -15,7 +15,26 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from ..llm.model_providers import DEFAULT_MODEL
+
 logger = get_logger(__name__)
+
+
+def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize litellm completion kwargs via the shared Chat Completions helper."""
+    from ..llm.model_capabilities import is_gpt6_luna_model
+    from ..llm.openai_client import _normalize_chat_params
+
+    _normalize_chat_params(params)
+    if "reasoning_effort" in params:
+        allowed = list(params.get("allowed_openai_params") or [])
+        if "reasoning_effort" not in allowed:
+            allowed.append("reasoning_effort")
+        params["allowed_openai_params"] = allowed
+        if is_gpt6_luna_model(params.get("model") or ""):
+            # A LiteLLM whose model list predates Luna refuses any temperature.
+            params.setdefault("drop_params", True)
+    return params
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),
 # leading bullets/whitespace, and case variations - the default output style of
@@ -136,11 +155,11 @@ If no suggestions are needed, write "SUGGESTIONS: None"
         Initialize the grader.
         
         Args:
-            model: LLM model to use for grading (default: gpt-4o-mini)
+            model: LLM model to use for grading (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1 for consistency)
             max_tokens: Maximum tokens for LLM response
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
         self.temperature = temperature
         self.max_tokens = max_tokens
     
@@ -237,6 +256,32 @@ EXPECTED OUTPUT (ideal response):
                 "Install with: pip install litellm"
             )
     
+    def _completion_params(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Build the litellm completion arguments for ``messages``."""
+        return _normalize_litellm_params({
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        })
+    
+    @staticmethod
+    def _grading_error(
+        error: Exception,
+        input_text: str,
+        output: str,
+        expected_output: Optional[str],
+    ) -> GradeResult:
+        """Build the result for a grading call that failed."""
+        return GradeResult(
+            score=5.0,
+            reasoning=f"Grading error: {str(error)}",
+            suggestions=[],
+            input_text=input_text,
+            output=output,
+            expected_output=expected_output,
+        )
+    
     def _make_llm_call(self, messages: List[Dict[str, str]]) -> str:
         """
         Make an LLM call with chat-style messages.
@@ -257,10 +302,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **self._completion_params(messages)
             )
             
             return response.choices[0].message.content or ""
@@ -292,10 +334,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -303,14 +342,7 @@ EXPECTED OUTPUT (ideal response):
             
         except Exception as e:
             logger.warning(f"Grading failed: {e}")
-            return GradeResult(
-                score=5.0,
-                reasoning=f"Grading error: {str(e)}",
-                suggestions=[],
-                input_text=input_text,
-                output=output,
-                expected_output=expected_output,
-            )
+            return self._grading_error(e, input_text, output, expected_output)
     
     async def grade_async(
         self,
@@ -335,10 +367,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = await litellm.acompletion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -346,14 +375,20 @@ EXPECTED OUTPUT (ideal response):
             
         except Exception as e:
             logger.warning(f"Async grading failed: {e}")
-            return GradeResult(
-                score=5.0,
-                reasoning=f"Grading error: {str(e)}",
-                suggestions=[],
-                input_text=input_text,
-                output=output,
-                expected_output=expected_output,
-            )
+            return self._grading_error(e, input_text, output, expected_output)
+
+def _parse_score_value(value: str) -> Optional[float]:
+    """Read a 1-10 score from a judge's field value.
+
+    Accepts decorated forms such as ``9/10``, ``[9]`` and ``**9**``. Returns
+    ``None`` when there is no leading number or the value is a range (``8-9``).
+    """
+    text = re.sub(r"""[*_`'"“”‘’]""", " ", value)
+    number = re.match(r'[\s\[(]*([+-]?\d+(?:\.\d+)?)', text)
+    if not number or re.match(r'[\s\])]*[-–—][\s\[(]*\d', text[number.end():]):
+        return None
+    return max(1.0, min(10.0, float(number.group(1))))
+
 
 def _extract_score_reasoning(response_text: str) -> tuple:
     """
@@ -389,13 +424,10 @@ def _extract_score_reasoning(response_text: str) -> tuple:
             value = match.group(2).strip().strip('*_`').strip()
 
             if field_name == 'score':
-                number = re.search(r'-?\d+(?:\.\d+)?', value)
-                if number:
-                    try:
-                        score = max(1.0, min(10.0, float(number.group(0))))
-                        score_parsed = True
-                    except ValueError:
-                        pass
+                parsed = _parse_score_value(value)
+                if parsed is not None:
+                    score = parsed
+                    score_parsed = True
                 in_reasoning = False
                 in_suggestions = False
             elif field_name == 'reasoning':

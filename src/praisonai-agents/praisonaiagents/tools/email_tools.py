@@ -41,6 +41,7 @@ def _parse_email_list(emails: Union[str, List[str]]) -> List[str]:
     if isinstance(emails, str):
         return [email.strip() for email in emails.split(',') if email.strip()]
     return [email.strip() for email in emails if email and email.strip()]
+parse_email_list = _parse_email_list  # public name for other PraisonAI packages (G-22); the private name stays
 
 def _detect_backend() -> str:
     """Detect which email backend is available.
@@ -347,13 +348,26 @@ def _get_imap_config():
     imap_port = int(os.environ.get("EMAIL_IMAP_PORT", str(default_imap[1])))
     return email_addr, password, imap_server, imap_port
 
-def _imap_connect(readonly: bool = True):
-    """Connect to IMAP and select INBOX. Returns (mail, email_addr)."""
+def _imap_connect(readonly: bool = True, folder: str = "INBOX"):
+    """Connect to IMAP and select ``folder``. Returns (mail, email_addr)."""
     import imaplib
     email_addr, password, imap_server, imap_port = _get_imap_config()
     mail = imaplib.IMAP4_SSL(imap_server, imap_port)
     mail.login(email_addr, password)
-    mail.select("INBOX", readonly=readonly)
+    # imaplib sends the name as is and only accepts ASCII: encode it as
+    # modified UTF-7 and quote it so "Sent Items" or "Envoyés" stays one argument.
+    status, _ = mail.select(_imap_quote(_imap_utf7_encode(folder)), readonly=readonly)
+    if status != "OK":
+        try:
+            mail.logout()
+        except Exception:
+            # The server may already have dropped us; keep the folder error.
+            logger.debug("IMAP logout failed after select error", exc_info=True)
+            try:
+                mail.shutdown()
+            except Exception:
+                logger.debug("IMAP shutdown failed after logout error", exc_info=True)
+        raise ValueError(f"Could not open mailbox folder: {folder}")
     return mail, email_addr
 
 def _decode_header_value(raw_value: str) -> str:
@@ -422,10 +436,10 @@ def _smtp_send_email(to: str, subject: str, body: str, cc: Optional[Union[str, L
         logger.error(f"Failed to send SMTP email to {to}: {e}")
         return f"Failed to send email: {e}"
 
-def _smtp_list_emails(limit: int = 10) -> str:
+def _smtp_list_emails(limit: int = 10, folder: str = "INBOX") -> str:
     import email as email_lib
     try:
-        mail, _ = _imap_connect(readonly=True)
+        mail, _ = _imap_connect(readonly=True, folder=folder)
         status, data = mail.search(None, "ALL")
         if status != "OK" or not data[0]:
             mail.logout()
@@ -465,7 +479,7 @@ def _smtp_read_email(message_id: str) -> str:
         mail, _ = _imap_connect(readonly=True)
         # Search by Message-ID header
         search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
-        status, data = mail.search(None, f'HEADER Message-ID "{search_id}"')
+        status, data = mail.search(None, "HEADER", "Message-ID", _imap_quote(search_id))
         if status != "OK" or not data[0]:
             mail.logout()
             return f"Email not found with Message-ID: {message_id}"
@@ -496,7 +510,7 @@ def _smtp_reply_email(message_id: str, body: str) -> str:
         # Read original email to get sender and subject
         mail, email_addr = _imap_connect(readonly=True)
         search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
-        status, data = mail.search(None, f'HEADER Message-ID "{search_id}"')
+        status, data = mail.search(None, "HEADER", "Message-ID", _imap_quote(search_id))
         if status != "OK" or not data[0]:
             mail.logout()
             return f"Original email not found: {message_id}"
@@ -532,11 +546,44 @@ def _smtp_reply_email(message_id: str, body: str) -> str:
         return f"Failed to reply: {e}"
 
 def _imap_sanitize(value: str) -> str:
-    """Strip characters that break IMAP quoted-string search criteria."""
-    cleaned = value.replace('"', "").replace("\\", "")
-    if any(c in cleaned for c in "\r\n\x00"):
+    """Refuse characters that cannot appear in an IMAP quoted string."""
+    if any(c in value for c in "\r\n\x00"):
         raise ValueError("Invalid IMAP search value")
-    return cleaned
+    return value
+
+
+def _imap_utf7_encode(name: str) -> str:
+    """Encode a mailbox name as IMAP modified UTF-7 (RFC 3501 section 5.1.3)."""
+    import base64
+
+    out = []
+    pending = []
+
+    def flush():
+        if pending:
+            raw = "".join(pending).encode("utf-16-be")
+            b64 = base64.b64encode(raw).decode("ascii").rstrip("=").replace("/", ",")
+            out.append(f"&{b64}-")
+            pending.clear()
+
+    for ch in name:
+        if 0x20 <= ord(ch) <= 0x7E:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            pending.append(ch)
+    flush()
+    return "".join(out)
+
+
+def _imap_quote(value: str) -> str:
+    """Quote ``value`` as one IMAP quoted string (RFC 3501): escape ``\\`` and ``"``.
+
+    Every caller-supplied value in a SEARCH goes through this helper, so it stays
+    one argument and cannot add search keys or commands.
+    """
+    escaped = _imap_sanitize(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _smtp_search_emails(
@@ -551,15 +598,12 @@ def _smtp_search_emails(
         # Build IMAP search criteria
         criteria = []
         if from_addr:
-            criteria.append(f'FROM "{_imap_sanitize(from_addr)}"')
+            criteria += ["FROM", _imap_quote(from_addr)]
         if subject:
-            criteria.append(f'SUBJECT "{_imap_sanitize(subject)}"')
+            criteria += ["SUBJECT", _imap_quote(subject)]
         if query:
-            criteria.append(f'TEXT "{_imap_sanitize(query)}"')
-        if not criteria:
-            criteria.append("ALL")
-        search_str = " ".join(criteria)
-        status, data = mail.search(None, search_str)
+            criteria += ["TEXT", _imap_quote(query)]
+        status, data = mail.search(None, *(criteria or ["ALL"]))
         if status != "OK" or not data[0]:
             mail.logout()
             return "No emails matched the search criteria."
@@ -596,24 +640,27 @@ def _smtp_search_emails(
 
 def _smtp_archive_email(message_id: str) -> str:
     try:
-        import imaplib
         mail, email_addr = _imap_connect(readonly=False)
-        search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
-        status, data = mail.search(None, f'HEADER Message-ID "{search_id}"')
-        if status != "OK" or not data[0]:
-            mail.logout()
-            return f"Email not found: {message_id}"
-        uid = data[0].split()[0]
-        # Gmail: copy to All Mail, then delete from INBOX
-        # Other: just mark as \Seen and \Deleted
         domain = email_addr.split("@")[-1].lower()
-        if domain in ("gmail.com", "googlemail.com") or os.environ.get("EMAIL_IMAP_SERVER", "").endswith("gmail.com"):
-            mail.copy(uid, "[Gmail]/All Mail")
-            mail.store(uid, "+FLAGS", "\\Deleted")
-        else:
-            mail.store(uid, "+FLAGS", "(\\Seen \\Deleted)")
-        mail.expunge()
-        mail.logout()
+        is_gmail = domain in ("gmail.com", "googlemail.com") or os.environ.get("EMAIL_IMAP_SERVER", "").endswith("gmail.com")
+        with mail:
+            search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
+            status, data = mail.uid("SEARCH", None, "HEADER", "Message-ID", _imap_quote(search_id))
+            if status != "OK" or not data or not data[0]:
+                return f"Email not found: {message_id}"
+            uid = data[0].split()[0]
+            if is_gmail:
+                status, _ = mail.uid("COPY", uid, _imap_quote("[Gmail]/All Mail"))
+                if status != "OK":
+                    return "Failed to archive email: Gmail did not copy the message to All Mail."
+            flags = r"(\Deleted)" if is_gmail else r"(\Seen \Deleted)"
+            status, _ = mail.uid("STORE", uid, "+FLAGS.SILENT", flags)
+            if status != "OK":
+                return "Failed to archive email: the server did not mark the message for removal."
+            # Gmail supports UIDPLUS, so expunge only the selected message.
+            status, _ = mail.uid("EXPUNGE", uid) if is_gmail else mail.expunge()
+            if status != "OK":
+                return "Failed to archive email: the server did not confirm removal from the inbox."
         logger.info(f"Email archived: {message_id}")
         return f"Email archived successfully (ID: {message_id})"
     except ValueError as e:
@@ -931,12 +978,13 @@ def smtp_read_inbox(limit: int = 10, folder: str = "INBOX") -> str:
 
     Args:
         limit: Maximum number of emails to return (default 10)
-        folder: Mailbox folder to read from (default INBOX)
+        folder: Mailbox folder to read from (default INBOX). Pass the name as
+            shown in the mail client; non-ASCII names are encoded for IMAP.
 
     Returns:
         Summary of recent emails with sender, subject, and preview
     """
-    return _smtp_list_emails(limit)
+    return _smtp_list_emails(limit, folder)
 
 def smtp_search_inbox(
     query: Optional[str] = None,

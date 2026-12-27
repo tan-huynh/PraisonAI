@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from praisonaiagents.config import loader
 
@@ -43,6 +44,38 @@ def test_deep_merge_lists_replace():
     base = {"plugins": {"enabled": ["a", "b"]}}
     override = {"plugins": {"enabled": ["c"]}}
     assert loader._deep_merge(base, override) == {"plugins": {"enabled": ["c"]}}
+
+
+def test_deep_merge_of_mappings_that_contain_themselves():
+    base = yaml.safe_load("m: &x {self: *x, a: 1, b: 1}")
+    override = yaml.safe_load("m: &x {self: *x, b: 2, c: 2}")
+    node = loader._deep_merge(base, override)["m"]
+    assert node["self"] is node
+    assert {k: v for k, v in node.items() if k != "self"} == {"a": 1, "b": 2, "c": 2}
+    assert base["m"]["self"] is base["m"] and "c" not in base["m"]
+    # A mapping that contains itself also merges with a plain one.
+    node = loader._deep_merge(base, {"m": {"self": {"b": 3}}})["m"]
+    assert (node["b"], node["self"]["b"], node["self"]["self"]["b"]) == (1, 3, 1)
+
+
+def test_deep_merge_visits_each_pair_of_shared_mappings_once():
+    text = "\n".join(["l0: &l0 {%s: 1}"] + [f"l{i}: &l{i} {{x: *l{i - 1}, y: *l{i - 1}}}" for i in range(1, 60)])
+    node = loader._deep_merge(yaml.safe_load(text % "a"), yaml.safe_load(text % "b"))["l59"]
+    for _ in range(59):
+        node = node["y"]
+    assert node == {"a": 1, "b": 1}
+
+
+def test_user_and_project_config_that_contain_themselves(tmp_path, monkeypatch):
+    home, project = tmp_path / "home", tmp_path / "project"
+    _write_yaml(home / "config.yaml", "defaults:\n  memory: &m {again: *m, backend: sqlite, user_id: a}\n")
+    _write_yaml(project / ".praisonai" / "config.yaml", "defaults:\n  memory: &m {again: *m, user_id: b}\n")
+    _run_with_dirs(tmp_path, monkeypatch, home, project)
+
+    memory = loader.get_default("memory")
+    node = memory["again"]["again"]
+    assert node["again"] is node
+    assert all((n["backend"], n["user_id"]) == ("sqlite", "b") for n in (memory, memory["again"], node))
 
 
 def _run_with_dirs(tmp_path, monkeypatch, home_dir, cwd_dir):
@@ -100,7 +133,7 @@ def test_ancestor_directory_discovery_nearest_wins(tmp_path, monkeypatch):
     root = tmp_path / "workspace"
     _write_yaml(
         root / ".praisonai" / "config.yaml",
-        "defaults:\n  model: root-model\n  base_url: https://root\n",
+        "defaults:\n  model: root-model\n  memory: true\n",
     )
     nested = root / "sub" / "deep"
     _write_yaml(
@@ -110,9 +143,10 @@ def test_ancestor_directory_discovery_nearest_wins(tmp_path, monkeypatch):
     _run_with_dirs(tmp_path, monkeypatch, home, nested)
 
     raw = loader._load_config()
-    # Nearest (nested) wins for model; ancestor base_url falls through.
+    # Nearest (nested) wins for model; an ancestor-only key falls through.
+    # (base_url is a trust key, honoured from the user config only.)
     assert raw["defaults"]["model"] == "nested-model"
-    assert raw["defaults"]["base_url"] == "https://root"
+    assert raw["defaults"]["memory"] is True
 
 
 def test_write_target_prefers_highest_precedence_file(tmp_path, monkeypatch):

@@ -16,6 +16,7 @@ from ._wrapper_checks import (
     skip_if_no_wrapper,
     skip_if_no_bot_package,
     bots_config_schema as _bots_config_schema,
+    load_bot_yaml,
 )
 
 
@@ -146,17 +147,41 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
     try:
         load_and_validate_gateway_yaml = _bots_config_schema().load_and_validate_gateway_yaml
         validated_config = load_and_validate_gateway_yaml(config_path)
+        from praisonai_code._bot_bridge import optional_bot_attr
+
+        pairing_note, access_note = (
+            optional_bot_attr("praisonai_bot.bots._channel_access", name)
+            for name in ("pairing_note", "access_note"))
         
         security_issues = []
         warnings = []
         
         for channel_name, channel in validated_config.channels.items():
-            # Check for open allowlists (CRITICAL)
+            platform = str(getattr(channel, "platform", None) or channel_name).lower()
+            # Channels that answer people whom the default policy does not cover.
+            note = access_note(channel, platform) if access_note else ""
+            if note:
+                warnings.append(f"{channel_name}: {note}")
+            # Check for open allowlists. Only unknown_user_policy=allow opens
+            # the bot to everyone; the default deny drops unknown DMs (Issue #5092).
             if not channel.allowed_users and not channel.allowlist and not channel.blocklist:
-                security_issues.append(
-                    f"{channel_name}: No user restrictions - bot responds to EVERYONE!"
-                )
+                policy = (channel.unknown_user_policy or "deny").lower()
+                if policy == "allow":
+                    security_issues.append(
+                        f"{channel_name}: No user restrictions - bot responds to EVERYONE!"
+                    )
+                elif policy != "pair" and not note:  # deny (default), mirrors runtime fallback
+                    warnings.append(
+                        f"{channel_name}: No allowed_users and unknown_user_policy=deny "
+                        "- DMs from unknown users are dropped"
+                    )
                 
+            # ``pair`` on a channel that cannot run the pairing exchange.
+            opened = platform == "whatsapp" and getattr(channel, "whatsapp_mode", None) == "web" and any(
+                getattr(channel, key, None) for key in ("allowed_numbers", "allowed_groups", "respond_to_all"))
+            if pairing_note and not opened and (note := pairing_note(channel, platform)):
+                warnings.append(f"{channel_name}: {note}")
+
             # Check for overly permissive group policies (WARNING)
             if channel.group_policy == "respond_all":
                 warnings.append(
@@ -253,10 +278,8 @@ def check_gateway_config_migration(config: DoctorConfig) -> CheckResult:
         )
         
     try:
-        import yaml
         import copy
-        with open(config_path) as f:
-            raw = yaml.safe_load(f) or {}
+        raw = load_bot_yaml(config_path) or {}
         
         # Deep copy to preserve original for comparison
         original = copy.deepcopy(raw)
@@ -347,19 +370,23 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         
     try:
         import re
+        import yaml
         from praisonai_code.cli.utils.env_utils import load_env_file
         
         # Load .env file first to ensure all env vars are available
         try:
             load_env_file()
-        except:
+        except Exception:
             pass  # .env file might not exist, continue anyway
         
         with open(config_path) as f:
             content = f.read()
             
-        # Find all ${VAR} references
+        # Find all ${VAR} references, those from $include files too
         env_refs = re.findall(r'\$\{([^}]+)\}', content)
+        root = yaml.safe_load(content) if "$include" in content else None
+        if isinstance(root, dict) and "$include" in root:
+            env_refs = re.findall(r'\$\{([^}]+)\}', repr(load_bot_yaml(config_path)))
         
         if not env_refs:
             return CheckResult(

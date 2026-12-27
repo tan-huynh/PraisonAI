@@ -59,26 +59,19 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 from ._resilience import (
     BackoffPolicy,
-    LocalDeadLetterPolicy,
     compute_backoff,
     is_permanent_target_failure,
     is_recoverable_error,
     server_retry_after,
 )
 
-try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
-    from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
-except Exception:  # pragma: no cover - only when core predates the shared policy
-    # Core installs older than the policy (the dependency floor
-    # ``praisonaiagents>=1.6.152`` admits them) lack this symbol; fall back to
-    # the dependency-free local policy so the age gate still holds instead of
-    # silently reverting to attempt-only dead-lettering.
-    AttemptAndAgeDeadLetterPolicy = LocalDeadLetterPolicy  # type: ignore[assignment,misc]
+from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +79,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_SIZE = 50_000
 _DEFAULT_MAX_ATTEMPTS = 5
+_SEND_CLAIM_SECONDS = 300
 # Issue #3519: a recoverable/transient failure must be BOTH attempt-exhausted
 # AND at least this old before it is dead-lettered, so a brief channel outage
 # no longer permanently drops deliverable messages. 6h ≫ any realistic channel
@@ -174,8 +168,8 @@ class OutboundQueue:
         dead_letter_policy: Optional[Any] = None,
         read_only: bool = False,
     ) -> None:
-        # Operator inspection (``list``/``stats``) must NEVER run crash recovery
-        # on a live database: flipping in-flight ``sending`` rows to
+        # Operator CLI opens (``list``/``stats``/``retry``/``purge``) must NEVER
+        # run crash recovery on a live database: flipping in-flight ``sending`` rows to
         # ``recovered`` while the owning gateway is mid-send lets a later drain
         # re-claim and duplicate a message. ``read_only=True`` opens the store
         # for reads without the ``sending``→``recovered`` migration; targeted
@@ -189,18 +183,15 @@ class OutboundQueue:
         self.backoff = backoff or BackoffPolicy()
         # Issue #3519: dead-letter only when BOTH attempt-exhausted AND old
         # enough, so a transient channel outage no longer drops deliverable
-        # traffic. An explicit policy wins; otherwise build the core default
-        # (or fall back to attempt-only if core is unavailable).
+        # traffic. An explicit policy wins; otherwise build the core default.
         self.dead_letter_min_age = max(0.0, float(dead_letter_min_age))
         if dead_letter_policy is not None:
             self._dead_letter_policy = dead_letter_policy
-        elif AttemptAndAgeDeadLetterPolicy is not None:
+        else:
             self._dead_letter_policy = AttemptAndAgeDeadLetterPolicy(
                 max_attempts=self.max_attempts,
                 min_age_seconds=self.dead_letter_min_age,
             )
-        else:  # pragma: no cover - core always present in full installs
-            self._dead_letter_policy = None
         if ordering not in ("strict", "best_effort"):
             raise ValueError(
                 f"ordering must be 'strict' or 'best_effort', got {ordering!r}"
@@ -305,45 +296,69 @@ class OutboundQueue:
         if metadata is None:
             metadata = {}
         
-        # Create synchronous version for thread pool
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._sync_enqueue, idempotency_key, target, payload, metadata, lane_key)
-    
-    def _sync_enqueue(self, idempotency_key: str, target: str, payload: Dict[str, Any], metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None) -> str:
-        """Synchronous version of enqueue for thread pool execution."""
+        key, _ = await asyncio.to_thread(
+            self._sync_enqueue, idempotency_key, target, payload, metadata, lane_key,
+        )
+        return key
+
+    async def _enqueue_for_send(
+        self,
+        idempotency_key: str,
+        target: str,
+        payload: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]],
+    ) -> Tuple[str, str]:
+        """Persist and atomically claim a new row for immediate delivery."""
+        return await asyncio.to_thread(
+            self._sync_enqueue, idempotency_key, target, payload, metadata or {}, None, True,
+        )
+
+    def _sync_enqueue(
+        self, idempotency_key: str, target: str, payload: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None,
+        claim: bool = False, failed: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """Enqueue in SQLite and return the tracking key and delivery decision.
+
+        ``failed`` is the error of a send that was tried before: the row starts
+        as failed, so its wait counts from the moment it exists.
+        """
         lane = lane_key if lane_key is not None else target
         with self._lock, closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._evict_expired_locked(conn)
-                
-                # Try to insert - will fail on duplicate idempotency_key
+                now = time.time()
                 cur = conn.execute("""
-                    INSERT INTO outbound_queue(ts, idempotency_key, target, 
-                                              payload, metadata, status, lane_key)
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                    INSERT INTO outbound_queue(ts, idempotency_key, target, payload,
+                                               metadata, status, lane_key, last_attempt,
+                                               attempts, error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    time.time(), idempotency_key, target,
-                    json.dumps(payload), json.dumps(metadata), lane
+                    now, idempotency_key, target, json.dumps(payload), json.dumps(metadata),
+                    "sending" if claim else "failed" if failed else "pending", lane,
+                    now if claim or failed else None, int(bool(failed)), failed,
                 ))
-                
+
                 entry_id = cur.lastrowid
                 self._evict_overflow_locked(conn)
                 conn.commit()
-                
-                # Return a key for tracking operations
-                return f"{target}:{idempotency_key}:{entry_id}"
-                
+                return f"{target}:{idempotency_key}:{entry_id}", "claimed" if claim else "pending"
+
             except sqlite3.IntegrityError:
-                # Duplicate idempotency key - return existing entry
                 conn.rollback()
-                cur = conn.execute("""
-                    SELECT id FROM outbound_queue 
-                    WHERE idempotency_key = ?
-                """, (idempotency_key,))
-                row = cur.fetchone()
+                row = conn.execute("""
+                    SELECT id, target, status FROM outbound_queue WHERE idempotency_key = ?
+                """, (idempotency_key,)).fetchone()
                 if row:
-                    return f"{target}:{idempotency_key}:{row[0]}"
+                    entry_id, existing_target, state = row
+                    if existing_target != target:
+                        if claim:
+                            logger.warning("An outbound idempotency key is already used by another destination")
+                        decision = "conflict"
+                    else:
+                        decision = "sent" if state == "sent" else "pending"
+                    return f"{target}:{idempotency_key}:{entry_id}", decision
                 raise
             except Exception:
                 conn.rollback()
@@ -442,13 +457,15 @@ class OutboundQueue:
     
     async def drain(
         self,
-        sender: Callable[[str, Dict[str, Any]], Awaitable[bool]],
+        sender: Callable[..., Awaitable[bool]],
         limit: Optional[int] = None,
         *,
         reconciler: Optional[Callable[[OutboundEntry], Awaitable[bool]]] = None,
         recovery_annotator: Optional[
             Callable[[OutboundEntry, Dict[str, Any]], Dict[str, Any]]
         ] = None,
+        _checkpoint: bool = False,  # Pass a claim-scoped save callback to the sender.
+        _accept: Optional[Callable[[OutboundEntry], bool]] = None,  # Leave other rows alone.
     ) -> Tuple[int, int]:
         """Process pending messages.
         
@@ -481,6 +498,8 @@ class OutboundQueue:
         succeeded = failed = 0
         
         for entry in entries:
+            if _accept is not None and not _accept(entry):
+                continue
             # Dead-letter decision (Issue #3519): a recoverable/transient
             # failure is only terminal once it is BOTH attempt-exhausted AND
             # genuinely old, so a brief channel outage keeps retrying under
@@ -491,6 +510,10 @@ class OutboundQueue:
                 if self._should_dead_letter(entry):
                     self._mark_permanent_failure(
                         entry.id, "Max attempts exceeded"
+                    )
+                    logger.error(
+                        "Gave up on queued message to %s after %d attempts: %s",
+                        entry.target, entry.attempts, entry.error,
                     )
                     failed += 1
                     continue
@@ -510,9 +533,10 @@ class OutboundQueue:
                     # Not ready for retry yet
                     continue
             
-            # Claim the entry to prevent concurrent processing
+            # Claim the snapshot so a concurrent send cannot leave us with stale progress.
             key = f"{entry.target}:{entry.idempotency_key}:{entry.id}"
-            if not self._claim_entry(key, entry.id):
+            claimed_at = self._claim_entry(key, entry)
+            if claimed_at is None:
                 continue
             
             # Effectively-once: an entry recovered from a mid-send crash may have
@@ -573,7 +597,11 @@ class OutboundQueue:
                             f"recovery_annotator failed for {key}: {e}; "
                             f"sending unlabelled"
                         )
-                success = await sender(entry.target, payload)
+                if _checkpoint:
+                    save = partial(self._save_claim_payload, entry.id, claimed_at)
+                    success = await sender(entry.target, payload, save)
+                else:
+                    success = await sender(entry.target, payload)
                 
                 if success:
                     await self.mark_sent(key)
@@ -590,15 +618,15 @@ class OutboundQueue:
                     failed += 1
                     
             except Exception as e:
-                # Check if error is permanent
-                permanent = not is_recoverable_error(e)
+                mandated = server_retry_after(e)
+                # A platform that says when to try again has not refused for good.
+                permanent = mandated is None and not is_recoverable_error(e)
                 # Persist any server-mandated wait from the *live* exception
                 # (structured Telegram parameters / HTTP Retry-After headers are
                 # lost once only str(e) is stored). Append it in a form the
                 # text fallback in server_retry_after() recovers on the next
                 # drain so the gate honours the platform's throttle.
                 error_text = str(e)
-                mandated = server_retry_after(e)
                 if mandated is not None and "retry_after" not in error_text.lower():
                     error_text = f"{error_text} [retry_after: {mandated:g}]"
                 await self.mark_failed(
@@ -617,20 +645,36 @@ class OutboundQueue:
         return succeeded, failed
     
     # ── Internal Implementation ────────────────────────────────────
-    def _claim_entry(self, key: str, entry_id: int) -> bool:
+    async def _save_claim_payload(
+        self, entry_id: int, claimed_at: float, payload: Dict[str, Any],
+    ) -> None:
+        def save(encoded: str) -> None:
+            with self._lock, closing(self._connect()) as conn:
+                cursor = conn.execute(
+                    "UPDATE outbound_queue SET payload = ? "
+                    "WHERE id = ? AND status = 'sending' AND last_attempt = ?",
+                    (encoded, entry_id, claimed_at),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("Outbound claim no longer owns this message")
+                conn.commit()
+
+        await asyncio.to_thread(save, json.dumps(payload))
+
+    def _claim_entry(self, key: str, entry: OutboundEntry) -> Optional[float]:
         """Claim an entry to prevent concurrent processing."""
         with self._lock:
             now = time.time()
             # Check if already claimed
             if key in self._active_claims:
                 claim_age = now - self._active_claims[key]
-                if claim_age < 300:  # 5 minute claim timeout
-                    return False
+                if claim_age < _SEND_CLAIM_SECONDS:
+                    return None
             
             # Claim it
             self._active_claims[key] = now
             
-            stale_claim_cutoff = now - 300  # mirrors _get_pending_entries
+            stale_claim_cutoff = now - _SEND_CLAIM_SECONDS
             with closing(self._connect()) as conn:
                 # Claim retryable rows, plus stale 'sending' rows whose owning
                 # process died without recording a terminal status. Without the
@@ -639,22 +683,22 @@ class OutboundQueue:
                 cur = conn.execute("""
                     UPDATE outbound_queue
                     SET status = 'sending', last_attempt = ?
-                    WHERE id = ? AND (
+                    WHERE id = ? AND status = ? AND last_attempt IS ? AND (
                         status IN ('pending', 'recovered', 'failed')
                         OR (
                             status = 'sending'
                             AND (last_attempt IS NULL OR last_attempt <= ?)
                         )
                     )
-                """, (now, entry_id, stale_claim_cutoff))
+                """, (now, entry.id, entry.status, entry.last_attempt, stale_claim_cutoff))
                 
                 if cur.rowcount == 0:
                     # Already being processed
                     self._active_claims.pop(key, None)
-                    return False
+                    return None
                 conn.commit()
                     
-            return True
+            return now
     
     def _classify_error(self, error: Optional[str]) -> str:
         """Classify a stored error string for the dead-letter policy.
@@ -678,11 +722,8 @@ class OutboundQueue:
     def _should_dead_letter(self, entry: OutboundEntry) -> bool:
         """Whether an attempt-exhausted entry may be dead-lettered now.
 
-        Consults the injected dead-letter policy (Issue #3519). Falls back to
-        the legacy attempt-count-only behaviour if core is unavailable.
+        Consults the injected dead-letter policy (Issue #3519).
         """
-        if self._dead_letter_policy is None:  # pragma: no cover - full installs have core
-            return True
         decision = self._dead_letter_policy.should_dead_letter(
             attempts=entry.attempts,
             first_seen_epoch=entry.ts,
@@ -713,7 +754,7 @@ class OutboundQueue:
         preserved with no per-lane gate.
         """
         with self._lock, closing(self._connect()) as conn:
-            stale_claim_cutoff = time.time() - 300  # 5 minute stale claim timeout
+            stale_claim_cutoff = time.time() - _SEND_CLAIM_SECONDS
             select_cols = """
                 SELECT id, ts, idempotency_key, target, payload, metadata,
                        status, attempts, last_attempt, error, sent_at

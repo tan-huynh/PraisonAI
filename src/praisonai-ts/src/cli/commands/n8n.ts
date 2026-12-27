@@ -4,6 +4,8 @@
  */
 
 import { N8NIntegration, createN8NIntegration } from '../features/n8n-integration';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
   const subcommand = args[0] || 'help';
@@ -27,8 +29,7 @@ async function handleTrigger(args: string[], options: Record<string, unknown>, i
   const payloadStr = args[1] || '{}';
 
   if (!webhookId) {
-    console.error('Error: Webhook ID is required');
-    process.exit(1);
+    fail('Webhook ID is required', isJson);
   }
 
   let payload: Record<string, unknown>;
@@ -46,6 +47,7 @@ async function handleTrigger(args: string[], options: Record<string, unknown>, i
 
   if (isJson) {
     console.log(JSON.stringify(result, null, 2));
+    if (!result.success) process.exitCode = 1;
   } else {
     if (result.success) {
       console.log(`✓ Webhook triggered: ${webhookId}`);
@@ -123,21 +125,9 @@ function showHelp(isJson: boolean): void {
     ]
   };
 
-  if (isJson) {
-    console.log(JSON.stringify(help, null, 2));
-  } else {
-    console.log('N8N - Workflow integration\n');
-    console.log('Subcommands:');
-    for (const [cmd, desc] of Object.entries(help.subcommands)) {
-      console.log(`  ${cmd.padEnd(12)} ${desc}`);
-    }
-    console.log('\nFlags:');
-    for (const [flag, desc] of Object.entries(help.flags)) {
-      console.log(`  ${flag.padEnd(12)} ${desc}`);
-    }
-    console.log('\nExamples:');
-    for (const ex of help.examples) {
-      console.log(`  ${ex}`);
-    }
-  }
+  printPlainHelp(isJson, help, 'N8N - Workflow integration', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Flags:', entries: help.flags },
+    { label: 'Examples:', items: help.examples }
+  ]);
 }

@@ -153,6 +153,46 @@ class TestRetry:
         assert res.ok and res.message_id == "ok"
 
 
+class TestRetryWaitCap:
+    """A platform ``retry_after`` must never pin the delivery coroutine."""
+
+    @staticmethod
+    def _record_sleeps(monkeypatch):
+        slept = []
+
+        async def fake_sleep(delay):
+            slept.append(delay)
+
+        monkeypatch.setattr(
+            "praisonaiagents.bots.base.asyncio.sleep", fake_sleep
+        )
+        return slept
+
+    def test_long_retry_after_returned_not_slept(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=99, retry_after=600)
+        res = run(bot.deliver("c1", "hi"))
+        assert slept == []
+        assert not res.ok
+        assert res.retryable is True
+        assert res.retry_after == 600
+        assert bot.sends == []
+
+    def test_retry_after_within_cap_is_honoured(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=1, retry_after=5)
+        res = run(bot.deliver("c1", "hi"))
+        assert res.ok
+        assert slept == [5]
+
+    def test_backoff_is_clamped_to_cap(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=99)
+        bot.retry_base_delay = 1000
+        run(bot.deliver("c1", "hi"))
+        assert slept == [120.0] * (bot.max_retries - 1)
+
+
 class TestEditDelete:
     def test_edit_not_supported_fallback(self):
         class NoEdit(RecordingBot):
@@ -209,6 +249,20 @@ class TestCapabilityContract:
         violations = verify_capability_contract(Unbacked())
         assert any("supports_edit" in v for v in violations)
         assert any("supports_delete" in v for v in violations)
+
+    def test_explicit_reaction_support_requires_a_backing_method(self):
+        from praisonaiagents.bots import verify_capability_contract
+
+        class Unbacked(RecordingBot):
+            capabilities = PlatformCapabilities.from_dict({"supports_reactions": True})
+
+        class Backed(Unbacked):
+            async def add_reaction(self, channel_id, message_id, emoji):
+                return True
+
+        violations = verify_capability_contract(Unbacked())
+        assert any("supports_reactions" in v and "add_reaction" in v for v in violations)
+        assert verify_capability_contract(Backed()) == []
 
     def test_enforce_raises_capability_contract_error(self):
         from praisonaiagents.bots import (
@@ -355,3 +409,99 @@ class TestDeliverAggregatesOutcome:
         bot = QueuingBot()
         result = asyncio.run(bot.deliver("c1", "hello"))
         assert result.status == "sent"
+
+
+class TestRuntimeContractDefaults:
+    """Issue #5984: a minimal subclass satisfies what Bot/BotOS drive."""
+
+    def test_runtime_methods_present(self):
+        bot = RecordingBot()
+        for name in ("start", "stop", "send_message", "probe", "health"):
+            assert callable(getattr(bot, name))
+
+    def test_start_runs_until_stop(self):
+        async def scenario():
+            bot = RecordingBot()
+            task = asyncio.ensure_future(bot.start())
+            await asyncio.sleep(0.01)
+            assert bot.connected and not task.done()
+            health = await bot.health()
+            assert health.ok and health.is_running
+            assert (await bot.probe()).ok
+            await bot.stop()
+            await asyncio.wait_for(task, 1)
+            assert not bot.connected
+            assert not (await bot.health()).is_running
+
+        run(scenario())
+
+    def test_start_raises_when_connect_fails(self):
+        class NoConnect(RecordingBot):
+            async def connect(self, *, is_reconnect=False):
+                return False
+
+        with pytest.raises(ConnectionError):
+            run(NoConnect().start())
+
+    def test_stop_during_connect_is_honoured(self):
+        async def scenario():
+            gate = asyncio.Event()
+
+            class SlowConnect(RecordingBot):
+                async def connect(self, *, is_reconnect=False):
+                    await gate.wait()
+                    return await super().connect(is_reconnect=is_reconnect)
+
+            bot = SlowConnect()
+            task = asyncio.ensure_future(bot.start())
+            await asyncio.sleep(0.01)
+            await bot.stop()
+            gate.set()
+            await asyncio.wait_for(task, 1)
+            assert not bot.connected
+
+        run(scenario())
+
+    def test_cancelled_start_disconnects(self):
+        async def scenario():
+            bot = RecordingBot()
+            task = asyncio.ensure_future(bot.start())
+            await asyncio.sleep(0.01)
+            assert bot.connected
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not bot.connected
+            assert not (await bot.health()).is_running
+
+        run(scenario())
+
+    def test_send_message_routes_through_deliver(self):
+        bot = RecordingBot()
+        res = run(bot.send_message("c1", "hello", reply_to="r1", thread_id="t1"))
+        assert res.ok and res.status == "sent"
+        assert bot.sends == [("c1", "hello", "r1")]
+
+    def test_probe_round_trips_when_not_running(self):
+        bot = RecordingBot()
+        res = run(bot.probe())
+        assert res.ok and not bot.connected
+
+        class BadCreds(RecordingBot):
+            async def connect(self, *, is_reconnect=False):
+                raise RuntimeError("401 unauthorized")
+
+        res = run(BadCreds().probe())
+        assert not res.ok and "401" in res.error
+
+    def test_probe_timeout_still_disconnects(self):
+        class Hangs(RecordingBot):
+            async def connect(self, *, is_reconnect=False):
+                self.connected = True  # partially opened resource
+                await asyncio.sleep(10)
+                return True
+
+        bot = Hangs()
+        with pytest.raises(asyncio.TimeoutError):
+            run(asyncio.wait_for(bot.probe(), 0.05))
+        assert not bot.connected

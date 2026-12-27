@@ -14,6 +14,7 @@ per-process bearer token, and auto-shuts down after an idle timeout.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
@@ -23,7 +24,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlsplit
 
+from .client import RuntimeResult
 from .descriptor import RuntimeDescriptor, get_runtime_version
+
+
+logger = logging.getLogger(__name__)
 
 
 class SessionEventHub:
@@ -115,6 +120,28 @@ def _apply_cold_path_parity(config: Dict[str, Any]) -> None:
         pass
 
 
+def _enable_live_control(config: Dict[str, Any]) -> None:
+    """Let an attached client steer or interrupt a live turn.
+
+    Reuses the core seams: ``message_steering`` queues guidance drained between
+    tool iterations, and an ``InterruptController`` provides cooperative cancel.
+    """
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    config["message_steering"] = True
+    config["interrupt_controller"] = InterruptController()
+
+
+def _definitions_fingerprint() -> Any:
+    """Fingerprint of rules/definition files, or ``None`` when unavailable."""
+    try:
+        from ..cli.features.custom_definitions import definitions_fingerprint
+
+        return definitions_fingerprint()
+    except Exception:
+        return None
+
+
 class WarmRuntime:
     """Holds warm agent state and executes prompts for the runtime server."""
 
@@ -132,9 +159,32 @@ class WarmRuntime:
         # Model each session agent was built with, so a later run that overrides
         # the model rebuilds the agent instead of silently reusing the old one.
         self._session_models: Dict[str, Optional[str]] = {}
+        # Fingerprint of rules/tools/definition files the cached agents were
+        # built from; a change drops them so edits apply on the next run.
+        self._definitions_fingerprint = _definitions_fingerprint()
         self.last_activity = time.time()
         # Event hub used to fan out live session events to attached clients.
         self.hub = hub or SessionEventHub()
+        # Event-stream id -> agents currently executing a turn for it, so an
+        # attached client can steer/interrupt the live turn. A list because two
+        # runs (different sessions/models) may share one ``--attach`` label.
+        self._live: Dict[str, List[Any]] = {}
+
+    def _refresh_if_definitions_changed(self) -> None:
+        """Drop warm agents when rules/tools/definition files were edited.
+
+        Session agents rehydrate their history from the session store on
+        rebuild, so this only refreshes the project context, not the
+        conversation.
+        """
+        fingerprint = _definitions_fingerprint()
+        with self._lock:
+            if fingerprint == self._definitions_fingerprint:
+                return
+            self._definitions_fingerprint = fingerprint
+            self._agents.clear()
+            self._session_agents.clear()
+            self._session_models.clear()
 
     def _agent_key(self, model: Optional[str]) -> str:
         return model or self._default_model or "__default__"
@@ -156,6 +206,7 @@ class WarmRuntime:
                 if resolved:
                     config["llm"] = resolved
                 _apply_cold_path_parity(config)
+                _enable_live_control(config)
                 agent = Agent(**config)
                 self._agents[key] = agent
             return agent
@@ -208,6 +259,7 @@ class WarmRuntime:
         if resolved:
             config["llm"] = resolved
         _apply_cold_path_parity(config)
+        _enable_live_control(config)
         agent = Agent(**config)
 
         # Rehydrate prior history + wire persistence via the shared CLI helper.
@@ -238,6 +290,72 @@ class WarmRuntime:
         with self._lock:
             self._session_agents.pop(session_id, None)
             self._session_models.pop(session_id, None)
+
+    def _start_live(self, agent: Any, prompt: str, stream_id: Optional[str]) -> Any:
+        """Run ``agent.start`` while registered as a live turn for ``stream_id``.
+
+        Any interrupt or steering left over from a previous turn is cleared first
+        so it cannot leak into this one (the warm agent is reused across turns
+        and, on the anonymous path, across clients).
+
+        A turn that a limit or a cancel cut raises on every model route.
+        """
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+        _reset_live_control(agent)
+        if stream_id:
+            with self._lock:
+                self._live.setdefault(stream_id, []).append(agent)
+        try:
+            return chat_or_raise_if_cut(agent, prompt, _method="start")
+        finally:
+            if stream_id:
+                with self._lock:
+                    live = self._live.get(stream_id, [])
+                    if agent in live:
+                        live.remove(agent)
+                    if not live:
+                        self._live.pop(stream_id, None)
+            _reset_live_control(agent)
+
+    def steer(self, stream_id: str, message: str, priority: int = 5) -> bool:
+        """Queue a steering message into the live turn(s) for ``stream_id``.
+
+        Returns False when no turn is running for that id.
+        """
+        # Lookup and delivery share the lock that deregisters a finished turn,
+        # so a late request can never reach the agent's next (unrelated) turn.
+        with self._lock:
+            ok = False
+            for agent in self._live.get(stream_id, []):
+                ok = bool(agent.steer(message, priority=priority)) or ok
+        if ok:
+            self.hub.publish(stream_id, {
+                "type": "run.steer",
+                "session_id": stream_id,
+                "message": message,
+            })
+        return ok
+
+    def interrupt(self, stream_id: str, reason: str = "attach") -> bool:
+        """Request cooperative cancel of the live turn(s) for ``stream_id``.
+
+        Returns False when no turn is running for that id.
+        """
+        with self._lock:
+            ok = False
+            for agent in self._live.get(stream_id, []):
+                controller = getattr(agent, "interrupt_controller", None)
+                if controller is not None:
+                    controller.request(reason)
+                    ok = True
+        if ok:
+            self.hub.publish(stream_id, {
+                "type": "run.interrupt",
+                "session_id": stream_id,
+                "reason": reason,
+            })
+        return ok
 
     def run(
         self,
@@ -272,6 +390,7 @@ class WarmRuntime:
         ``--session`` run is observable under its own id.
         """
         self.last_activity = time.time()
+        self._refresh_if_definitions_changed()
         stream_id = event_id or session_id
         if stream_id:
             self.hub.publish(stream_id, {
@@ -286,7 +405,7 @@ class WarmRuntime:
             with self._lock_for(f"__session__:{session_id}"):
                 agent = self._get_session_agent(session_id, model)
                 try:
-                    result = agent.start(prompt)
+                    result = self._start_live(agent, prompt, stream_id)
                 except Exception as e:
                     # A failed turn can leave partial state; drop the warm agent
                     # so the next turn rehydrates cleanly from the store.
@@ -299,8 +418,9 @@ class WarmRuntime:
                         })
                     raise
                 # History is intentionally retained here (stateful session).
+                stop_reason = _stop_reason(agent)
             self.last_activity = time.time()
-            text = str(result) if result is not None else ""
+            text = RuntimeResult(str(result) if result is not None else "", stop_reason)
             if stream_id:
                 self.hub.publish(stream_id, {
                     "type": "run.result",
@@ -314,7 +434,7 @@ class WarmRuntime:
         with self._lock_for(key):
             agent = self._get_agent(key)
             try:
-                result = agent.start(prompt)
+                result = self._start_live(agent, prompt, stream_id)
             except Exception as e:
                 self._evict_agent(key)
                 if stream_id:
@@ -324,6 +444,7 @@ class WarmRuntime:
                         "error": str(e),
                     })
                 raise
+            stop_reason = _stop_reason(agent)
             # Each /run call must be isolated: clear in-memory history so prior
             # prompts cannot leak into the next invocation (the warm agent is
             # reused only for client/MCP cold-start savings, not conversation state).
@@ -332,7 +453,7 @@ class WarmRuntime:
             elif hasattr(agent, "chat_history"):
                 agent.chat_history = []
         self.last_activity = time.time()
-        text = str(result) if result is not None else ""
+        text = RuntimeResult(str(result) if result is not None else "", stop_reason)
         if stream_id:
             self.hub.publish(stream_id, {
                 "type": "run.result",
@@ -341,6 +462,26 @@ class WarmRuntime:
                 "result": text,
             })
         return text
+
+
+def _stop_reason(agent: Any) -> Optional[str]:
+    """Best-effort ``agent.last_stop_reason`` so clients keep the outcome contract."""
+    try:
+        reason = getattr(agent, "last_stop_reason", None)
+    except Exception:  # noqa: BLE001 - a raising accessor means "not reported"
+        logger.debug("Could not read the warm agent's stop reason", exc_info=True)
+        return None
+    return reason if isinstance(reason, str) else None
+
+
+def _reset_live_control(agent: Any) -> None:
+    """Clear pending interrupt/steering state on a reused warm agent."""
+    controller = getattr(agent, "interrupt_controller", None)
+    if controller is not None:
+        controller.clear()
+    steering = getattr(agent, "_message_steering", None)
+    if steering is not None:
+        steering.clear_messages()
 
 
 def _make_handler(token: str, runtime: WarmRuntime):
@@ -383,7 +524,11 @@ def _make_handler(token: str, runtime: WarmRuntime):
                 # Advertise the runtime version so clients can run the
                 # version-compat handshake over the wire as well as via the
                 # lockfile descriptor.
-                self._send_json(200, {"ok": True, "version": get_runtime_version()})
+                self._send_json(200, {
+                    "ok": True,
+                    "version": get_runtime_version(),
+                    "run_stop_reason": True,
+                })
                 return
 
             if self.path == "/run":
@@ -399,10 +544,47 @@ def _make_handler(token: str, runtime: WarmRuntime):
                         session_id=payload.get("session_id"),
                         event_id=payload.get("event_id"),
                     )
-                    self._send_json(200, {"ok": True, "result": result})
+                    self._send_json(200, {
+                        "ok": True,
+                        "result": str(result),
+                        "stop_reason": getattr(result, "stop_reason", None),
+                    })
+                except InterruptedError as e:
+                    # A limit or a cancel ended the turn: the client must not run it again.
+                    self._send_json(200, {"ok": False, "interrupted": True, "error": str(e)})
                 except Exception as e:  # noqa: BLE001 - surface to client as error
                     self._send_json(200, {"ok": False, "error": str(e)})
                 return
+
+            # Live-turn control from an attached client:
+            # /sessions/{id}/steer and /sessions/{id}/interrupt.
+            path = urlsplit(self.path).path
+            prefix = "/sessions/"
+            for action in ("steer", "interrupt"):
+                suffix = f"/{action}"
+                if path.startswith(prefix) and path.endswith(suffix):
+                    session_id = unquote(path[len(prefix):-len(suffix)])
+                    if not session_id:
+                        self._send_json(400, {"ok": False, "error": "missing session id"})
+                        return
+                    payload = self._read_json()
+                    if action == "steer":
+                        message = payload.get("message")
+                        if not message:
+                            self._send_json(400, {"ok": False, "error": "missing message"})
+                            return
+                        try:
+                            priority = int(payload.get("priority", 5))
+                        except (TypeError, ValueError):
+                            priority = 5
+                        ok = runtime.steer(session_id, str(message), priority=priority)
+                    else:
+                        ok = runtime.interrupt(session_id)
+                    if ok:
+                        self._send_json(200, {"ok": True})
+                    else:
+                        self._send_json(200, {"ok": False, "error": "no live run for session"})
+                    return
 
             self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -469,6 +651,7 @@ def serve_runtime(
     model: Optional[str] = None,
     idle_timeout: float = 1800.0,
     project_path: Optional[str] = None,
+    origin: str = "manual",
 ) -> None:
     """Start the warm runtime, write the lockfile, and serve until stopped.
 
@@ -478,11 +661,16 @@ def serve_runtime(
         model: Default model for warm agents.
         idle_timeout: Seconds of inactivity before auto-shutdown (``0`` disables).
         project_path: Project root for the lockfile location.
+        origin: How the runtime was started (``"manual"`` or ``"auto"``),
+            recorded in the descriptor for ``daemon status``.
     """
     runtime = WarmRuntime(model=model)
     token = secrets.token_urlsafe(32)
     handler = _make_handler(token, runtime)
 
+    from praisonaiagents.agent.launch_security import require_bind_token
+
+    require_bind_token(host, token, server="warm runtime", hint="(always token-gated)")
     httpd = ThreadingHTTPServer((host, port), handler)
     bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
 
@@ -492,6 +680,7 @@ def serve_runtime(
         token=token,
         pid=os.getpid(),
         version=get_runtime_version(),
+        origin=origin,
     )
     descriptor.write(project_path)
 

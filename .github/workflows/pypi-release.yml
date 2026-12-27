@@ -146,6 +146,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write  # MCP Registry login (github-oidc); no secret needed
 
 concurrency:
   group: pypi-release
@@ -203,17 +204,20 @@ jobs:
       - name: Configure git
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUSH_TOKEN: ${{ secrets.GH_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           git config user.name "praisonai-triage-agent[bot]"
           git config user.email "272766704+praisonai-triage-agent[bot]@users.noreply.github.com"
-          # persist-credentials:false left the remote unauthenticated; push auth
-          # comes from the app token embedded here (masked in logs, and the
-          # token dies with the runner).
-          git remote set-url origin "https://x-access-token:${APP_TOKEN}@github.com/${REPO}.git"
+          # main only accepts direct pushes from repository admins (ruleset), and
+          # the App is the identity Claude runs as, so the release commit and tags
+          # are pushed with the maintainer PAT. The App token stays for gh API
+          # calls (gh release create). persist-credentials:false left the remote
+          # unauthenticated; push auth is the PAT embedded here (masked in logs).
+          [ -n "${PUSH_TOKEN}" ] || { echo "::error::GH_TOKEN secret is required to push the release to main"; exit 1; }
+          git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git"
           echo "GH_TOKEN=${APP_TOKEN}" >> "$GITHUB_ENV"
-          GH_TOKEN="${APP_TOKEN}" gh auth setup-git
 
       - name: Release summary
         run: |
@@ -656,7 +660,7 @@ jobs:
             echo "Would publish praisonai-deploy ${{ steps.versions.outputs.deploy_version }}"
           fi
           if [ "${{ steps.flags.outputs.skip_wrapper }}" != "true" ]; then
-            echo "Would run bump_and_release.py ${{ steps.versions.outputs.wrapper_version }} --agents ${{ steps.versions.outputs.agents_version }} --code-pin ${{ steps.versions.outputs.code_version }} --bot-pin ${{ steps.versions.outputs.bot_version }} --train-pin ${{ steps.versions.outputs.train_version }} --browser-pin ${{ steps.versions.outputs.browser_version }} --mcp-pin ${{ steps.versions.outputs.mcp_version }} --sandbox-pin ${{ steps.versions.outputs.sandbox_version }} --deploy-pin ${{ steps.versions.outputs.deploy_version }}"
+            echo "Would run bump_and_release.py ${{ steps.versions.outputs.wrapper_version }} --agents ${{ steps.versions.outputs.agents_version }} --code-pin ${{ steps.versions.outputs.code_version }} --bot-pin ${{ steps.versions.outputs.bot_version }} --train-pin ${{ steps.versions.outputs.train_version }} --browser-pin ${{ steps.versions.outputs.browser_version }} --mcp-pin ${{ steps.versions.outputs.mcp_version }} --sandbox-pin ${{ steps.versions.outputs.sandbox_version }} --deploy-pin ${{ steps.versions.outputs.deploy_version }} --smoke-wheel"
             echo "Would uv publish praisonai ${{ steps.versions.outputs.wrapper_version }}"
           fi
 
@@ -684,6 +688,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonaiagents "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -702,7 +707,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -714,6 +722,48 @@ jobs:
             echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
             sleep "$INTERVAL"
           done
+
+      # The small packages use what this praisonaiagents release adds, so an
+      # upgrade of one of them must not keep an older core. The wrapper gets
+      # the same minimum from bump_and_release.py.
+      - name: Raise the praisonaiagents minimum of the small packages
+        if: inputs.dry_run != true
+        env:
+          AGENTS_VERSION: ${{ steps.versions.outputs.agents_version }}
+          FLAGS: ${{ toJSON(steps.pypi_exists.outputs) }}
+        run: |
+          set -euo pipefail
+          python <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          def version(text):
+              return tuple(int(part) for part in re.findall(r"[0-9]+", text))
+          minimum = os.environ["AGENTS_VERSION"]
+          flags = json.loads(os.environ["FLAGS"])
+          # On a re-run after the core was published, its version is not in this
+          # checkout yet, and `uv lock` takes the core from here.
+          core = Path("src/praisonai-agents/pyproject.toml")
+          content = core.read_text()
+          found = re.search(r'^version = "([^"]+)"', content, re.M)
+          if flags.get("skip_agents") == "true" and version(found[1]) < version(minimum):
+              core.write_text(content.replace(found[0], f'version = "{minimum}"', 1))
+          for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
+              if flags.get(f"skip_{name}") == "true":
+                  continue
+              pyproject = Path(f"src/praisonai-{name}/pyproject.toml")
+              content = pyproject.read_text()
+              found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
+              if not found:
+                  raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
+              if version(found[1]) < version(minimum):
+                  pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
+                  # A README that states the minimum is also the package's page on PyPI.
+                  readme = pyproject.with_name("README.md")
+                  text = readme.read_text()
+                  readme.write_text(text.replace(f"`praisonaiagents>={found[1]}`", f"`praisonaiagents>={minimum}`"))
+          PY
 
       - name: Publish praisonai-code
         if: >-
@@ -743,6 +793,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-code "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -761,7 +812,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -802,6 +856,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-bot "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -820,7 +875,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -861,6 +919,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-train "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -879,7 +938,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -920,6 +982,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-browser "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -938,7 +1001,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -979,6 +1045,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-mcp "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -997,7 +1064,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -1038,6 +1108,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-sandbox "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -1056,7 +1127,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -1097,6 +1171,7 @@ jobs:
           rm -rf dist
           uv lock
           uv build
+          bash "$GITHUB_WORKSPACE/.github/scripts/smoke-pypi-wheel.sh" praisonai-deploy "$NEW_VERSION"
           # --check-url makes re-uploads idempotent: files already on PyPI are
           # skipped instead of failing the publish (partial-upload recovery).
           uv publish --check-url https://pypi.org/simple/
@@ -1115,7 +1190,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -1159,7 +1237,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git remote set-url origin "https://x-access-token:${APP_TOKEN}@github.com/${REPO}.git"
+          # Only the gh API token is refreshed; pushes use the PAT set in "Configure git".
           echo "GH_TOKEN=${APP_TOKEN}" >> "$GITHUB_ENV"
 
       - name: Bump and release wrapper
@@ -1179,7 +1257,7 @@ jobs:
             --mcp-pin "${{ steps.versions.outputs.mcp_version }}" \
             --sandbox-pin "${{ steps.versions.outputs.sandbox_version }}" \
             --deploy-pin "${{ steps.versions.outputs.deploy_version }}" \
-            --wait --max-wait 600 --no-add-all --force
+            --wait --max-wait 600 --no-add-all --force --smoke-wheel
 
       - name: Publish praisonai wrapper to PyPI
         if: >-
@@ -1203,7 +1281,10 @@ jobs:
           START=$(date +%s)
 
           while true; do
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null; then
+            # Installers read the simple index, which can lag the JSON API.
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
             fi
@@ -1215,6 +1296,29 @@ jobs:
             echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
             sleep "$INTERVAL"
           done
+
+      # The registry checks that the PyPI release exists, so this runs after
+      # the wait. A registry outage must not fail a release that already shipped.
+      - name: Publish to MCP Registry
+        if: >-
+          inputs.dry_run != true &&
+          inputs.skip_wrapper != true &&
+          steps.pypi_exists.outputs.skip_wrapper != 'true'
+        continue-on-error: true
+        working-directory: src/praisonai
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.7
+          MCP_PUBLISHER_SHA256: 00b21004149a4ce66f0782508ae4a2bce67d1bea395a8da0bd8028159fb59579
+        run: |
+          set -euo pipefail
+          grep -q "\"version\": \"${{ steps.versions.outputs.wrapper_version }}\"" server.json \
+            || { echo "server.json was not bumped"; exit 1; }
+          curl -fsSL -o /tmp/mcp-publisher.tgz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  /tmp/mcp-publisher.tgz" | sha256sum -c -
+          tar -xzf /tmp/mcp-publisher.tgz -C /tmp mcp-publisher
+          /tmp/mcp-publisher login github-oidc
+          /tmp/mcp-publisher publish
 
       # Actually probes PyPI — previously this step only echoed checkmarks
       # from the input flags, so it "verified" publishes that never happened.
@@ -1266,6 +1370,7 @@ jobs:
               src/praisonai/uv.lock \
               src/praisonai/README.md \
               src/praisonai/praisonai.rb \
+              src/praisonai/server.json \
               src/praisonai-deploy/praisonai_deploy/docker.py \
               docker/ 2>/dev/null || true
           fi

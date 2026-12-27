@@ -133,7 +133,7 @@ def _clear_bypass_approval_backend() -> None:
         pass
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def code_main(
     ctx: typer.Context,
@@ -162,6 +162,8 @@ def code_main(
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
     print_mode: bool = typer.Option(False, "--print", "-p", help="Headless one-shot: emit a clean machine-readable result (no decorations/profiling) and exit with a status-reflecting code"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Output format for -p/--print: json (default) or text"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -175,7 +177,7 @@ def code_main(
     Examples:
         praisonai code
         praisonai code "Refactor this function"
-        praisonai code --model gpt-4o --workspace ./src
+        praisonai code --model gpt-6-luna --workspace ./src
         praisonai code "Fix the bug" --file main.py
         praisonai code "What is 2+2?" --profile
         praisonai code -p "Write a parser" --output json  # headless, machine-readable
@@ -206,7 +208,7 @@ def code_main(
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
-    apply_append_system_prompt(append_system_prompt)
+    resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
     # --file/-f attachments are documented in this command's own examples
     # (`praisonai code "Fix the bug" --file main.py`) but never reached the
@@ -290,6 +292,14 @@ def code_main(
     if revert is not None:
         _revert_workspace(revert, workspace or os.getcwd(), verbose)
         return
+
+    # Opt-in workspace facts, built after the workspace is selected so they
+    # describe the directory this session works in.
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
+    scope_workspace_prompt(
+        ctx, resolved_append_prompt, workspace_instructions, git_status,
+        cwd=os.environ.get("PRAISONAI_WORKSPACE"),
+    )
 
     # --checkpoints opts the session into turn-aware auto-checkpointing,
     # surfaced to the interactive loop via the env override the session
@@ -493,6 +503,7 @@ def code_main(
                 "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=permission_config,
+                ready_answers_only=True,
             )
         # Apply the profile's model unless the user overrode it with --model.
         if not model and agent_profile.get("llm"):
@@ -629,43 +640,12 @@ def _print_result_truncated(agent) -> bool:
 def _collect_print_usage(model: Optional[str]) -> dict:
     """Return this run's ``{in, out, cost}`` usage from the token collector.
 
-    Reuses the same collector + pricing path as ``run``'s session accounting so
-    the headless envelope reports real token/cost figures without any new
-    plumbing. Best-effort: any failure yields a zeroed usage block so the
-    envelope shape is stable for scripts.
+    Delegates to the shared cost-tracker helper also used by the interactive
+    ``/cost`` command. ``cost`` is ``None`` when a model has no known price.
     """
-    usage = {"in": 0, "out": 0, "cost": 0.0}
-    try:
-        from praisonaiagents.telemetry.token_collector import get_token_collector
+    from ..features.cost_tracker import price_collected_usage
 
-        summary = get_token_collector().get_session_summary()
-    except Exception:
-        return usage
-
-    totals = (summary or {}).get("total_metrics") or {}
-    usage["in"] = int(totals.get("input_tokens", 0) or 0)
-    usage["out"] = int(totals.get("output_tokens", 0) or 0)
-
-    try:
-        from ..features.cost_tracker import get_pricing
-
-        by_model = (summary or {}).get("by_model") or {}
-        if by_model:
-            cost = 0.0
-            for model_name, metrics in by_model.items():
-                pricing = get_pricing(model_name or model or "default")
-                cost += pricing.calculate_cost(
-                    int((metrics or {}).get("input_tokens", 0) or 0),
-                    int((metrics or {}).get("output_tokens", 0) or 0),
-                )
-            usage["cost"] = cost
-        else:
-            pricing = get_pricing(model or "default")
-            usage["cost"] = pricing.calculate_cost(usage["in"], usage["out"])
-    except Exception:
-        usage["cost"] = 0.0
-
-    return usage
+    return price_collected_usage(model)
 
 
 def _run_print_code(
@@ -715,6 +695,13 @@ def _run_print_code(
         from praisonaiagents.telemetry.token_collector import get_token_collector
 
         get_token_collector().reset()
+    except Exception:
+        pass
+    try:
+        from ..state.project_sessions import install_tool_stats_hook, reset_tool_stats
+
+        reset_tool_stats()
+        install_tool_stats_hook()
     except Exception:
         pass
 
@@ -792,6 +779,8 @@ def _run_print_code(
     error_message = None
     agent = None
     try:
+        from praisonai_code.cli.commands.run import _start_agent
+
         workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
         merged_tools = _get_headless_code_tools(
             groups=["acp", "edit", "search", "lsp", "mcp"],
@@ -836,7 +825,7 @@ def _run_print_code(
                 )
             except Exception:
                 pass
-        result = agent.start(prompt)
+        result = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         status = "error"
         error_message = str(exc)
@@ -868,7 +857,7 @@ def _run_print_code(
 
             accumulate_session_usage(resolved_session, model=model)
             # Auto-title from first exchange when unnamed (Issue #5141).
-            maybe_auto_title_session(resolved_session)
+            maybe_auto_title_session(resolved_session, background=True)
         except Exception:
             pass
 
@@ -921,6 +910,7 @@ def _run_profiled_code(
     max_steps: Optional[int] = None,
 ):
     """Run code assistant with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -971,9 +961,15 @@ def _run_profiled_code(
     profiler.mark_init_end()
     
     # Execution phase
+    response, failed = None, False
     profiler.mark_exec_start()
-    response = agent.start(prompt)
-    profiler.mark_exec_end()
+    try:
+        response = _start_agent(agent, prompt)
+    except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
+        typer.echo(f"Error: {exc}", err=True)
+        failed = True
+    finally:
+        profiler.mark_exec_end()
     
     profiler.stop()
     
@@ -981,8 +977,10 @@ def _run_profiled_code(
     if response:
         print(response)
     
-    # Print profiling report
+    # Print profiling report (always, even on failure)
     profiler.print_report()
+    if failed:
+        raise typer.Exit(1)
 
 
 def _revert_workspace(ref: str, workspace: str, verbose: bool = False) -> None:

@@ -26,6 +26,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, runPool, valueOf } from './loop-scope';
 import type { WorkflowContext } from './index';
 
 /**
@@ -46,7 +47,9 @@ export interface LoopConfig<T = any> {
     continueOnError?: boolean;
     /** Callback for each iteration */
     onIteration?: (item: T, index: number, total: number) => void;
-    /** Run iterations concurrently when executed inside an AgentFlow (default: false). Python: parallel */
+    /** Callback for each item that fails */
+    onError?: (error: Error, item: T) => void;
+    /** Run iterations concurrently, each with its own copy of the context (default: false). Python: parallel */
     parallel?: boolean;
     /** Cap on concurrent iterations when `parallel` is set (default: DEFAULT_MAX_PARALLEL_WORKERS). Python: max_workers */
     maxWorkers?: number;
@@ -87,6 +90,7 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
             maxIterations: config.maxIterations ?? 1000,
             continueOnError: config.continueOnError ?? false,
             onIteration: config.onIteration ?? (() => { }),
+            onError: config.onError ?? (() => { }),
             parallel: config.parallel ?? false,
             maxWorkers: config.maxWorkers,
             outputVariable: config.outputVariable ?? '',
@@ -132,50 +136,21 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
             throw new Error('CSV loading requires Node.js fs module');
         }
 
-        const content = fs.readFileSync(filePath, 'utf-8');
-        const lines = content.split('\n').filter(line => line.trim());
+        const { parseCsv } = await import('../agent/engine/task-input-file');
+        const records = parseCsv(fs.readFileSync(filePath, 'utf-8'), {
+            escapeBackslash: false,
+            skipWhitespaceRecords: true,
+        });
+        if (records.length === 0) return [];
 
-        if (lines.length === 0) {
-            return [];
-        }
-
-        // Parse CSV (simple implementation - handles basic cases)
-        const headers = this.parseCsvLine(lines[0]);
-        const items: TItem[] = [];
-
-        for (let i = 1; i < lines.length; i++) {
-            const values = this.parseCsvLine(lines[i]);
+        const headers = records[0].map(value => value.trim());
+        return records.slice(1).map(values => {
             const item: Record<string, string> = {};
             headers.forEach((header, idx) => {
-                item[header] = values[idx] ?? '';
+                item[header] = values[idx]?.trim() ?? '';
             });
-            items.push(item as TItem);
-        }
-
-        return items;
-    }
-
-    /**
-     * Parse a single CSV line
-     */
-    private parseCsvLine(line: string): string[] {
-        const values: string[] = [];
-        let current = '';
-        let inQuotes = false;
-
-        for (const char of line) {
-            if (char === '"') {
-                inQuotes = !inQuotes;
-            } else if (char === ',' && !inQuotes) {
-                values.push(current.trim());
-                current = '';
-            } else {
-                current += char;
-            }
-        }
-        values.push(current.trim());
-
-        return values;
+            return item as TItem;
+        });
     }
 
     /**
@@ -206,23 +181,31 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
         context.metadata[this.config.varName] = item;
         context.metadata['loopIndex'] = index;
 
-        // Execute based on step type
-        if (typeof this.step === 'function') {
-            return await this.step(item, context);
+        // Several steps: each is given what the one before it returned.
+        let value: any = item;
+        for (const step of Array.isArray(this.step) ? this.step : [this.step]) {
+            value = await this.executeOne(step, value, context);
         }
+        return value;
+    }
+
+    private async executeOne(step: any, input: any, context: WorkflowContext): Promise<any> {
+        if (typeof step === 'function') {
+            return await step(input, context);
+        }
+        if (isTeamTask(step)) {
+            return (await import('./team-task-step')).runTeamTask(step, input, context);
+        }
+        const text = typeof input === 'string' ? input : JSON.stringify(input);
 
         // If step has a chat method (Agent-like)
-        if (this.step && typeof (this.step as any).chat === 'function') {
-            const prompt = typeof item === 'string'
-                ? item
-                : JSON.stringify(item);
-            return await (this.step as any).chat(prompt);
+        if (step && typeof step.chat === 'function') {
+            return await chatInScope(step, text, context);
         }
 
         // If step has an execute method (Task-like)
-        if (this.step && typeof (this.step as any).execute === 'function') {
-            const input = typeof item === 'string' ? item : JSON.stringify(item);
-            return await (this.step as any).execute(input, context);
+        if (step && typeof step.execute === 'function') {
+            return await step.execute(text, context);
         }
 
         throw new Error('Step must be a function, Agent (with chat method), or have execute method');
@@ -239,41 +222,41 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
         const ctx = context ?? createLoopContext();
 
         // Merge input into context metadata
-        if (Array.isArray(input)) {
-            // Direct array input - use as items if no 'over' specified
-            if (!this.config.over) {
-                ctx.metadata['_directItems'] = input;
-                (this.config as any).over = '_directItems';
-            }
-        } else {
+        if (!Array.isArray(input)) {
             Object.assign(ctx.metadata, input);
         }
 
-        // Get items to iterate
-        const items = await this.getItems(ctx);
+        const items = Array.isArray(input) && !this.config.over
+            ? input
+            : await this.getItems(ctx);
         const total = Math.min(items.length, this.config.maxIterations);
 
-        const results: TOutput[] = [];
+        const outputs = new Map<number, TOutput>();
         const errors: Array<{ index: number; error: Error }> = [];
+        const stopped = (): boolean => errors.length > 0 && !this.config.continueOnError;
 
-        for (let i = 0; i < total; i++) {
-            const item = items[i];
-
-            // Call iteration callback
-            this.config.onIteration(item, i, total);
-
+        const runItem = async (i: number, scope: WorkflowContext): Promise<void> => {
+            this.config.onIteration(items[i], i, total);
             try {
-                const result = await this.executeStep(item, i, ctx);
-                results.push(result);
+                outputs.set(i, await this.executeStep(items[i], i, scope));
             } catch (error) {
                 const err = error instanceof Error ? error : new Error(String(error));
                 errors.push({ index: i, error: err });
-
-                if (!this.config.continueOnError) {
-                    break;
-                }
+                this.config.onError(err, items[i]);
             }
+        };
+
+        if (this.config.parallel && total > 1) {
+            const scopes: WorkflowContext[] = [];
+            const workers = effectiveWorkers(this.config.maxWorkers, total);
+            await runPool(total, workers, (i) => runItem(i, (scopes[i] = forkContext(ctx))), stopped);
+            mergeForks(ctx, scopes, [this.config.varName, 'loopIndex']);
+            errors.sort((a, b) => a.index - b.index);
+        } else {
+            await runPool(total, 1, (i) => runItem(i, ctx), stopped);
         }
+        // In item order, whatever finished first.
+        const results = [...outputs.keys()].sort((a, b) => a - b).map((i) => outputs.get(i) as TOutput);
 
         return {
             results,
@@ -284,17 +267,14 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
     }
 }
 
-/**
- * Create a Loop context
- */
-function createLoopContext(): WorkflowContext {
+/** The context of a `loop()` or `repeat()` that runs outside a flow. */
+export function createLoopContext(): WorkflowContext {
     return {
         workflowId: randomUUID(),
         stepResults: new Map(),
         metadata: {},
-        get<T>(stepName: string): T | undefined {
-            const result = this.stepResults.get(stepName);
-            return result?.output as T | undefined;
+        get<T>(name: string): T | undefined {
+            return valueOf<T>(this, name);
         },
         set(key: string, value: any): void {
             this.metadata[key] = value;

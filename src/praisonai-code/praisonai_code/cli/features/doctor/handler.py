@@ -276,7 +276,7 @@ class DoctorHandler(CommandHandler):
         """Build DoctorConfig from parsed arguments."""
         return DoctorConfig(
             deep=args.deep,
-            timeout=args.timeout if args.deep else min(args.timeout, 10.0),
+            timeout=args.timeout,
             strict=args.strict,
             quiet=args.quiet,
             no_color=args.no_color,
@@ -367,7 +367,8 @@ class DoctorHandler(CommandHandler):
                 continue
                 
             try:
-                with open(yaml_file, 'r') as f:
+                from praisonaiagents.utils.text_file import open_text
+                with open_text(yaml_file) as f:
                     data = yaml.safe_load(f)
                 
                 # Check for deprecated cli_backend usage

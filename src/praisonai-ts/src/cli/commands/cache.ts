@@ -4,11 +4,13 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
+import { getDataDir } from '../../utils/data-dir';
+import { cacheFileName, plainCacheKey } from '../../cache/file-key';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface CacheOptions {
   verbose?: boolean;
@@ -18,9 +20,10 @@ export interface CacheOptions {
 }
 
 // File-based cache for persistence
-const CACHE_DIR = path.join(os.homedir(), '.praisonai', 'cache');
+const CACHE_DIR = path.join(getDataDir(), 'cache');
 
 interface CacheEntry {
+  key?: string;
   value: string;
   createdAt: number;
   expiresAt?: number;
@@ -28,14 +31,12 @@ interface CacheEntry {
 
 function ensureCacheDir(): void {
   if (!fs.existsSync(CACHE_DIR)) {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
   }
 }
 
 function getCachePath(key: string): string {
-  // Sanitize key for filesystem
-  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return path.join(CACHE_DIR, `${safeKey}.json`);
+  return path.join(CACHE_DIR, cacheFileName(key));
 }
 
 export async function execute(args: string[], options: CacheOptions): Promise<void> {
@@ -75,12 +76,7 @@ export async function execute(args: string[], options: CacheOptions): Promise<vo
         break;
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }
 
@@ -99,12 +95,13 @@ async function setCache(args: string[], options: CacheOptions, outputFormat: str
 
   ensureCacheDir();
   const entry: CacheEntry = {
+    key,
     value,
     createdAt: Date.now(),
     expiresAt: options.ttl ? Date.now() + (options.ttl * 1000) : undefined
   };
 
-  fs.writeFileSync(getCachePath(key), JSON.stringify(entry));
+  fs.writeFileSync(getCachePath(key), JSON.stringify(entry), { mode: 0o600 });
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ key, cached: true, ttl: options.ttl }));
@@ -210,8 +207,8 @@ async function listCache(outputFormat: string): Promise<void> {
   const files = fs.readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
 
   const entries = files.map(file => {
-    const key = file.replace('.json', '');
     const entry: CacheEntry = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, file), 'utf-8'));
+    const key = entry.key ?? plainCacheKey(file) ?? file;
     return {
       key,
       createdAt: entry.createdAt,
@@ -320,25 +317,12 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Cache Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Flags:');
-    for (const flag of help.flags) {
-      await pretty.plain(`  ${flag.name.padEnd(20)} ${flag.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts cache set mykey "Hello World"');
-    await pretty.dim('  praisonai-ts cache get mykey');
-    await pretty.dim('  praisonai-ts cache list');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Cache Command',
+    examples: [
+      'praisonai-ts cache set mykey "Hello World"',
+      'praisonai-ts cache get mykey',
+      'praisonai-ts cache list'
+    ]
+  });
 }

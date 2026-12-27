@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server                                            # noqa: E402
@@ -248,6 +249,11 @@ class HealthReportsWhereItLives(unittest.TestCase):
                              "health does not report the directory actually in use")
             self.assertEqual(health.get("shell_version"), "4.7.3")
             self.assertIn("agents_version", health)
+            self.assertIn("praisonai_version", health)
+            self.assertEqual(
+                health["venv_status"],
+                server._venv_status(health["praisonai_version"], health["agents_version"]),
+            )
         finally:
             proc.terminate()
             try:
@@ -255,6 +261,20 @@ class HealthReportsWhereItLives(unittest.TestCase):
             except Exception:  # noqa: BLE001
                 proc.kill()
             shutil.rmtree(home, ignore_errors=True)
+
+
+class EngineVersionStatus(unittest.TestCase):
+    def test_both_installed_wheels_are_checked_against_the_provisioner_floors(self):
+        from unittest.mock import patch
+
+        with patch("client.load_required_floors", return_value={
+            "praisonai": "4.10.0", "praisonaiagents": "1.10.0",
+        }):
+            self.assertEqual(server._venv_status("4.10.0", "1.10.0"), "aligned")
+            self.assertEqual(server._venv_status("4.10.1", "1.10.1"), "aligned")
+            self.assertEqual(server._venv_status("4.9.10", "1.10.0"), "skew")
+            self.assertEqual(server._venv_status("4.10.0", "1.9.10"), "skew")
+            self.assertEqual(server._venv_status("4.10.0", "1.10.0rc1"), "unknown")
 
 
 class LeafStoreDeletion(unittest.TestCase):
@@ -585,6 +605,14 @@ class SocketReuse(unittest.TestCase):
     def test_address_reuse_is_on_elsewhere(self):
         self.assertTrue(server.allow_address_reuse("darwin"))
         self.assertTrue(server.allow_address_reuse("linux"))
+
+    def test_the_engine_binds_without_a_reverse_lookup(self):
+        # http.server looks up the name of 127.0.0.1 on every bind. Where that
+        # takes 35 seconds, the shell has already given up on the engine.
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("looked up a name")):
+            engine = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(engine.server_close)
+        self.assertEqual(engine.server_port, engine.server_address[1])
 
 
 class ProcessStartTime(unittest.TestCase):

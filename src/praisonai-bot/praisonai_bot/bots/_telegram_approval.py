@@ -4,8 +4,10 @@ Telegram Approval Backend for PraisonAI Agents.
 Implements the ApprovalProtocol by sending messages with inline keyboard
 buttons to Telegram and polling ``getUpdates`` for callback_query responses.
 
-Uses raw aiohttp HTTP calls to the Telegram Bot API — does NOT depend on
-``python-telegram-bot`` to avoid getUpdates conflicts with a running TelegramBot.
+Uses raw aiohttp HTTP calls to the Telegram Bot API and runs its **own**
+``getUpdates`` loop, so only use it when no TelegramBot/gateway channel is
+polling the same token (Telegram allows one poller per token). With a running
+adapter, use ``PresentationApprovalBackend`` via ``register_approval_backend``.
 
 Usage::
 
@@ -24,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, Iterable, Optional
 
@@ -32,12 +35,24 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    enforce_deny_only,
+    format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_markdown(text: Any) -> str:
+    """Return *text* for a message with ``parse_mode="Markdown"``, outside of code.
+
+    Telegram refuses the whole message if a ``_`` or ``*`` has no counterpart, as
+    in the agent name ``research_agent``.
+    """
+    return re.sub(r"([_*`\[])", r"\\\1", str(text))
 
 
 class TelegramApproval(DurableApprovalMixin):
@@ -86,11 +101,7 @@ class TelegramApproval(DurableApprovalMixin):
         self._chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("TELEGRAM_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "TELEGRAM_APPROVERS")
         # Optional: set PRAISONAI_TELEGRAM_SSL_VERIFY=false to skip SSL verify
         # (e.g. corporate proxy / CA issues)
         _v = os.environ.get("PRAISONAI_TELEGRAM_SSL_VERIFY", "true").lower()
@@ -153,6 +164,7 @@ class TelegramApproval(DurableApprovalMixin):
             # 1. Send approval message with inline keyboard
             text = self._build_message_text(request)
             keyboard = self._build_inline_keyboard(request)
+            _, deny_only = format_arguments(request)
 
             try:
                 post_data = await self._telegram_api("sendMessage", {
@@ -176,6 +188,7 @@ class TelegramApproval(DurableApprovalMixin):
                 decision = await self._poll_for_callback(
                     chat_id, message_id, request=request, session=session,
                 )
+                decision = enforce_deny_only(decision, deny_only)
 
                 # 3. Update original message with result
                 await self._update_message(
@@ -210,15 +223,9 @@ class TelegramApproval(DurableApprovalMixin):
         }
         emoji = risk_emoji.get(request.risk_level, "⚪")
 
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"  `{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "  _(none)_"
+        args_text, _ = format_arguments(request)
 
-        agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
+        agent_line = f"\n*Agent:* {_escape_markdown(request.agent_name)}" if request.agent_name else ""
 
         return (
             f"🔒 *Tool Approval Required*\n\n"
@@ -230,10 +237,12 @@ class TelegramApproval(DurableApprovalMixin):
 
     def _build_inline_keyboard(self, request) -> Dict[str, Any]:
         """Build Telegram InlineKeyboardMarkup JSON."""
+        _, deny_only = format_arguments(request)
+        approve = [] if deny_only else [{"text": "✅ Approve", "callback_data": "approve"}]
         return {
             "inline_keyboard": [
                 [
-                    {"text": "✅ Approve", "callback_data": "approve"},
+                    *approve,
                     {"text": "❌ Deny", "callback_data": "deny"},
                 ]
             ]
@@ -378,7 +387,7 @@ class TelegramApproval(DurableApprovalMixin):
                                         approved=llm_result["approved"],
                                         reason=llm_result["reason"],
                                         approver=user_id,
-                                        modified_args=llm_result.get("modified_args", {}),
+                                        **reply_edits(llm_result),
                                         metadata={
                                             "platform": "telegram",
                                             "message_id": message_id,
@@ -412,6 +421,10 @@ class TelegramApproval(DurableApprovalMixin):
         if decision.approved:
             status_emoji = "✅"
             status_text = "Approved"
+        elif (decision.metadata or {}).get("timeout"):
+            # Unanswered: make it explicit nothing ran, not a human denial.
+            status_emoji = "⌛"
+            status_text = "Timed out — not run"
         else:
             status_emoji = "❌"
             status_text = "Denied"
@@ -424,7 +437,7 @@ class TelegramApproval(DurableApprovalMixin):
             f"*Tool:* `{request.tool_name}`\n"
             f"*Decision:* {status_text}"
             + (f" by user {approver}" if decision.approver else "")
-            + (f"\n*Reason:* {reason}" if reason else "")
+            + (f"\n*Reason:* {_escape_markdown(reason)}" if reason else "")
         )
 
         try:

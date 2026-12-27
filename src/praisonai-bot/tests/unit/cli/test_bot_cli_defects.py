@@ -18,6 +18,7 @@ Each test here fails on the code as it stood before the accompanying fix:
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 import pytest
@@ -147,6 +148,51 @@ class TestDeclaredPlatformWins:
         )
 
         assert "discord" in config.channels
+
+
+@pytest.mark.parametrize("names", [["read_file"], ["write_file", "todo_add"], ["search_web"], []])
+def test_each_tool_of_the_agent_block_is_added_once(clean_env, tmp_path, capsys, names):
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(f"platform: local\nagent:\n  name: helper\n  tools: {names}\n")
+    started = []
+    clean_env.setattr("praisonai_bot.cli.features.bots_cli._run_bot", started.append)
+
+    BotHandler().start_from_config(str(config_file))
+
+    tools = [getattr(tool, "__name__", "") for tool in started[0]._agent.tools]
+    assert set(names) | {"execute_command", "search_web"} <= set(tools)
+    assert len(tools) == len(set(tools))
+    assert (f"tools ({len(names)})" in capsys.readouterr().out) is bool(names)
+
+
+@pytest.mark.parametrize("has_agent_map", [False, True])
+def test_multi_channel_config_warns_without_changing_standalone_start(
+    clean_env, tmp_path, caplog, has_agent_map,
+):
+    config_file = tmp_path / "my bot.yaml"
+    config_file.write_text(
+        "agent:\n"
+        "  name: My Assistant\n"
+        "channels:\n"
+        "  telegram:\n"
+        "    token: tg-token\n"
+        "  slack:\n"
+        "    token: xoxb-token\n"
+        "    app_token: xapp-token\n"
+        + ("agents:\n  default:\n    name: My Assistant\n" if has_agent_map else "")
+    )
+    dispatched = []
+    clean_env.setattr(
+        BotHandler, "start_telegram", lambda self, **kwargs: dispatched.append(kwargs),
+    )
+
+    BotHandler().start_from_config(str(config_file))
+
+    assert len(dispatched) == 1
+    assert dispatched[0]["token"] == "tg-token"
+    assert "Skipping slack" in caplog.text
+    assert f"praisonai gateway start --config '{config_file}'" in caplog.text
+    assert ("Add an `agents:` mapping" in caplog.text) is not has_agent_map
 
 
 # ── Defect 2: bot slack must be able to start ───────────────────────────
@@ -407,6 +453,67 @@ class TestGenericRun:
         assert result.exit_code == 0
         assert seen == ["local"]
 
+    def test_declared_channel_fields_become_flags(self, clean_env, monkeypatch):
+        """A channel's ``config_fields`` are scriptable flags on ``bot run`` (#5925)."""
+        _StubGenericBot.instances.clear()
+        import praisonai_bot.bots as bots_pkg
+
+        monkeypatch.setattr(bots_pkg, "Bot", _StubGenericBot, raising=False)
+        monkeypatch.setattr(
+            BotHandler, "_load_agent", lambda self, *a, **kw: object()
+        )
+        result = CliRunner().invoke(
+            bot_app,
+            [
+                "run", "--platform", "signal",
+                "--account", "+15551234567",
+                "--bridge-url=http://bridge:8080",
+                "--port", "9000",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        fwd = _StubGenericBot.instances[0].kwargs
+        assert fwd["account"] == "+15551234567"
+        assert fwd["bridge_url"] == "http://bridge:8080"
+        assert fwd["webhook_port"] == 9000
+
+    def test_field_named_like_a_handler_param_reaches_adapter(
+        self, clean_env, monkeypatch
+    ):
+        """A plugin field called ``channel`` must not collide with ``start_generic``."""
+        from praisonaiagents.bots.protocols import ChannelField
+
+        import praisonai_bot.bots as bots_pkg
+        import praisonai_bot.bots._registry as registry
+
+        class _Desc:
+            config_fields = [ChannelField(name="channel")]
+
+        _StubGenericBot.instances.clear()
+        monkeypatch.setattr(registry, "get_platform_descriptor", lambda name: _Desc)
+        monkeypatch.setattr(bots_pkg, "Bot", _StubGenericBot, raising=False)
+        monkeypatch.setattr(
+            BotHandler, "_load_agent", lambda self, *a, **kw: object()
+        )
+        result = CliRunner().invoke(
+            bot_app, ["run", "--platform", "signal", "--channel", "#praison"]
+        )
+        assert result.exit_code == 0, result.output
+        assert _StubGenericBot.instances[0].kwargs["channel"] == "#praison"
+
+    def test_undeclared_channel_flag_is_rejected(self, clean_env, monkeypatch):
+        monkeypatch.setattr(
+            BotHandler,
+            "start_generic",
+            lambda self, *a, **kw: pytest.fail("must not start"),
+        )
+        result = CliRunner().invoke(
+            bot_app, ["run", "--platform", "signal", "--server", "x"]
+        )
+        assert result.exit_code == 2
+        plain = re.sub(r"\x1b\[[0-9;]*m|[\s│]", "", result.output)
+        assert "--server" in plain and "--account" in plain
+
     def test_bot_start_does_not_silently_no_op_on_a_verbless_platform(
         self, clean_env, tmp_path
     ):
@@ -508,6 +615,78 @@ class TestGenericForwardsAdapterConfig:
         assert fwd.get("bridge_url") == "http://localhost:9090"
 
 
+@pytest.mark.parametrize(
+    "options, display, supports_streaming, expected",
+    [
+        ({"mode": "off"}, None, True, "off"),
+        ({"mode": "progress"}, None, True, "progress"),
+        ({"min_interval": 2.5}, None, True, "draft"),
+        (None, None, True, "draft"),
+        (None, {"streaming": "off"}, True, "off"),
+        (None, {"platforms": {"Streaming_Plugin": {"streaming": "progress"}}}, True, "progress"),
+        ({"mode": "progress"}, {"streaming": "off"}, True, "progress"),
+        ({"mode": "off"}, None, False, None),
+        ({"mode": "progress", "show_todos": True}, None, False, None),
+        (None, {"streaming": "off"}, False, None),
+    ],
+)
+def test_plugin_bot_start_preserves_streaming_overrides(
+    clean_env, tmp_path, options, display, supports_streaming, expected,
+):
+    from types import SimpleNamespace
+
+    import yaml
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.cli.features import bots_cli
+
+    class Adapter:
+        streaming_config = None
+
+        def __init__(self, token):
+            self.token = token
+
+    class StreamingAdapter(Adapter):
+        def configure_streaming(self, config):
+            self.streaming_config = config
+
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    clean_env.setattr(_registry, "_default_registry", registry)
+    clean_env.setattr(_registry, "_bot_registry", registry)
+    _registry.register_platform(
+        "streaming_plugin",
+        StreamingAdapter if supports_streaming else Adapter,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+
+    adapters = []
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+
+    channel = {"token": "test-token"}
+    if options is not None:
+        channel["streaming"] = options
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(yaml.safe_dump({
+        "auto_enable_from_env": False,
+        "agent": {"name": "assistant", "instructions": "Be helpful."},
+        "channels": {"streaming_plugin": channel},
+        **({"display": display} if display else {}),
+    }), encoding="utf-8")
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    config = adapters[0].streaming_config
+    if expected is None:
+        assert config is None
+    else:
+        assert config.mode.value == expected
+        if options and "min_interval" in options:
+            assert config.min_interval == options["min_interval"]
+
+
 class TestSecurityBannerMatchesPolicy:
     """The startup security banner must match the resolved unknown_user_policy.
 
@@ -574,3 +753,118 @@ class TestSecurityBannerMatchesPolicy:
             ChannelConfigSchema(
                 platform="telegram", token="x", unknown_user_policy="alow"
             )
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
+@pytest.mark.parametrize(
+    "mode, option, value",
+    [
+        ("progress", None, None),
+        ("progress", "show_todos", True),
+        ("draft", "stream_min_initial_chars", 20),
+        ("draft", "stream_min_preview_dwell_ms", 1000),
+        ("off", None, None),
+        (None, None, None),
+    ],
+)
+def test_bot_start_passes_streaming_to_builtin_adapter(platform, mode, option, value, clean_env, tmp_path):
+    from praisonai_bot import bots
+    from praisonai_bot.cli.features import bots_cli
+
+    configs = []
+    bot_configs = []
+
+    class Bot:
+        def __init__(self, **kwargs):
+            bot_configs.append(kwargs["config"])
+
+        def configure_streaming(self, config):
+            configs.append(config)
+
+    label = {"telegram": "TelegramBot", "discord": "DiscordBot", "slack": "SlackBot"}[platform]
+    clean_env.setattr(bots, label, Bot, raising=False)
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: object())
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: None)
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setenv("SLACK_APP_TOKEN", "test-app-token")
+    config_file = tmp_path / "bot.yaml"
+    option_yaml = f"      {option}: {value}\n" if option is not None else ""
+    streaming_yaml = f"    streaming:\n      mode: '{mode}'\n      min_interval: 0.7\n{option_yaml}" if mode else ""
+    config_file.write_text(
+        f"channels:\n  {platform}:\n    platform: {platform}\n    token: test-token\n"
+        f"{streaming_yaml}"
+        "agent:\n  name: assistant\n  instructions: Be helpful.\n"
+    )
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    if mode in (None, "off"):
+        assert configs == []
+        assert [config.streaming for config in bot_configs] == [False]
+        return
+    assert len(configs) == 1
+    if option is not None:
+        assert getattr(configs[0], option) == value
+    assert configs[0].mode.value == mode
+    assert configs[0].min_interval == 0.7
+
+
+@pytest.mark.parametrize(
+    "streaming, supports_streaming, expected_mode",
+    [
+        ({"mode": "progress", "min_interval": 2}, True, "progress"),
+        ({"mode": "off"}, True, "off"),
+        (None, True, None),
+        ({"mode": "progress"}, False, None),
+    ],
+)
+def test_bot_start_passes_existing_streaming_to_registered_adapter(
+    streaming, supports_streaming, expected_mode, clean_env, tmp_path,
+):
+    import yaml
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.cli.features import bots_cli
+
+    class Adapter:
+        streaming_config = None
+
+        def __init__(self, token):
+            self.token = token
+
+    class StreamingAdapter(Adapter):
+        def configure_streaming(self, config):
+            self.streaming_config = config
+
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    clean_env.setattr(_registry, "_default_registry", registry)
+    clean_env.setattr(_registry, "_bot_registry", registry)
+    _registry.register_platform("fixture_channel", StreamingAdapter if supports_streaming else Adapter)
+
+    adapters = []
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+    channel = {"token": "test-token"}
+    if streaming is not None:
+        channel["streaming"] = streaming
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(yaml.safe_dump({
+        "auto_enable_from_env": False,
+        "agent": {"name": "assistant", "instructions": "Be helpful."},
+        "channels": {"fixture_channel": channel},
+    }), encoding="utf-8")
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    config = adapters[0].streaming_config
+    if expected_mode is None:
+        assert config is None
+    else:
+        assert config is not None
+        assert config.mode.value == expected_mode
+        if "min_interval" in streaming:
+            assert config.min_interval == streaming["min_interval"]

@@ -25,29 +25,34 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._commands import format_status, format_help, handle_stop_command
+from ._channel_access import access_note, user_ids, warn_if_nobody_matches
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_signal_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +85,7 @@ class SignalDescriptor:
     )
 
 
-class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Signal bot runtime for PraisonAI agents (via a signal-cli-rest-api bridge).
 
     Example:
@@ -123,12 +128,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._allow_silence = getattr(self.config, "allow_silence", False)
         self._poll_interval = max(0.2, float(poll_interval))
 
-        # DM allowlist (normalised to digits so "+1 555" and "1555" match).
-        self._allowed_users: set[str] = set()
-        for u in allowed_users or []:
-            digits = "".join(c for c in u if c.isdigit())
-            if digits:
-                self._allowed_users.add(digits)
+        # DM allowlist: ``allowed_users`` adds to the config's own list.
+        listed = self.config.allowed_users or []
+        if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
+            self.config = replace(self.config, allowed_users=[*listed, *more])
+        warn_if_nobody_matches(self.config.allowed_users or [], "signal")
+        # Sender -> every id of that account, so a config reload can judge its runs.
+        self._sender_ids: Dict[str, List[str]] = {}
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -139,6 +145,12 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         # handler can stage per-route tool policies on it (Issue #2298): that
         # handler looks up ``_session`` before the adapter's own ``chat()``.
         self._session = build_session_manager(self.config, platform="signal")
+        if not (self.config.allowed_channels or self.config.unknown_user_policy == "allow"
+                or access_note(self.config, "signal")):  # that note covers groups too
+            logger.warning(
+                "signal: allowed_users and unknown_user_policy decide about direct messages, so "
+                "the bot answers everyone in its groups. In a later release it answers only in "
+                "listed groups by default. To keep a group, list its id in allowed_channels.")
         self._message_handlers: List[Callable] = []
         self._http_session: Any = None
         self._background_tasks: set = set()
@@ -151,7 +163,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         self._command_handlers: Dict[str, Callable] = {}
         self._command_info: Dict[str, Dict[str, Any]] = {}
-        self._register_builtins()
+        self._register_builtins("_session", with_route=True)
 
     # ── Capabilities ────────────────────────────────────────────────
 
@@ -171,61 +183,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             supports_media=False,
         )
 
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help, /stop commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "signal", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session.reset(user_id)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "signal", extra or None)
-
-        async def _stop(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            return handle_stop_command(self._session, user_id)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
-
     # ── Properties ──────────────────────────────────────────────────
-
-    @property
-    def is_running(self) -> bool:
-        return self._is_running
 
     @property
     def platform(self) -> str:
         return "signal"
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         def decorator(func: Callable) -> Callable:
@@ -321,12 +285,56 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             except Exception as e:  # noqa: BLE001 — one bad message must not stop the batch
                 logger.warning("Signal message processing error: %s", e)
 
+    async def _transcribe_audio(self, data_msg: Dict[str, Any]) -> Optional[str]:
+        """Transcribe the first audio attachment of a signal-cli data message.
+
+        Returns ``None`` when there is no audio; otherwise the transcript or
+        the shared voice placeholder (Issue #5929).
+        """
+        audio = next(
+            (
+                a for a in (data_msg.get("attachments") or [])
+                if isinstance(a, dict)
+                and str(a.get("contentType") or "").lower().startswith("audio/")
+                and a.get("id")
+            ),
+            None,
+        )
+        if audio is None:
+            return None
+
+        from ._media import read_body, resolve_max_inbound_media_bytes
+        from ._stt import DEFAULT_VOICE_PLACEHOLDER, resolve_stt_config, transcribe_audio_bytes
+
+        if not resolve_stt_config(self.config).enabled:
+            return DEFAULT_VOICE_PLACEHOLDER
+        max_bytes = resolve_max_inbound_media_bytes(self.config)
+        if not max_bytes or max_bytes <= 0 or self._http_session is None:
+            return DEFAULT_VOICE_PLACEHOLDER
+        # The bridge is operator-configured, so no SSRF guard is needed here.
+        url = f"{self._bridge_url}/v1/attachments/{quote(str(audio['id']), safe='')}"
+        try:
+            async with self._http_session.get(url) as resp:
+                if resp.status != 200:
+                    logger.warning("Signal attachment download failed: HTTP %s", resp.status)
+                    return DEFAULT_VOICE_PLACEHOLDER
+                data = await read_body(resp.content, max_bytes)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Signal attachment download failed: %s", e)
+            return DEFAULT_VOICE_PLACEHOLDER
+        return await transcribe_audio_bytes(
+            data, self.config, filename=audio.get("filename")
+        )
+
     async def _handle_envelope(self, item: Dict[str, Any]) -> None:
         """Parse one signal-cli envelope and route it to the agent."""
         envelope = item.get("envelope", item) if isinstance(item, dict) else {}
         data_msg = envelope.get("dataMessage") or {}
         content = data_msg.get("message")
-        if not content:
+        has_attachments = bool(data_msg.get("attachments"))
+        if not content and data_msg.get("sticker"):
+            content = "[sticker]"  # often the whole message (Issue #7786)
+        if not content and not has_attachments:
             return  # receipts, typing, empty — nothing to answer
 
         source = str(envelope.get("source") or envelope.get("sourceNumber") or "")
@@ -342,11 +350,19 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         is_group = bool(group_id)
         chat_id = group_id if is_group else source
 
-        # DM allowlist (groups pass through — group membership is the gate there).
-        if self._allowed_users and not is_group:
-            sender_digits = "".join(c for c in source if c.isdigit())
-            if sender_digits not in self._allowed_users:
-                logger.debug("Signal: sender %s not in allowlist", source)
+        # One account, named by its number, its UUID or both.
+        ids = [i for i in (source, envelope.get("sourceNumber"), envelope.get("sourceUuid")) if i]
+        if not is_signal_sender_allowed(self, ids, group_id):
+            logger.debug("Signal: sender %s not allowed in chat %s", source, chat_id)
+            return
+        self._sender_ids[source] = ids
+
+        # Issue #5929: transcribe only after the allowlist gate so rejected
+        # senders trigger no download or STT work.
+        inbound_was_voice = not content
+        if not content:
+            content = await self._transcribe_audio(data_msg)
+            if not content:
                 return
 
         sender = BotUser(
@@ -368,6 +384,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=timestamp,
         )
+        quote_msg = data_msg.get("quote") or {}
+        if quote_msg.get("text"):
+            by_bot = self._account in (quote_msg.get("author"), quote_msg.get("authorNumber"))
+            bot_message.quoted = QuotedRef(
+                message_id=str(quote_msg.get("id") or ""), text=str(quote_msg["text"]),
+                author="bot" if by_bot else "user",
+            )
 
         decision = self.fire_message_received(bot_message)
         if decision.get("drop"):
@@ -387,7 +410,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             cmd_handler = self._command_handlers.get(cmd_name)
             if cmd_handler:
                 try:
-                    response = await cmd_handler(bot_message)
+                    denials = [self.command_denial(i, cmd_name) for i in ids]
+                    response = denials[0] if all(denials) else await cmd_handler(bot_message)
                     if response:
                         await self.send_message(chat_id, response, group=is_group)
                 except Exception as e:  # noqa: BLE001
@@ -398,7 +422,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._agent and content:
             try:
                 response = await self._session.chat(
-                    self._agent, source, content,
+                    self._agent, source, self._with_quote(bot_message, content),
                     chat_id=chat_id,
                     user_name=source_name or "",
                     message_id=bot_message.message_id,
@@ -408,12 +432,42 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     send_result = self.fire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(chat_id, send_result["content"], group=is_group)
+                        await self._maybe_send_voice_reply(
+                            chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
+                        )
                         self.fire_message_sent(chat_id, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Signal agent chat error: %s", e)
                 await self.send_message(chat_id, failure_reply_text(e), group=is_group)
 
     # ── Sending ─────────────────────────────────────────────────────
+
+    async def _maybe_send_voice_reply(self, to: str, text: str, *, inbound_was_voice: bool = False) -> None:
+        """Send ``text`` as an audio attachment per the ``voice`` policy."""
+        from ._tts import audio_mime_type, deliver_voice_reply
+        from .media import split_media_from_output
+
+        async def _send(path: str) -> None:
+            import aiohttp
+
+            with open(path, "rb") as clip:
+                data = base64.b64encode(clip.read()).decode()
+            name = os.path.basename(path)
+            await self._rate_limiter.acquire(to)
+            async with self._http_session.post(
+                f"{self._bridge_url}/v2/send",
+                json={
+                    "number": self._account, "recipients": [to], "message": "",
+                    "base64_attachments": [f"data:{audio_mime_type(path)};filename={name};base64,{data}"],
+                },
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"Signal send error: HTTP {resp.status}")
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send, inbound_was_voice=inbound_was_voice,
+        )
 
     async def send_message(
         self,

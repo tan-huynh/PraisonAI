@@ -5,11 +5,10 @@ over SSE transport.
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 from praisonaiagents._logging import get_logger
 import threading
-import inspect
 import json
-from typing import List, Dict, Any, Optional, Callable, Iterable
 
 try:
     from mcp import ClientSession
@@ -23,7 +22,9 @@ except ImportError:
 logger = get_logger("mcp-sse")
 
 # Import shared utilities for thread-safe event loop and schema fixing
-from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict
+from ..trace.redact import redact_string
+from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -32,86 +33,13 @@ def get_event_loop():
     """Get or create a thread-local event loop."""
     return _event_loop_manager.get_loop()
 
-class SSEMCPTool:
+class SSEMCPTool(RemoteMCPTool):
     """A wrapper for an MCP tool that can be used with praisonaiagents."""
-    
-    def __init__(self, name: str, description: str, session: ClientSession, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60):
-        self.name = name
-        self.__name__ = name  # Required for Agent to recognize it as a tool
-        self.__qualname__ = name  # Required for Agent to recognize it as a tool
-        self.__doc__ = description  # Required for Agent to recognize it as a tool
-        self.description = description
-        self.session = session
-        self.input_schema = input_schema or {}
-        self.timeout = timeout
-        
-        # Create a signature based on input schema
-        params = []
-        if input_schema and 'properties' in input_schema:
-            for param_name, prop_schema in input_schema['properties'].items():
-                # Determine type annotation based on schema
-                prop_type = prop_schema.get('type', 'string') if isinstance(prop_schema, dict) else 'string'
-                if prop_type == 'string':
-                    annotation = str
-                elif prop_type == 'integer':
-                    annotation = int
-                elif prop_type == 'number':
-                    annotation = float
-                elif prop_type == 'boolean':
-                    annotation = bool
-                elif prop_type == 'array':
-                    annotation = list
-                elif prop_type == 'object':
-                    annotation = dict
-                else:
-                    annotation = str  # Default to string for SSE
-                
-                params.append(
-                    inspect.Parameter(
-                        name=param_name,
-                        kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        default=inspect.Parameter.empty if param_name in input_schema.get('required', []) else None,
-                        annotation=annotation
-                    )
-                )
-        
-        self.__signature__ = inspect.Signature(params)
-        
-    def __call__(self, **kwargs):
-        """Synchronous wrapper for the async call."""
-        logger.debug(f"Tool {self.name} called with args: {kwargs}")
-        
-        # Use the global event loop
-        loop = get_event_loop()
-        
-        # Run the async call in the event loop
-        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
-        try:
-            # Wait for the result with a timeout
-            return future.result(timeout=self.timeout)
-        except Exception as e:
-            logger.error(f"Error calling tool {self.name}: {e}")
-            return f"Error: {str(e)}"
-    
-    async def _async_call(self, **kwargs):
-        """Call the tool with the provided arguments."""
-        logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
-        try:
-            result = await self.session.call_tool(self.name, kwargs)
-            
-            # Extract text from result
-            if hasattr(result, 'content') and result.content:
-                if hasattr(result.content[0], 'text'):
-                    return result.content[0].text
-                return str(result.content[0])
-            return str(result)
-        except Exception as e:
-            logger.error(f"Error in _async_call for {self.name}: {e}")
-            raise
-    
-    def to_openai_tool(self):
-        """Convert the tool to OpenAI format."""
-        return build_openai_tool_dict(self.name, self.description, self.input_schema)
+
+    _logger = logger
+
+    def _fallback_loop(self):
+        return get_event_loop()
 
 class SSEMCPClient:
     """A client for connecting to an MCP server over SSE."""
@@ -162,42 +90,29 @@ class SSEMCPClient:
         
         # Run the initialization in the event loop
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
-        logger.debug(f"Connecting to MCP server at {self.server_url}")
+        logger.debug(f"Connecting to MCP server at {redact_string(self.server_url)}")
         
-        # Create SSE client
-        self._streams_context = sse_client(url=self.server_url)
-        streams = await self._streams_context.__aenter__()
-        
-        self._session_context = ClientSession(*streams)
-        self.session = await self._session_context.__aenter__()
-        
-        # Initialize
-        await self.session.initialize()
-        
-        # List available tools
-        logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
+        async with AsyncExitStack() as startup:
+            self._streams_context = sse_client(url=self.server_url)
+            streams = await startup.enter_async_context(self._streams_context)
+            self._session_context = ClientSession(*streams)
+            self.session = await startup.enter_async_context(self._session_context)
+            await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
+            startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
-        # Create tool wrappers
-        tools = []
-        for tool in tools_data:
-            input_schema = tool.inputSchema if hasattr(tool, 'inputSchema') else None
-            wrapper = SSEMCPTool(
-                name=tool.name,
-                description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
-                session=self.session,
-                input_schema=input_schema,
-                timeout=self.timeout
-            )
-            tools.append(wrapper)
-            
-        return tools
+        # Not returned: the open connection keeps this task and its result, and the
+        # tools lead back to the client.
+        self.tools = [
+            SSEMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url)
+            for tool in tools_data
+        ]
     
     def __iter__(self):
         """Return an iterator over the tools."""
@@ -205,4 +120,4 @@ class SSEMCPClient:
     
     def to_openai_tools(self):
         """Convert all tools to OpenAI format."""
-        return [tool.to_openai_tool() for tool in self.tools] 
+        return [tool.to_openai_tool() for tool in self.tools]

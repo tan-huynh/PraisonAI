@@ -8,12 +8,25 @@ Based on:
 - OAuth 2.0 Authorization Server Metadata (RFC8414)
 """
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# Microsoft Entra's shared endpoints publish a fixed issuer that differs from
+# the requested URL. Exact pairs only; every other issuer must match itself.
+# "{tenantid}" is a literal placeholder, never a wildcard: a token verifier must
+# replace it with the token's GUID `tid` and then compare `iss` exactly. See
+# https://learn.microsoft.com/entra/identity-platform/access-tokens#validate-the-issuer
+_ENTRA = "https://login.microsoftonline.com"
+_PUBLISHED_ISSUERS = {
+    f"{_ENTRA}/common/v2.0": f"{_ENTRA}/{{tenantid}}/v2.0",
+    f"{_ENTRA}/organizations/v2.0": f"{_ENTRA}/{{tenantid}}/v2.0",
+    f"{_ENTRA}/consumers/v2.0": f"{_ENTRA}/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+}
 
 
 @dataclass
@@ -113,7 +126,11 @@ class OIDCDiscovery:
             force_refresh: Force cache refresh
             
         Returns:
-            OIDCConfig instance
+            OIDCConfig instance. For Microsoft Entra's multi-tenant endpoints
+            its issuer keeps the literal "{tenantid}" placeholder.
+
+        Raises:
+            ValueError: If the document names a different issuer
         """
         # Check cache
         if not force_refresh and issuer in self._cache:
@@ -144,8 +161,9 @@ class OIDCDiscovery:
             data = response.json()
             
             # Validate issuer matches
-            if data.get("issuer") != issuer and data.get("issuer") != issuer.rstrip("/"):
-                logger.warning(f"Issuer mismatch: expected {issuer}, got {data.get('issuer')}")
+            expected = _PUBLISHED_ISSUERS.get(issuer.rstrip("/"), issuer.rstrip("/"))
+            if str(data.get("issuer") or "").rstrip("/") != expected:
+                raise ValueError(f"Issuer mismatch: expected {expected}, got {data.get('issuer')}")
             
             return OIDCConfig.from_dict(data)
     
@@ -255,12 +273,12 @@ async def fetch_client_metadata(client_id_url: str) -> ClientMetadata:
     except ImportError:
         raise ImportError("httpx required for client metadata. Install with: pip install httpx")
     
-    async with httpx.AsyncClient() as client:
-        response = await client.get(client_id_url, follow_redirects=True)
-        response.raise_for_status()
-        
-        data = response.json()
-        return ClientMetadata.from_dict(data)
+    # The URL comes from the connecting client: pinned, redirect-checked fetch.
+    from praisonaiagents.tools.url_safety import safe_fetch
+
+    response = await asyncio.to_thread(safe_fetch, client_id_url, timeout=10)
+    response.raise_for_status()
+    return ClientMetadata.from_dict(response.json())
 
 
 async def fetch_protected_resource_metadata(resource_url: str) -> Dict[str, Any]:
@@ -283,7 +301,8 @@ async def fetch_protected_resource_metadata(resource_url: str) -> Dict[str, Any]
     # Build well-known URL
     metadata_url = f"{resource_url.rstrip('/')}/.well-known/oauth-protected-resource"
     
-    async with httpx.AsyncClient() as client:
-        response = await client.get(metadata_url, follow_redirects=True)
-        response.raise_for_status()
-        return response.json()
+    from praisonaiagents.tools.url_safety import safe_fetch
+
+    response = await asyncio.to_thread(safe_fetch, metadata_url, timeout=10)
+    response.raise_for_status()
+    return response.json()

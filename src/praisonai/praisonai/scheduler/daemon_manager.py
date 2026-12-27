@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
 
+from ._delivery import JOB_NAME_ENV
+
 
 class DaemonManager:
     """Manages daemon processes for schedulers."""
@@ -29,6 +31,22 @@ class DaemonManager:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.max_log_size_bytes = int(max_log_size_mb * 1024 * 1024)
+
+    @staticmethod
+    def _owns_pid(pid: int, expected_start_time: Optional[float]) -> bool:
+        """Whether it's safe to signal ``pid`` as our daemon.
+
+        When ``expected_start_time`` is recorded, the process's actual start
+        time must match; a recycled PID owned by an unrelated process is refused
+        so we never SIGTERM/SIGKILL an innocent process.
+        """
+        if expected_start_time is None:
+            return True  # Backward-compatible: nothing recorded to verify.
+        from .state_manager import _process_start_time
+        actual = _process_start_time(pid)
+        if actual is None:
+            return False  # Can't prove ownership; fail safe.
+        return abs(actual - expected_start_time) < 1.0
     
     def start_daemon(
         self,
@@ -62,7 +80,8 @@ class DaemonManager:
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,  # Detach from terminal
-                cwd=os.getcwd()
+                cwd=os.getcwd(),
+                env={**os.environ, JOB_NAME_ENV: name},
             )
         
         return proc.pid
@@ -112,12 +131,12 @@ class DaemonManager:
         else:
             raise ValueError("Either task or recipe_name must be provided")
         
-        command.extend(["--interval", interval, "--max-retries", str(max_retries)])
+        command.extend(["--interval", interval, "--schedule-max-retries", str(max_retries)])
         
         if timeout:
             command.extend(["--timeout", str(timeout)])
         
-        if max_cost:
+        if max_cost is not None:  # 0 is a real budget
             command.extend(["--max-cost", str(max_cost)])
         
         if deliver:
@@ -126,17 +145,23 @@ class DaemonManager:
         display_task = recipe_name or task
         return self.start_daemon(name, display_task, interval, command)
     
-    def stop_daemon(self, pid: int, timeout: int = 10) -> bool:
+    def stop_daemon(self, pid: int, timeout: int = 10, expected_start_time: Optional[float] = None) -> bool:
         """
         Stop a daemon process gracefully.
         
         Args:
             pid: Process ID
             timeout: Timeout in seconds
+            expected_start_time: Start time recorded for the daemon. When given,
+                the process is only signalled if its actual start time matches —
+                guarding against SIGTERM/SIGKILL hitting an innocent process that
+                now owns a recycled PID.
             
         Returns:
             True if stopped successfully
         """
+        if not self._owns_pid(pid, expected_start_time):
+            return False
         try:
             # Try graceful shutdown first (SIGTERM)
             os.kill(pid, signal.SIGTERM)
@@ -150,6 +175,10 @@ class DaemonManager:
                 except (OSError, ProcessLookupError):
                     return True  # Process terminated
             
+            # Re-verify ownership before escalating: the daemon may have exited
+            # during the wait and its PID been reused by an unrelated process.
+            if not self._owns_pid(pid, expected_start_time):
+                return True
             # Force kill if still alive
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -162,17 +191,20 @@ class DaemonManager:
         except (OSError, ProcessLookupError):
             return False
 
-    async def astop_daemon(self, pid: int, timeout: int = 10) -> bool:
+    async def astop_daemon(self, pid: int, timeout: int = 10, expected_start_time: Optional[float] = None) -> bool:
         """
         Async variant of stop_daemon — never blocks the event loop.
         
         Args:
             pid: Process ID
             timeout: Timeout in seconds
+            expected_start_time: Start time recorded for the daemon (see stop_daemon).
             
         Returns:
             True if stopped successfully
         """
+        if not self._owns_pid(pid, expected_start_time):
+            return False
         try:
             # Try graceful shutdown first (SIGTERM)
             os.kill(pid, signal.SIGTERM)
@@ -185,6 +217,10 @@ class DaemonManager:
                 except (OSError, ProcessLookupError):
                     return True  # Process terminated
             
+            # Re-verify ownership before escalating: the daemon may have exited
+            # during the wait and its PID been reused by an unrelated process.
+            if not self._owns_pid(pid, expected_start_time):
+                return True
             # Force kill if still alive
             try:
                 os.kill(pid, signal.SIGKILL)

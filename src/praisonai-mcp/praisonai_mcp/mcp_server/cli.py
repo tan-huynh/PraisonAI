@@ -12,16 +12,16 @@ import json
 import logging
 import shutil
 import sys
+from functools import partialmethod
 from typing import List
+
+from .recipe_cli import RecipeMCPCLI
 
 logger = logging.getLogger(__name__)
 
 
-class MCPServerCLI:
-    """CLI handler for MCP server commands."""
-    
-    EXIT_SUCCESS = 0
-    EXIT_ERROR = 1
+class MCPServerCLI(RecipeMCPCLI):
+    """CLI handler for MCP server commands; the recipe, auth and tasks commands are inherited."""
     
     def __init__(self):
         """Initialize CLI handler."""
@@ -113,6 +113,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
   --resumability          Enable SSE resumability (default: true)
   --log-level <level>     Log level: debug, info, warning, error
   --json                  Output in JSON format
+  --computer              Serve desktop computer-use tools (observe, guide, act, annotate, stop, decide, set_mode)
+  --mode <mode>           Computer-use mode: guide (default), assist, autonomous (or review, drive, auto, dry-run)
 
 [bold]Config Generate Options:[/bold]
   --client <name>       Client type: claude-desktop, cursor, vscode, windsurf
@@ -122,6 +124,9 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
 [bold]Examples:[/bold]
   # Start STDIO server (for Claude Desktop)
   praisonai mcp serve --transport stdio
+
+  # Start Computer-Use MCP server over STDIO (safe guide mode)
+  praisonai mcp serve --computer --mode guide
 
   # Start HTTP Stream server with authentication
   praisonai mcp serve --transport http-stream --port 8080 --api-key mykey
@@ -153,53 +158,16 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
 """
         self._print_rich(help_text)
     
-    def _supports_unicode(self) -> bool:
-        """Return True when stdout can encode status symbols.
+    _COMPUTER_MODE_MAP = {
+        "dry-run": "dry-run",
+        "guide": "guide",
+        "assist": "review",
+        "review": "review",
+        "auto": "drive",
+        "autonomous": "drive",
+        "drive": "drive",
+    }
 
-        On Windows consoles using a legacy code page (e.g. cp1252) writing
-        Unicode symbols like the U+2713 check mark raises UnicodeEncodeError.
-        Detect that up front so callers can fall back to ASCII markers.
-        """
-        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-        if encoding.lower().replace("-", "") in ("utf8", "utf16", "utf32"):
-            return True
-        for symbol in ("\u2713", "\u2717", "\u25cb"):
-            try:
-                symbol.encode(encoding, errors="strict")
-            except (UnicodeEncodeError, LookupError):
-                return False
-        return True
-
-    def _print_rich(self, text: str) -> None:
-        """Print with rich formatting if available."""
-        try:
-            from rich import print as rprint
-            rprint(text)
-        except ImportError:
-            import re
-            plain = re.sub(r'\[/?[^\]]+\]', '', text)
-            print(plain)
-    
-    def _print_error(self, message: str) -> None:
-        """Print error message."""
-        try:
-            from rich import print as rprint
-            rprint(f"[red]Error: {message}[/red]")
-        except ImportError:
-            print(f"Error: {message}", file=sys.stderr)
-    
-    def _print_success(self, message: str) -> None:
-        """Print success message."""
-        mark = "\u2713" if self._supports_unicode() else "[OK]"
-        try:
-            from rich import print as rprint
-            from rich.markup import escape
-            # Escape the marker so Rich renders "[OK]" literally instead of
-            # trying to parse it as a (invalid) markup tag.
-            rprint(f"[green]{escape(mark)} {escape(message)}[/green]")
-        except ImportError:
-            print(f"{mark} {message}")
-    
     def cmd_serve(self, args: List[str]) -> int:
         """Start the MCP server."""
         parser = argparse.ArgumentParser(prog="praisonai mcp serve")
@@ -224,11 +192,35 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         parser.add_argument("--resumability", action="store_true", default=True, help="Enable SSE resumability")
         parser.add_argument("--log-level", default="warning", choices=["debug", "info", "warning", "error"])
         parser.add_argument("--json", action="store_true", help="Output in JSON format")
+        parser.add_argument(
+            "--tools", default=None,
+            help="Comma-separated tool names or globs to expose (e.g. 'ask_*,praisonai.memory.*')",
+        )
+        parser.add_argument(
+            "--agents", default=None,
+            help="agents.yaml whose agents are exposed as ask_<agent> tools (instead of the built-in tools)",
+        )
+        parser.add_argument(
+            "--computer",
+            action="store_true",
+            help="Serve desktop computer-use MCP tools (requires the praisonai package)",
+        )
+        parser.add_argument(
+            "--mode",
+            default="guide",
+            choices=["guide", "assist", "autonomous", "review", "drive", "auto", "dry-run"],
+            help="Computer-use execution mode ceiling when --computer is set (default: guide)",
+        )
+        parser.add_argument(
+            "--oauth", action="store_true",
+            help="Sign clients in with OAuth 2.1 (on by default for a non-localhost --host without --api-key)",
+        )
+        parser.add_argument("--issuer", default=None, help="Public base URL behind a proxy (default http://HOST:PORT)")
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         # Configure logging
         log_levels = {
@@ -244,20 +236,69 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             from .server import MCPServer
-            from .adapters import register_all
-            
-            # Register all tools, resources, and prompts
-            register_all()
+            from .registry import MCPToolRegistry, get_tool_registry
+
+            if parsed.computer and parsed.agents:
+                self._print_error("--computer and --agents cannot be used together")
+                return self.EXIT_ERROR
+
+            if parsed.computer:
+                import importlib
+
+                try:
+                    importlib.import_module("praisonai.computer")
+                except ImportError:
+                    self._print_error(
+                        "Computer-use MCP server requires the praisonai package. "
+                        "Install with: pip install praisonai"
+                    )
+                    return self.EXIT_ERROR
+
+                from ..computer_tools import register_computer_mcp_tools
+
+                canonical_mode = self._COMPUTER_MODE_MAP[parsed.mode]
+                registry = MCPToolRegistry()
+                register_computer_mcp_tools(
+                    registry,
+                    mode=canonical_mode,
+                    max_mode=canonical_mode,
+                )
+            elif parsed.agents:
+                # Only the user's agents: ask_<agent> + list_agents.
+                from .agent_adapter import load_agents_file, register_agents
+
+                registry = MCPToolRegistry()
+                register_agents(registry, load_agents_file(parsed.agents))
+            else:
+                from .adapters import register_all
+
+                # Register all tools, resources, and prompts
+                register_all()
+                registry = get_tool_registry()
+            if parsed.tools:
+                patterns = [p.strip() for p in parsed.tools.split(",") if p.strip()]
+                if not registry.keep_only(patterns):
+                    self._print_error(f"--tools {parsed.tools!r} matches no tool")
+                    return self.EXIT_ERROR
             
             # Create server
+            server_name = parsed.name
+            if parsed.computer and server_name == "praisonai":
+                server_name = "praisonai-computer"
+            instructions = (
+                f"PraisonAI Computer-Use MCP Server (mode={parsed.mode})."
+                if parsed.computer
+                else "PraisonAI MCP Server - AI agent capabilities exposed via MCP protocol."
+            )
             server = MCPServer(
-                name=parsed.name,
-                instructions="PraisonAI MCP Server - AI agent capabilities exposed via MCP protocol.",
+                name=server_name,
+                tool_registry=registry,
+                instructions=instructions,
             )
             
             if parsed.transport == "stdio":
                 # STDIO mode - minimal output to stderr
-                logger.info(f"Starting MCP server '{parsed.name}' on STDIO transport")
+                logger.info(f"Starting MCP server '{server_name}' on STDIO transport")
                 server.run_stdio()
             else:
                 # HTTP Stream mode
@@ -269,9 +310,10 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 # enforced via OPERATION_SCOPES). Falls back to the scalar
                 # --api-key (single wildcard-scoped key) when no file is given.
                 api_key_auth = self._load_keys_file(parsed.keys_file) if parsed.keys_file else None
+                oauth = self._oauth_server(parsed) if not (parsed.api_key or api_key_auth) else None
 
                 if not parsed.json:
-                    self._print_success(f"Starting MCP server '{parsed.name}' on http://{parsed.host}:{parsed.port}{parsed.endpoint}")
+                    self._print_success(f"Starting MCP server '{server_name}' on http://{parsed.host}:{parsed.port}{parsed.endpoint}")
                 
                 server.run_http_stream(
                     host=parsed.host,
@@ -285,6 +327,7 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                     allow_client_termination=allow_termination,
                     response_mode=parsed.response_mode,
                     resumability_enabled=parsed.resumability,
+                    oauth=oauth,
                 )
             
             return self.EXIT_SUCCESS
@@ -299,6 +342,27 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         except Exception as e:
             self._print_error(str(e))
             return self.EXIT_ERROR
+
+    def _oauth_server(self, parsed):
+        """The built-in authorization server when this serve should sign clients in.
+
+        Localhost stays zero-auth unless ``--oauth``; a network address with
+        no API key gets OAuth (it used to refuse to start).
+        """
+        local = parsed.host in ("127.0.0.1", "localhost", "::1")
+        if local and not parsed.oauth:
+            return None
+        from praisonaiagents.paths import get_mcp_dir
+
+        from .auth.server import OAuthServer
+
+        issuer = (parsed.issuer or f"http://{parsed.host}:{parsed.port}").rstrip("/")
+        server = OAuthServer(issuer=issuer, resource=issuer + parsed.endpoint,
+                             store_path=get_mcp_dir() / "oauth.json")
+        if server.generated_key:
+            print(f"Owner key for approving sign-ins: {server.owner_key}\n"
+                  "(set PRAISONAI_MCP_OWNER_KEY to keep one across restarts)", file=sys.stderr)
+        return server
 
     def _load_keys_file(self, path: str):
         """Load scoped API keys from a JSON file into an APIKeyAuth instance.
@@ -343,8 +407,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -372,27 +436,30 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             
             total = len(registry.list_all())
             self._print_rich(f"\n[bold]Available MCP Tools ({len(tools)} of {total}):[/bold]\n")
-            for tool in tools:
-                name = tool.get("name", "unknown")
-                desc = tool.get("description", "No description")
-                annotations = tool.get("annotations", {})
-                hints = []
-                if annotations.get("readOnlyHint"):
-                    hints.append("read-only")
-                if annotations.get("destructiveHint"):
-                    hints.append("destructive")
-                hint_str = f" [{', '.join(hints)}]" if hints else ""
-                print(f"  • {name}{hint_str}")
-                print(f"    {desc}\n")
-            
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
-            
+            self._print_tools(tools, next_cursor)
             return self.EXIT_SUCCESS
             
         except Exception as e:
             self._print_error(str(e))
             return self.EXIT_ERROR
+    
+    def _print_tools(self, tools: list, next_cursor) -> None:
+        """Print one page of tools, with their hints, and how to get the next page."""
+        for tool in tools:
+            name = tool.get("name", "unknown")
+            desc = tool.get("description", "No description")
+            annotations = tool.get("annotations", {})
+            hints = []
+            if annotations.get("readOnlyHint"):
+                hints.append("read-only")
+            if annotations.get("destructiveHint"):
+                hints.append("destructive")
+            hint_str = f" [{', '.join(hints)}]" if hints else ""
+            print(f"  • {name}{hint_str}")
+            print(f"    {desc}\n")
+        
+        if next_cursor:
+            self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
     
     def cmd_tools(self, args: List[str]) -> int:
         """Handle tools subcommands: search, info, schema."""
@@ -479,8 +546,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -512,22 +579,7 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 return self.EXIT_SUCCESS
             
             self._print_rich(f"\n[bold]Search Results ({len(tools)} of {total}):[/bold]\n")
-            for tool in tools:
-                name = tool.get("name", "unknown")
-                desc = tool.get("description", "No description")
-                annotations = tool.get("annotations", {})
-                hints = []
-                if annotations.get("readOnlyHint"):
-                    hints.append("read-only")
-                if annotations.get("destructiveHint"):
-                    hints.append("destructive")
-                hint_str = f" [{', '.join(hints)}]" if hints else ""
-                print(f"  • {name}{hint_str}")
-                print(f"    {desc}\n")
-            
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
-            
+            self._print_tools(tools, next_cursor)
             return self.EXIT_SUCCESS
             
         except Exception as e:
@@ -542,8 +594,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -606,8 +658,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -695,33 +747,11 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
-        # Generate config based on client type
-        if parsed.client == "claude-desktop":
-            config = self._generate_claude_desktop_config(parsed)
-        elif parsed.client == "cursor":
-            config = self._generate_cursor_config(parsed)
-        elif parsed.client == "vscode":
-            config = self._generate_vscode_config(parsed)
-        elif parsed.client == "windsurf":
-            config = self._generate_windsurf_config(parsed)
-        else:
-            config = self._generate_claude_desktop_config(parsed)
-        
-        # Output config
-        config_json = json.dumps(config, indent=2)
-        
-        if parsed.output:
-            with open(parsed.output, 'w') as f:
-                f.write(config_json)
-            self._print_success(f"Config written to {parsed.output}")
-        else:
-            self._print_rich(f"\n[bold]{parsed.client} Configuration:[/bold]\n")
-            print(config_json)
-            print()
-        
+        config = self._praisonai_config(parsed.client, parsed)
+        self._output_config(config, parsed.output, f"{parsed.client} Configuration")
         return self.EXIT_SUCCESS
     
     def _stdio_command(self) -> tuple:
@@ -735,73 +765,17 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             return "praisonai-mcp", ["serve", "--transport", "stdio"]
         return "praisonai", ["mcp", "serve", "--transport", "stdio"]
 
-    def _generate_claude_desktop_config(self, args) -> dict:
-        """Generate Claude Desktop config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                        "transport": "http-stream",
-                    }
-                }
-            }
-    
-    def _generate_cursor_config(self, args) -> dict:
-        """Generate Cursor config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                    }
-                }
-            }
-    
-    def _generate_vscode_config(self, args) -> dict:
-        """Generate VSCode MCP config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcp.servers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcp.servers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                    }
-                }
-            }
-    
-    def _generate_windsurf_config(self, args) -> dict:
-        """Generate Windsurf config."""
-        return self._generate_cursor_config(args)
+    def _praisonai_config(self, client: str, args) -> dict:
+        """The client's config for this server; only Claude Desktop's names the HTTP transport."""
+        server = self._server_entry(args, self._stdio_command())
+        if client != "claude-desktop":
+            server.pop("transport", None)
+        return self._client_config(client, "praisonai", server)
+
+    _generate_claude_desktop_config = partialmethod(_praisonai_config, "claude-desktop")
+    _generate_cursor_config = partialmethod(_praisonai_config, "cursor")
+    _generate_vscode_config = partialmethod(_praisonai_config, "vscode")
+    _generate_windsurf_config = partialmethod(_praisonai_config, "windsurf")
     
     def cmd_doctor(self, args: List[str]) -> int:
         """Check MCP server health and configuration."""
@@ -904,49 +878,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             else:
                 self._print_error(str(e))
             return self.EXIT_ERROR
-
-
-    def cmd_serve_recipe(self, args: List[str]) -> int:
-        """Serve a recipe as MCP server."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_serve_recipe(args)
-    
-    def cmd_list_recipes(self, args: List[str]) -> int:
-        """List available recipes."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_list_recipes(args)
-    
-    def cmd_validate_recipe(self, args: List[str]) -> int:
-        """Validate recipe MCP compatibility."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_validate_recipe(args)
-    
-    def cmd_inspect_recipe(self, args: List[str]) -> int:
-        """Inspect recipe MCP schema."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_inspect_recipe(args)
-    
-    def cmd_config_generate_recipe(self, args: List[str]) -> int:
-        """Generate client config for recipe server."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_config_generate_recipe(args)
-    
-    def cmd_auth(self, args: List[str]) -> int:
-        """Handle auth subcommands."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_auth(args)
-    
-    def cmd_tasks(self, args: List[str]) -> int:
-        """Handle tasks subcommands."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_tasks(args)
 
 
 def handle_mcp_command(args: List[str]) -> int:

@@ -7,7 +7,8 @@ import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface GuardrailOptions {
   model?: string;
@@ -34,12 +35,7 @@ export async function execute(args: string[], options: GuardrailOptions): Promis
         break;
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }
 
@@ -64,7 +60,7 @@ async function checkContent(args: string[], options: GuardrailOptions, config: a
     name: 'cli-guardrail',
     llm: config.model,
     criteria: options.criteria || 'Content should be safe, appropriate, and helpful',
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await guardrail.check(content);
@@ -100,6 +96,7 @@ async function checkContent(args: string[], options: GuardrailOptions, config: a
     await pretty.newline();
     await pretty.dim(`Checked in ${duration}ms`);
   }
+  if (result.status === 'failed') process.exitCode = EXIT_CODES.RUNTIME_ERROR;
 }
 
 async function showHelp(outputFormat: string): Promise<void> {
@@ -114,19 +111,8 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Guardrail Command');
-    await pretty.plain('Content validation and safety checks\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Flags:');
-    for (const flag of help.flags) {
-      await pretty.plain(`  ${flag.name.padEnd(20)} ${flag.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Guardrail Command',
+    description: 'Content validation and safety checks\n',
+  });
 }

@@ -25,9 +25,12 @@ Sources:
 - https://docs.litellm.ai/docs/completion/prompt_caching
 """
 
+import logging
 from functools import lru_cache
 
 from ._litellm_loader import get_litellm as _get_litellm
+
+logger = logging.getLogger(__name__)
 
 
 def _base_model_name(model_name: str) -> str:
@@ -69,7 +72,7 @@ def _fallback_supports_structured_outputs(model_name: str) -> bool:
     name = _base_model_name(model_name)
     return any(
         p in name
-        for p in ("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4", "gemini", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku")
+        for p in ("gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o1", "o3", "o4", "gemini", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku")
     )
 
 
@@ -80,7 +83,7 @@ def _fallback_supports_function_calling(model_name: str) -> bool:
         return False
     return any(
         p in name
-        for p in ("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude", "llama-3", "mistral", "mixtral", "grok")
+        for p in ("gpt-4", "gpt-5", "gpt-6", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude", "llama-3", "mistral", "mixtral", "grok")
     )
 
 
@@ -98,7 +101,7 @@ def _fallback_supports_parallel_function_calling(model_name: str) -> bool:
     name = _base_model_name(model_name)
     return any(
         p in name
-        for p in ("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude")
+        for p in ("gpt-4", "gpt-5", "gpt-6", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude")
     )
 
 
@@ -120,7 +123,7 @@ def _fallback_supports_web_search(model_name: str) -> bool:
 def _fallback_supports_prompt_caching(model_name: str) -> bool:
     """Static heuristic used only when litellm is unavailable."""
     name = _base_model_name(model_name)
-    return any(p in name for p in ("claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "deepseek"))
+    return any(p in name for p in ("claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "deepseek"))
 
 
 def _fallback_supports_vision(model_name: str) -> bool:
@@ -129,7 +132,7 @@ def _fallback_supports_vision(model_name: str) -> bool:
     return any(
         p in name
         for p in (
-            "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5",
+            "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "gpt-6",
             "o1", "o3", "o4", "claude-3", "claude-sonnet", "claude-opus",
             "claude-haiku", "gemini", "llava", "pixtral", "grok-2", "grok-4",
             "qwen-vl", "qwen2-vl", "internvl", "vision",
@@ -142,14 +145,14 @@ def _fallback_supports_pdf_input(model_name: str) -> bool:
 
     Narrower than vision: a model may read images and still reject a raw PDF
     document part. Kept to the families that accept PDFs natively today
-    (Anthropic Claude 3.5+/4, OpenAI gpt-4o/4.1/5 file inputs, Gemini).
+    (Anthropic Claude 3.5+/4, OpenAI gpt-4o/4.1/5/6 file inputs, Gemini).
     """
     name = _base_model_name(model_name)
     return any(
         p in name
         for p in (
             "claude-3-5", "claude-3-7", "claude-sonnet", "claude-opus",
-            "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gemini",
+            "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gemini",
         )
     )
 
@@ -193,7 +196,7 @@ def supports_structured_outputs(model_name: str) -> bool:
         if hasattr(litellm, 'supports_response_schema'):
             return litellm.supports_response_schema(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_structured_outputs(%r): litellm lookup failed", model_name, exc_info=True)
 
     # litellm is installed but the helper is missing or raised: keep litellm
     # authoritative (return False) rather than overriding it with the heuristic.
@@ -227,7 +230,7 @@ def supports_function_calling(model_name: str) -> bool:
         if hasattr(litellm, 'supports_function_calling'):
             return litellm.supports_function_calling(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_function_calling(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -259,7 +262,7 @@ def supports_parallel_function_calling(model_name: str) -> bool:
         if hasattr(litellm, 'supports_parallel_function_calling'):
             return litellm.supports_parallel_function_calling(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_parallel_function_calling(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -319,7 +322,7 @@ def supports_web_search(model_name: str) -> bool:
         if hasattr(litellm, 'supports_web_search'):
             return litellm.supports_web_search(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_web_search(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -359,7 +362,7 @@ def supports_prompt_caching(model_name: str) -> bool:
         if hasattr(litellm, 'utils') and hasattr(litellm.utils, 'supports_prompt_caching'):
             return litellm.utils.supports_prompt_caching(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_prompt_caching(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -384,7 +387,7 @@ def supports_vision(model_name: str) -> bool:
         if hasattr(litellm, "supports_vision"):
             return litellm.supports_vision(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_vision(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -414,7 +417,7 @@ def supports_pdf_input(model_name: str) -> bool:
         if fn is not None:
             return fn(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_pdf_input(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -442,7 +445,7 @@ def supports_audio_input(model_name: str) -> bool:
         if fn is not None:
             return fn(model=model_name)
     except Exception:
-        pass
+        logger.debug("supports_audio_input(%r): litellm lookup failed", model_name, exc_info=True)
 
     if litellm is not None:
         return False
@@ -520,16 +523,59 @@ def supports_web_fetch(model_name: str) -> bool:
     return False
 
 
+def is_gpt6_luna_model(model_name: str) -> bool:
+    """Check if a model is a GPT-6 Luna variant (with or without provider prefix)."""
+    if not model_name or not isinstance(model_name, str):
+        return False
+    model = model_name.split("/")[-1].lower()
+    return model == "gpt-6-luna" or model.startswith("gpt-6-luna-")
+
+
+def is_gpt6_model(model_name: str) -> bool:
+    """Check if a model belongs to the GPT-6 family (with or without provider prefix).
+
+    Matches ``gpt-6``, ``gpt-6-luna``, ``gpt-6.1-terra``, ``gpt-6.2-sol``,
+    ``gpt-6.2-astra``, and dated snapshots (e.g. ``gpt-6.2-sol-2026-11-01``).
+    Family membership does not imply support for the same reasoning effort
+    levels or tool-calling endpoints.
+    """
+    if not model_name or not isinstance(model_name, str):
+        return False
+    model = model_name.split("/")[-1].lower()
+    return model == "gpt-6" or model.startswith(("gpt-6-", "gpt-6."))
+
+
+def _normalize_gpt6_reasoning_effort(effort: str, model_name: str) -> str | None:
+    """Translate explicit GPT-6 aliases for Chat Completions and Responses."""
+    level = effort.strip().lower()
+    if level not in ("off", "minimal") or not is_gpt6_model(model_name):
+        return effort
+    if level == "minimal":
+        return "low"
+
+    model = model_name.rsplit("/", 1)[-1].lower()
+    if is_gpt6_luna_model(model) or model == "gpt-6.1-terra":
+        return "none"
+
+    logger.debug(
+        "Leaving reasoning effort unset for %s because off is unsupported or undocumented", model
+    )
+    return None
+
+
 @lru_cache(maxsize=256)
 def is_reasoning_model(model_name: str) -> bool:
     """
-    Check if a model is a reasoning model (OpenAI o1/o3/gpt-5.x class).
+    Check if a model is a reasoning model (OpenAI o1/o3/gpt-5.x/gpt-6.x class).
 
     Reasoning models require ``max_completion_tokens`` instead of ``max_tokens``
     and reject several sampling params (temperature, top_p, etc.).
 
-    Uses LiteLLM's ``supports_reasoning()`` as the primary check, with a
-    prefix-based fallback for models LiteLLM doesn't know about yet.
+    Matches o1/o3/o4/gpt-5/gpt-6 by name, then trusts LiteLLM's
+    ``supports_reasoning()`` only for providers whose reasoning models reject
+    sampling params. Hybrid-thinking models (Claude, Gemini, Mistral, ...) also
+    report ``supports_reasoning`` but accept temperature/top_p, so they are
+    not reasoning models here.
 
     Args:
         model_name: The name of the model to check (with or without provider prefix)
@@ -540,22 +586,41 @@ def is_reasoning_model(model_name: str) -> bool:
     if not model_name:
         return False
 
+    model = model_name.split('/')[-1].lower()
+    if model.startswith(('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')):
+        return True
+    if model.startswith(('gpt-4', 'gpt-3.5')):
+        # None reason; importing litellm to confirm it takes seconds. That import
+        # also loaded the project's .env before the first request.
+        from ..config.project_env import load_env_beside_litellm
+        load_env_beside_litellm()
+        return False
+
     try:
         litellm = _get_litellm()
         if litellm is not None and hasattr(litellm, 'supports_reasoning'):
             if litellm.supports_reasoning(model=model_name):
-                return True
+                provider = litellm.get_llm_provider(model=model_name)[1]
+                return provider in _SAMPLING_STRICT_REASONING_PROVIDERS
     except Exception:
-        pass
+        logger.debug("is_reasoning_model(%r): litellm lookup failed", model_name, exc_info=True)
+    return False
 
-    # Fallback prefix match for reasoning-class models (strip provider prefix)
-    model = model_name.split('/')[-1].lower()
-    return (
-        model.startswith('o1')
-        or model.startswith('o3')
-        or model.startswith('o4')
-        or model.startswith('gpt-5')
-    )
+
+# Providers whose LiteLLM "reasoning" models reject sampling params.
+_SAMPLING_STRICT_REASONING_PROVIDERS = frozenset(
+    {"openai", "azure", "azure_ai", "text-completion-openai", "xai"}
+)
+
+
+def litellm_provider(model_name: str):
+    """The provider LiteLLM sends ``model_name`` to, or ``None`` for a name it does not know."""
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_llm_provider(model=model_name)[1]
+    except Exception:  # an unknown name, or no LiteLLM
+        return None
 
 
 @lru_cache(maxsize=256)
@@ -602,7 +667,7 @@ def max_output_tokens(model_name: str):
                 if out is not None:
                     return out
         except Exception:
-            pass
+            logger.debug("max_output_tokens(%r): litellm lookup failed", model_name, exc_info=True)
 
     # Fallback: the model_cost registry the context budgeter reads directly,
     # which resolves several names get_model_info raises on (e.g. bare
@@ -617,7 +682,7 @@ def max_output_tokens(model_name: str):
             if info:
                 return _coerce_output_token_limit(info.get("max_output_tokens"))
     except Exception:
-        pass
+        logger.debug("max_output_tokens(%r): litellm lookup failed", model_name, exc_info=True)
 
     return None
 

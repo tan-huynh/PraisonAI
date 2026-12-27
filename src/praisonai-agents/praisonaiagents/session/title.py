@@ -6,10 +6,14 @@ exchange in a conversation. Uses a lightweight model for fast generation.
 """
 
 import asyncio
+from praisonaiagents._logging import get_logger
+import sys
 from typing import Optional
 from ..llm.model_providers import default_auxiliary_model
 
-__all__ = ["generate_title", "generate_title_async"]
+logger = get_logger(__name__)
+
+__all__ = ["generate_title", "generate_title_async", "resolve_title_model"]
 
 
 def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str]) -> str:
@@ -17,8 +21,7 @@ def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str])
 
     An explicit ``llm_model`` always wins. Otherwise the configured
     ``defaults.small_model`` is used, falling back to the primary model and
-    finally to the historical ``gpt-4o-mini`` default so existing behaviour is
-    preserved when nothing is configured. The default is resolved at call time
+    finally to the SDK default (``gpt-6-luna``). The default is resolved at call time
     so ``PRAISONAI_AUXILIARY_MODEL`` / ``OPENAI_MODEL_NAME`` set after import
     still take effect.
     """
@@ -31,8 +34,45 @@ def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str])
         if resolved:
             return resolved
     except Exception:
-        pass
+        logger.debug("Could not read small_model from config; using %s",
+                     primary_model or default_small_model, exc_info=True)
     return primary_model or default_small_model
+
+
+resolve_title_model = _resolve_small_model  # public name for other PraisonAI packages (G-22); the private name stays
+
+
+def _builtin_client(model: str):
+    """The built-in OpenAI client for ``model``, or None when it needs litellm.
+
+    ``import litellm`` takes seconds, and a short CLI run would pay it only for
+    the title. The client serves the chat models that litellm's own data lists
+    under OpenAI; every other name (``provider/model``, a bare Claude or Gemini
+    name, a name litellm does not know) keeps the ``LLM`` route. So does a
+    process that has litellm loaded, where there is nothing to save.
+    """
+    if "/" in model or "litellm" in sys.modules:
+        return None
+    from ..context.budgeter import litellm_model_info
+    info = litellm_model_info(model) or {}
+    if info.get("litellm_provider") != "openai" or info.get("mode") != "chat":
+        return None
+    from ..llm.openai_client import OpenAIClient
+    try:
+        return OpenAIClient()
+    except ValueError:  # no key or base URL in the environment
+        return None
+
+
+async def _ask_client(client, model: str, prompt: str) -> Optional[str]:
+    """One request through the built-in client; its usage is counted like any other."""
+    try:
+        response = await client.acreate_completion(
+            [{"role": "user", "content": prompt}], model=model, temperature=None)
+        client._track_token_usage(response, getattr(response, "model", None) or model)
+        return response.choices[0].message.content
+    finally:
+        await client.async_client.close()
 
 
 def generate_title(
@@ -73,28 +113,14 @@ def generate_title(
     fallback_title = _create_fallback_title(user_msg, max_length)
     
     try:
-        # Check if we're already in an event loop
-        asyncio.get_running_loop()
-    except RuntimeError:
-        # No running loop - safe to use asyncio.run
-        try:
-            return asyncio.run(generate_title_async(
-                user_msg, assistant_msg, llm_model, timeout, max_length,
-                primary_model=primary_model,
-            ))
-        except Exception:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.debug("Title generation failed in sync context", exc_info=True)
-            return fallback_title
-    else:
-        # Already in event loop - cannot use asyncio.run
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.warning(
-            "generate_title() called from running event loop; "
-            "use generate_title_async() instead. Returning fallback title."
-        )
+        # Works with or without a running event loop (Issue #6238).
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        return run_coroutine_from_any_context(generate_title_async(
+            user_msg, assistant_msg, llm_model, timeout, max_length,
+            primary_model=primary_model,
+        ), timeout=None)
+    except Exception:
+        logger.debug("Title generation failed", exc_info=True)
         return fallback_title
 
 
@@ -128,9 +154,6 @@ async def generate_title_async(
     fallback_title = _create_fallback_title(user_msg, max_length)
     
     try:
-        # Lazy import to avoid circular dependencies
-        from ..llm import LLM
-        
         # Create prompt for title generation
         prompt = f"""Generate a concise, descriptive title (3-8 words) for this conversation.
 
@@ -142,15 +165,18 @@ Return ONLY the title text, no quotes, no explanation."""
         # Resolve the auxiliary/small model (config small_model -> primary -> default)
         resolved_model = _resolve_small_model(llm_model, primary_model)
 
-        # Use lightweight model for fast, cheap generation
-        llm = LLM(model=resolved_model)
+        # Built before the timeout starts: importing litellm can take seconds
+        client = _builtin_client(resolved_model)
+        if client is not None:
+            request = _ask_client(client, resolved_model, prompt)
+        else:
+            from ..llm import LLM
+            request = LLM(model=resolved_model).get_response_async(
+                prompt=prompt, verbose=False, stream=False)
         
         # Generate with timeout
         try:
-            response = await asyncio.wait_for(
-                llm.get_response_async(prompt=prompt, verbose=False, stream=False),
-                timeout=timeout
-            )
+            response = await asyncio.wait_for(request, timeout=timeout)
             
             if response and isinstance(response, str):
                 # Clean up the response
@@ -169,14 +195,15 @@ Return ONLY the title text, no quotes, no explanation."""
             pass
         except Exception:
             # Any other LLM error
-            pass
+            logger.debug("Title LLM call to %s failed; using fallback title",
+                         resolved_model, exc_info=True)
             
     except ImportError:
         # LLM module not available
         pass
     except Exception:
         # Unexpected error
-        pass
+        logger.debug("Title generation failed; using fallback title", exc_info=True)
     
     return fallback_title
 

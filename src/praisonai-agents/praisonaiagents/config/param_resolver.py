@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Optional, Set, Type, Union
 import inspect
 
 from .parse_utils import (
+    canonical_preset_key,
     detect_url_scheme,
     is_path_like,
     make_preset_error,
@@ -169,6 +170,18 @@ def resolve(
 # Array Resolution
 # =============================================================================
 
+def _match_preset_key(value: str, presets: Dict[str, Any]) -> Optional[str]:
+    """Canonical preset lookup for the array forms (``[preset]`` /
+    ``[preset, {overrides}]``), mirroring the string form in ``_resolve_string``
+    and the closed-set guard in ``validate_preset_string``: case-insensitive,
+    whitespace-tolerant, ``-``/``_`` interchangeable.
+    """
+    from .parse_utils import canonical_preset_key
+
+    key = canonical_preset_key(value)
+    return next((k for k in presets if canonical_preset_key(k) == key), None)
+
+
 def _resolve_array(
     value: Union[list, tuple],
     param_name: str,
@@ -210,7 +223,9 @@ def _resolve_array(
         
         for item in value:
             if isinstance(item, dict):
-                config_override = item
+                # Copy: popping 'sources' below must not mutate the caller's
+                # dict, or reusing the same list loses those sources.
+                config_override = dict(item)
                 # If dict has sources, merge them
                 if "sources" in config_override:
                     sources.extend(config_override.pop("sources"))
@@ -231,10 +246,26 @@ def _resolve_array(
                 if scheme and scheme in url_schemes:
                     return _resolve_url(single_value, config_class, url_schemes)
             # Check if single item is a preset
-            if isinstance(single_value, str) and presets and single_value in presets:
-                return _apply_preset(single_value, presets, config_class)
+            matched = (
+                _match_preset_key(single_value, presets)
+                if isinstance(single_value, str) and presets
+                else None
+            )
+            if matched:
+                return _apply_preset(matched, presets, config_class)
             # Single non-preset string - try as URL or return as-is
             if isinstance(single_value, str):
+                # Mirror the string branch: an unsupported scheme must raise
+                # rather than fall through to config_class(). For memory= that
+                # default is the local file backend, so ["redis://..."] used to
+                # silently store to a file the caller never asked for.
+                scheme = detect_url_scheme(single_value)
+                if scheme and url_schemes and scheme not in url_schemes:
+                    valid_schemes = ", ".join(sorted(url_schemes.keys()))
+                    raise ValueError(
+                        f"Unsupported URL scheme '{scheme}' for {param_name}. "
+                        f"Supported: {valid_schemes}"
+                    )
                 if config_class:
                     return config_class()
                 return single_value
@@ -254,9 +285,10 @@ def _resolve_array(
         
         # First item should be a preset string
         if isinstance(first, str):
+            matched = _match_preset_key(first, presets) if presets else None
             # Get base config from preset
-            if presets and first in presets:
-                base_config = _apply_preset(first, presets, config_class)
+            if matched:
+                base_config = _apply_preset(matched, presets, config_class)
             elif presets:
                 # Invalid preset
                 raise make_preset_error(param_name, first, presets.keys())
@@ -316,12 +348,12 @@ def _resolve_string(
     if presets:
         # Case-insensitive lookup, whitespace-tolerant and treating -/_ as
         # interchangeable so the accepted spellings match the closed-set guard
-        # in validate_preset_string (which uses the same normalization). Without
-        # this, a value that passed construction-time validation (e.g.
-        # " sliding_window " or "sliding-window") would be rejected here.
-        value_norm = value.strip().lower().replace("-", "_")
+        # in validate_preset_string. Both go through canonical_preset_key, the
+        # single source of truth for the spelling rule, so validation and
+        # resolution cannot disagree about what counts as the same preset.
+        value_norm = canonical_preset_key(value)
         for preset_key in presets:
-            if preset_key.strip().lower().replace("-", "_") == value_norm:
+            if canonical_preset_key(preset_key) == value_norm:
                 return _apply_preset(preset_key, presets, config_class)
         
         # Not a valid preset - raise helpful error
@@ -330,7 +362,11 @@ def _resolve_string(
     # Path as source mode
     if string_mode == "path_as_source":
         if is_path_like(value) and config_class:
-            return config_class(sources=[value])
+            # KnowledgeConfig names the field ``sources``, SkillsConfig ``paths``;
+            # always passing sources= made skills="path" raise (F-22).
+            fields = getattr(config_class, "__dataclass_fields__", {})
+            field = "paths" if "paths" in fields and "sources" not in fields else "sources"
+            return config_class(**{field: [value]})
     
     # LLM model name mode (for planning)
     if string_mode == "llm_model":
@@ -534,8 +570,8 @@ def resolve_output(value: Any, config_class: Type) -> Any:
     )
 
 
-def resolve_execution(value: Any, config_class: Type) -> Any:
-    """Resolve execution parameter."""
+def resolve_execution(value: Any, config_class: Type, default: Any = None) -> Any:
+    """Resolve execution parameter; *default* is returned for ``None`` or an unrecognised type."""
     from .presets import EXECUTION_PRESETS
     
     return resolve(
@@ -544,6 +580,7 @@ def resolve_execution(value: Any, config_class: Type) -> Any:
         config_class=config_class,
         presets=EXECUTION_PRESETS,
         array_mode=ArrayMode.PRESET_OVERRIDE,
+        default=default,
     )
 
 
@@ -614,8 +651,8 @@ def resolve_autonomy(value: Any, config_class: Type) -> Any:
     )
 
 
-def resolve_caching(value: Any, config_class: Type) -> Any:
-    """Resolve caching parameter."""
+def resolve_caching(value: Any, config_class: Type, default: Any = None) -> Any:
+    """Resolve caching parameter; *default* is returned for ``None`` or an unrecognised type."""
     from .presets import CACHING_PRESETS
     
     return resolve(
@@ -623,6 +660,7 @@ def resolve_caching(value: Any, config_class: Type) -> Any:
         param_name="caching",
         config_class=config_class,
         presets=CACHING_PRESETS,
+        default=default,
     )
 
 

@@ -292,7 +292,7 @@ class TestConfigurationSystem:
         assert config.output.verbose == True
         assert config.traces.enabled == True
     
-    def test_config_paths(self):
+    def test_config_paths(self, monkeypatch):
         """Test config paths."""
         from praisonai.cli.configuration.paths import (
             get_user_config_path,
@@ -300,6 +300,7 @@ class TestConfigurationSystem:
             get_sessions_dir,
         )
         
+        monkeypatch.delenv("PRAISONAI_HOME", raising=False)
         user_path = get_user_config_path()
         assert user_path.name == "config.toml"
         assert ".praison" in str(user_path)
@@ -450,7 +451,7 @@ class TestExitCodes:
 
 
 class TestPermissionsLazyLoad:
-    """Regression tests for permissions Click group lazy loading (issue #2457)."""
+    """Regression tests for permissions group lazy loading (issue #2457)."""
 
     @pytest.fixture(autouse=True)
     def setup_commands(self):
@@ -459,16 +460,16 @@ class TestPermissionsLazyLoad:
         register_commands()
 
     def test_permissions_command_loads(self):
-        """Permissions (a Click group) loads without _add_completion error."""
-        import click
+        """Permissions loads as a Typer group, on every Typer version."""
+        import typer
+        from typer.core import TyperGroup
         from typer.main import get_command
         from praisonai.cli.app import app
 
         main_cmd = get_command(app)
-        ctx = click.Context(main_cmd)
+        ctx = typer.Context(main_cmd)
         cmd = main_cmd.get_command(ctx, "permissions")
-        assert cmd is not None
-        assert isinstance(cmd, click.Command)
+        assert isinstance(cmd, TyperGroup)
 
     def test_permissions_help_lists_subcommands(self):
         """`praisonai permissions --help` lists subcommands without load error."""

@@ -5,10 +5,19 @@ Tests error categorization, retry logic, and delay calculation.
 """
 
 import pytest
+
+from praisonaiagents.errors import LLMError
 from praisonaiagents.llm.error_classifier import (
-    ErrorCategory, classify_error, should_retry, get_retry_delay,
+    ErrorCategory, classify_error, classify_llm_error, should_retry, get_retry_delay,
     extract_retry_after, get_error_context
 )
+
+
+def test_structured_rate_limit_category_still_drives_retry():
+    error = LLMError("Model failure", error_category="rate_limit", run_id="fixed")
+    classification = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
+    assert classification.error_category == "rate_limit"
+    assert classification.is_retryable is True
 
 
 class TestErrorClassification:
@@ -237,6 +246,102 @@ class TestStructuredRetryAfter:
             response = _Response()
         # No numeric header, no message pattern -> None
         assert extract_retry_after(_ProviderError("please slow down")) is None
+
+    def test_nan_header_is_ignored(self):
+        """A ``nan`` Retry-After header must not poison the delay (issue #5424)."""
+        class _ProviderError(Exception):
+            headers = {"retry-after": "nan"}
+        # No usable header, no message pattern -> None (not NaN)
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_infinite_header_is_ignored(self):
+        class _ProviderError(Exception):
+            headers = {"retry-after": "inf"}
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_negative_header_is_ignored(self):
+        class _ProviderError(Exception):
+            headers = {"retry-after": "-5"}
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_zero_header_is_preserved(self):
+        class _ProviderError(Exception):
+            headers = {"retry-after": "0"}
+        assert extract_retry_after(_ProviderError("rate limited")) == 0.0
+
+    def test_fractional_header_is_preserved(self):
+        class _ProviderError(Exception):
+            headers = {"retry-after": "1.5"}
+        assert extract_retry_after(_ProviderError("rate limited")) == 1.5
+
+    def test_invalid_header_falls_through_to_message(self):
+        """An invalid high-priority header must not suppress a valid message delay."""
+        class _ProviderError(Exception):
+            headers = {"retry-after": "nan"}
+        assert extract_retry_after(_ProviderError("retry after 30 seconds")) == 30.0
+
+    def test_nan_attribute_is_ignored(self):
+        import math as _math
+        class _ProviderError(Exception):
+            retry_after = _math.nan
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_infinite_attribute_is_ignored(self):
+        import math as _math
+        class _ProviderError(Exception):
+            retry_after = _math.inf
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_negative_attribute_is_ignored(self):
+        class _ProviderError(Exception):
+            retry_after = -3.0
+        assert extract_retry_after(_ProviderError("rate limited")) is None
+
+    def test_invalid_attribute_falls_through_to_message(self):
+        import math as _math
+        class _ProviderError(Exception):
+            retry_after = _math.nan
+        assert extract_retry_after(_ProviderError("retry after 12 seconds")) == 12.0
+
+    def test_negative_message_hint_is_ignored(self):
+        """An echoed negative Retry-After in the message must not become a
+        positive delay that would park a scheduler hold (issue #5424)."""
+        assert extract_retry_after(Exception("retry after -3600 seconds")) is None
+        assert extract_retry_after(Exception("Retry-After: -60")) is None
+        assert extract_retry_after(Exception("wait -120 seconds")) is None
+        assert extract_retry_after(Exception("-90 second cooldown")) is None
+
+    def test_invalid_hints_fall_through_to_valid_message_delay(self):
+        """A negative header + echoed negative seconds yields no delay; a later
+        positive number is not spuriously fabricated."""
+        class _ProviderError(Exception):
+            headers = {"retry-after": "-5"}
+        assert extract_retry_after(_ProviderError("retry after -3600 seconds")) is None
+
+    def test_loose_intervening_word_phrasing_is_not_misread(self):
+        """Phrasings with words between the number and "second" are intentionally
+        NOT honoured: a greedy match would otherwise read a status code (e.g. the
+        ``429`` in "429 Too Many Requests retry in 30 more seconds") as the delay
+        and park the job far past the real reset window. Such messages fall
+        through to None rather than producing a bogus positive delay."""
+        assert extract_retry_after(Exception("retry in 30 more seconds")) is None
+        assert (
+            extract_retry_after(
+                Exception("429 Too Many Requests retry in 30 more seconds")
+            )
+            is None
+        )
+
+    def test_fractional_message_second_delay_preserved(self):
+        """A fractional "N second" message delay is preserved, not truncated."""
+        assert extract_retry_after(Exception("cool down 2.5 seconds")) == 2.5
+
+    def test_later_valid_hint_not_shadowed_by_earlier_negative(self):
+        """An earlier echoed negative hint must not shadow a later valid one in
+        the same message (regression: re.search only saw the first match)."""
+        assert extract_retry_after(
+            Exception("retry after -5 seconds; retry after 30 seconds")
+        ) == 30.0
 
 
 class TestRetryLogic:
@@ -549,6 +654,150 @@ class TestReplaySafety:
         decision = llm.resolve_failover_decision(
             error,
             {"attempt": 1, "max_retries": 3, "side_effecting": False},
+        )
+        assert decision.is_retryable is True
+        assert decision.action == "retry"
+
+
+class TestReplaySafetyTlsLabels:
+    """A TLS/SSL label must not mask a post-dispatch read/reset signal.
+
+    Regression for #5441: generic "tls"/"ssl" message matching and the stdlib
+    ``ssl.SSLError`` class were previously treated as proof of a pre-dispatch
+    failure, hiding a post-dispatch read timeout / connection reset.
+    """
+
+    def test_generic_tls_label_with_read_timeout_is_unsafe(self):
+        """A generic TLS label carrying a read-timeout signal is post-dispatch."""
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(Exception("TLS transport: read timeout")) is True
+
+    def test_sslerror_with_connection_reset_is_unsafe(self):
+        """ssl.SSLError raised mid-response (reset by peer) is post-dispatch."""
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(ssl.SSLError("SSL connection reset by peer")) is True
+
+    def test_sslerror_handshake_remains_safe(self):
+        """An explicit TLS handshake failure provably never reached dispatch."""
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(ssl.SSLError("TLS handshake failed")) is False
+
+    def test_certificate_verification_failure_remains_safe(self):
+        """Certificate verification fails before any request is dispatched."""
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(
+            ssl.SSLError("certificate verify failed: unable to get local issuer")
+        ) is False
+
+    def test_connect_timeout_label_remains_safe(self):
+        """An explicit connect timeout stays pre-dispatch/safe."""
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(Exception("TLS connect timed out")) is False
+
+    def test_handshake_reset_is_pre_dispatch_safe(self):
+        """A reset *during the TLS handshake* is pre-dispatch, not mid-response.
+
+        The handshake completes before any request byte is written, so an error
+        that mentions both ``reset``/``disconnect`` and ``handshake`` must be
+        treated as pre-dispatch (safe to replay) — the handshake phase signal
+        wins over the generic post-dispatch reset token. Regression for the
+        Greptile finding on #5441.
+        """
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(
+            ssl.SSLError("connection reset by peer during TLS handshake")
+        ) is False
+        assert is_replay_unsafe(
+            Exception("server disconnected during TLS handshake")
+        ) is False
+
+    def test_cert_verification_with_reset_text_remains_safe(self):
+        """Certificate verification failures stay safe even if 'reset' appears."""
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(
+            ssl.SSLError("certificate verify failed; connection reset")
+        ) is False
+
+    def test_mid_response_reset_without_handshake_remains_unsafe(self):
+        """A reset with no handshake/cert phase signal is still post-dispatch."""
+        import ssl
+        from praisonaiagents.llm.error_classifier import is_replay_unsafe
+
+        assert is_replay_unsafe(ssl.SSLError("SSL connection reset by peer")) is True
+
+    def test_side_effecting_turn_retries_handshake_reset(self):
+        """A handshake-phase reset is safe to replay even on a tool turn."""
+        import ssl
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="fake")
+        decision = llm.resolve_failover_decision(
+            ssl.SSLError("connection reset by peer during TLS handshake"),
+            {"attempt": 1, "max_retries": 3, "side_effecting": True},
+        )
+        assert decision.is_retryable is True
+        assert decision.action == "retry"
+
+    def test_side_effecting_turn_blocks_tls_labelled_read_timeout(self):
+        """A tool turn must surface a TLS-labelled read timeout, not replay it."""
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="fake")
+        decision = llm.resolve_failover_decision(
+            Exception("TLS transport: read timeout"),
+            {"attempt": 1, "max_retries": 3, "side_effecting": True},
+        )
+        assert decision.is_retryable is False
+        assert decision.action == "surface_error"
+        assert decision.reason == "provider_outcome_unknown"
+
+    def test_side_effecting_turn_blocks_sslerror_connection_reset(self):
+        """A tool turn must surface an SSLError reset-by-peer, not replay it."""
+        import ssl
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="fake")
+        decision = llm.resolve_failover_decision(
+            ssl.SSLError("SSL connection reset by peer"),
+            {"attempt": 1, "max_retries": 3, "side_effecting": True},
+        )
+        assert decision.is_retryable is False
+        assert decision.action == "surface_error"
+        assert decision.reason == "provider_outcome_unknown"
+
+    def test_tool_less_turn_still_retries_tls_labelled_read_timeout(self):
+        """A tool-less turn retains auto-retry for a TLS-labelled read timeout."""
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="fake")
+        decision = llm.resolve_failover_decision(
+            Exception("TLS transport: read timeout"),
+            {"attempt": 1, "max_retries": 3, "side_effecting": False},
+        )
+        assert decision.is_retryable is True
+        assert decision.action == "retry"
+
+    def test_side_effecting_turn_retries_tls_handshake_failure(self):
+        """A pre-dispatch handshake failure is safe to replay even with tools."""
+        import ssl
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="fake")
+        decision = llm.resolve_failover_decision(
+            ssl.SSLError("TLS handshake failed"),
+            {"attempt": 1, "max_retries": 3, "side_effecting": True},
         )
         assert decision.is_retryable is True
         assert decision.action == "retry"

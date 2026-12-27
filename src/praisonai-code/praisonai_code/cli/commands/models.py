@@ -125,9 +125,9 @@ def list_models(
     except ImportError:
         # Show basic fallback models
         fallback_models = [
-            {"provider": "OpenAI", "models": ["gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"]},
-            {"provider": "Anthropic", "models": ["claude-3-5-sonnet-latest", "claude-3-opus-latest", "claude-3-haiku-latest"]},
-            {"provider": "Google", "models": ["gemini-1.5-pro", "gemini-1.5-flash"]},
+            {"provider": "OpenAI", "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-4o", "gpt-4o-mini"]},
+            {"provider": "Anthropic", "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]},
+            {"provider": "Google", "models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"]},
             {"provider": "Groq", "models": ["llama-3.3-70b-versatile", "mixtral-8x7b-32768"]},
         ]
         
@@ -158,17 +158,59 @@ def list_models(
         raise typer.Exit(1)
 
 
+@app.command(name="refresh")
+def refresh_models(
+    json_output: bool = typer.Option(False, "--json", help="Output refreshed models as JSON"),
+):
+    """
+    Rebuild the model capability catalogue cache on demand.
+
+    Re-reads capabilities from litellm and rewrites the cache now, so a newly
+    released model is recognised without waiting for the cache TTL or bumping
+    the installed litellm version.
+
+    Examples:
+        praisonai models refresh
+    """
+    output = get_output_controller()
+
+    try:
+        from praisonai_code.llm.catalogue import ModelCatalogue
+        catalogue = ModelCatalogue()
+        result = catalogue.refresh()
+        models = result["models"]
+
+        if json_output:
+            output.print(json.dumps(models, indent=2))
+            return
+
+        if result["cached"]:
+            output.print_success(f"Refreshed catalogue: {len(models)} models cached")
+        else:
+            output.print_warning(
+                f"litellm unavailable — showing {len(models)} built-in models; "
+                "cache not updated. Install litellm to refresh: "
+                "pip install 'praisonai[litellm]'"
+            )
+    except ImportError:
+        output.print_warning("Model catalogue not available. Install litellm to refresh:")
+        output.print("  pip install 'praisonai[litellm]'")
+    except Exception as e:
+        output.print_error(f"Error refreshing models: {e}")
+        raise typer.Exit(1) from e
+
+
 @app.command(name="describe")
 def describe_model(
-    model: str = typer.Argument(..., help="Model ID to describe (e.g., gpt-4o, claude-3-5-sonnet)"),
+    model: str = typer.Argument(..., help="Model ID to describe (e.g., gpt-6-luna, claude-sonnet-5-5)"),
 ):
     """
     Show detailed information for a specific model.
     
     Examples:
-        praisonai models describe gpt-4o
-        praisonai models describe claude-3-5-sonnet
-        praisonai models describe gemini-1.5-pro
+        praisonai models describe gpt-6-luna
+        praisonai models describe claude-sonnet-5-5
+        praisonai models describe gemini-3.8-flash
     """
     output = get_output_controller()
     
@@ -245,7 +287,7 @@ def validate_model(
     Validate if a model ID is valid and available.
     
     Examples:
-        praisonai models validate gpt-4o
+        praisonai models validate gpt-6-luna
         praisonai models validate invalid-model
     """
     output = get_output_controller()

@@ -13,6 +13,32 @@ from typing import List, Dict, Optional
 import logging
 from importlib import util
 
+logger = logging.getLogger(__name__)
+
+def _searxng_request(url: str, query: str, max_results: int) -> List[Dict]:
+    """Send one search to a URL that passed ``validate_searxng_url``."""
+    from praisonaiagents.tools.url_safety import safe_fetch, searxng_allowlist
+    
+    params = {
+        'q': query,
+        'format': 'json',
+        'engines': 'google,bing,duckduckgo',  # Multiple engines
+        'safesearch': '1'  # Safe search enabled
+    }
+    
+    response = safe_fetch(url, params=params, timeout=10, allowlist=searxng_allowlist())
+    response.raise_for_status()
+    
+    # Standardize to PraisonAI format
+    return [
+        {
+            "title": result.get("title", ""),
+            "url": result.get("url", ""),
+            "snippet": result.get("content", "")
+        }
+        for result in response.json().get('results', [])[:max_results]
+    ]
+
 def searxng_search(
     query: str, 
     max_results: int = 5,
@@ -29,61 +55,40 @@ def searxng_search(
         List[Dict]: Search results with title, url, and snippet keys
                    Returns error dict on failure
     """
-    # Check if requests is available
-    if util.find_spec("requests") is None:
-        error_msg = "SearxNG search requires requests package. Install with: pip install requests"
-        logging.error(error_msg)
+    # Check if httpx is available
+    if util.find_spec("httpx") is None:
+        error_msg = "SearxNG search requires httpx package. Install with: pip install httpx"
+        logger.error(error_msg)
         return [{"error": error_msg}]
     
     try:
-        import requests
+        import httpx
         from praisonaiagents.tools.url_safety import validate_searxng_url
         
         # Default URL for local SearxNG instance
         url = searxng_url or "http://localhost:32768/search"
         if validate_searxng_url(url) is None:
             error_msg = "SearxNG URL blocked by SSRF policy"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return [{"error": error_msg}]
         
-        params = {
-            'q': query, 
-            'format': 'json',
-            'engines': 'google,bing,duckduckgo',  # Multiple engines
-            'safesearch': '1'  # Safe search enabled
-        }
+        return _searxng_request(url, query, max_results)
         
-        response = requests.get(url, params=params, timeout=10)
-        response.raise_for_status()
-        
-        raw_results = response.json().get('results', [])
-        
-        # Standardize to PraisonAI format
-        results = []
-        for i, result in enumerate(raw_results[:max_results]):
-            results.append({
-                "title": result.get("title", ""),
-                "url": result.get("url", ""),
-                "snippet": result.get("content", "")
-            })
-            
-        return results
-        
-    except requests.exceptions.ConnectionError:
+    except httpx.ConnectError:
         error_msg = f"Could not connect to SearxNG at {url}. Ensure SearxNG is running."
-        logging.error(error_msg)
+        logger.error(error_msg)
         return [{"error": error_msg}]
-    except requests.exceptions.Timeout:
+    except httpx.TimeoutException:
         error_msg = "SearxNG search request timed out"
-        logging.error(error_msg)
+        logger.error(error_msg)
         return [{"error": error_msg}]
-    except requests.exceptions.RequestException as e:
+    except httpx.HTTPError as e:
         error_msg = f"SearxNG search request failed: {e}"
-        logging.error(error_msg)
+        logger.error(error_msg)
         return [{"error": error_msg}]
     except (ValueError, KeyError) as e:
         error_msg = f"Error parsing SearxNG response: {e}"
-        logging.error(error_msg)
+        logger.error(error_msg)
         return [{"error": error_msg}]
 
 def searxng(query: str, max_results: int = 5, searxng_url: Optional[str] = None) -> List[Dict]:

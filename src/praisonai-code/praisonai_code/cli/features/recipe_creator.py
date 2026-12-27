@@ -54,15 +54,16 @@ class RecipeCreator:
         Initialize the recipe creator.
         
         Args:
-            model: LLM model for generation (default: gpt-4o-mini)
+            model: LLM model for generation (default: gpt-6-luna)
             temperature: LLM temperature for creativity
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME") or "gpt-6-luna"
         self.temperature = temperature
     
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -257,29 +258,29 @@ SPECIALIZED AGENT TYPES (Use `agent:` field to specify type)
 
 ### AudioAgent - Text-to-Speech (TTS) and Speech-to-Text (STT)
 Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narrate", "read aloud"
-- TTS models: openai/tts-1, openai/tts-1-hd, elevenlabs/eleven_multilingual_v2
-- STT models: openai/whisper-1, groq/whisper-large-v3, deepgram/nova-2
+- TTS models: openai/gpt-audio-1.5, elevenlabs/eleven_multilingual_v2
+- STT models: openai/gpt-transcribe, groq/whisper-large-v3, deepgram/nova-2
 - Use `agent: AudioAgent` in the agent definition
 - Action for TTS: "Convert the text to speech and save as audio file"
 - Action for STT: "Transcribe the audio file to text"
 
 ### VideoAgent - Video Generation
 Keywords: "video", "generate video", "create video", "animation", "sora"
-- Models: openai/sora-2, gemini/veo-3.0-generate-preview, runway/gen-3
+- Models: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 - Use `agent: VideoAgent` in the agent definition
 - Action: "Generate a video based on the prompt"
 
 ### ImageAgent - Image Generation
 Keywords: "generate image", "create image", "dall-e", "illustration", "draw"
-- Models: openai/dall-e-3, openai/dall-e-2, stability/stable-diffusion
+- Models: openai/gpt-image-2.5-flare, openai/gpt-image-2.6-sunburst, stability/stable-diffusion
 - Use `agent: ImageAgent` in the agent definition
 - Action: "Generate an image based on the description"
 - YAML supports `output:` field to save image to a file path
-- Generated image URL is stored in `_last_image_url` variable for next steps
+- With `output:`, the saved file path is stored in `_last_image_file` variable for next steps
 
 ### Image Analysis (Vision) - Analyzing/Understanding Images
 Keywords: "analyze image", "describe image", "understand image", "what's in the image", "image analysis"
-- Use a regular agent with `llm: gpt-4o-mini` (vision-capable model)
+- Use a regular agent with `llm: gpt-6-luna` (vision-capable model)
 - MUST define `variables:` section with `image_path:` for the input image
 - The image is passed via the `attachments` parameter automatically
 - Action: "Analyze the image at {{image_path}} and describe..."
@@ -294,7 +295,7 @@ agents:
     goal: Analyze the provided image
     backstory: Expert at interpreting visual content
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: analyst
@@ -330,7 +331,7 @@ agents:
     backstory: Expert at extracting and parsing web content
     tools:
       - web_crawl
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: crawler
@@ -395,7 +396,7 @@ BAD: "Use search_web to find {{{{topic}}}}" (variables don't work in actions!)
 - **ALL agents should have `tools: []` by default** - LLMs have knowledge and don't need external tools
 - Only add tools if user EXPLICITLY asks to "save to file", "search the web", or "execute code"
 - **CRITICAL: If an agent has tools assigned, ALWAYS add `tool_choice: required`** to force tool usage
-- llm should be: gpt-4o-mini (default)
+- llm should be: gpt-6-luna (default)
 - Agents should have DISTINCT roles - don't duplicate responsibilities
 
 ## RULE 5: STEPS FORMAT (CRITICAL)
@@ -451,21 +452,21 @@ agents:
     tools:
       - search_web
     tool_choice: required
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
   analyst:
     role: Data Analyst
     goal: Analyze and synthesize research findings
     backstory: Expert at identifying patterns, trends, and key insights from raw data.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
   writer:
     role: Technical Writer
     goal: Create clear, well-structured reports
     backstory: Expert at transforming complex information into readable, actionable content.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: researcher
@@ -508,9 +509,9 @@ CRITICAL: TOOL USAGE RULES
 - **writer**: Gets `tools: []` - uses LLM to create reports
 
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
-   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/tts-1 or openai/whisper-1
-   - Image generation → Use `agent: ImageAgent` with llm: openai/dall-e-3
-   - Video generation → Use `agent: VideoAgent` with llm: openai/sora-2
+   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/gpt-audio-1.5 or openai/gpt-transcribe
+   - Image generation → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+   - Video generation → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
 
 **TOOL CALL RELIABILITY (CRITICAL):**
@@ -540,7 +541,7 @@ metadata:
       - MISTRAL_API_KEY
 
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 
 agents:
   extractor:
@@ -556,7 +557,7 @@ agents:
     goal: Analyze extracted document content
     backstory: Expert at analyzing and summarizing document content.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: extractor
@@ -574,25 +575,42 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 ⚠️ FINAL CHECKLIST:
 1. **HIERARCHICAL PROCESS (MANDATORY)**: For multi-agent workflows, ALWAYS include at root level:
    - `process: hierarchical`
-   - `manager_llm: gpt-4o-mini`
+   - `manager_llm: gpt-6-luna`
 2. Does the goal involve searching/finding current information? YES → researcher gets search_web
 3. Does the goal mention "save to file"? NO → Do NOT add write_file, approve field, or TAVILY_API_KEY
 4. Do NOT include version, description, author, license fields
-5. Only include: metadata.name, metadata.requires.env (just OPENAI_API_KEY), process, manager_llm, agents, steps
+5. Only include: metadata.name, metadata.requires.env (OPENAI_API_KEY, plus any key that points 9 and 10 name), process, manager_llm, agents, steps
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
-8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/dall-e-3
-9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: openai/sora-2
+8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 and add GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 10. Does the goal involve OCR/document extraction? YES → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest and add MISTRAL_API_KEY
 """
         
         try:
-            response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=2000,
+            from praisonaiagents.llm.model_capabilities import (
+                is_gpt6_luna_model,
+                is_reasoning_model,
             )
+
+            completion_kwargs: Dict[str, Any] = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            if is_gpt6_luna_model(self.model):
+                completion_kwargs["temperature"] = self.temperature
+                completion_kwargs["reasoning_effort"] = "none"
+                completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                # A LiteLLM whose model list predates Luna refuses the temperature.
+                completion_kwargs["drop_params"] = True
+                completion_kwargs["max_completion_tokens"] = 2000
+            elif is_reasoning_model(self.model):
+                completion_kwargs["max_completion_tokens"] = 2000
+            else:
+                completion_kwargs["temperature"] = self.temperature
+                completion_kwargs["max_tokens"] = 2000
+
+            response = litellm.completion(**completion_kwargs)
             
             yaml_content = response.choices[0].message.content or ""
             
@@ -612,10 +630,19 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Fix variable format: convert single braces to double braces
             yaml_content = self._fix_variable_format(yaml_content)
             
-            # Validate YAML
+            # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
-            yaml.safe_load(yaml_content)
-            
+            data = yaml.safe_load(yaml_content)
+            agents = (data.get("agents") or data.get("roles")) if isinstance(data, dict) else None
+            if isinstance(agents, dict):
+                agents = list(agents.values())
+            elif isinstance(data, dict) and "steps" in data:
+                agents = None  # 'recipe run' finds the agent of a step only in a mapping of names
+            if isinstance(data, dict) and "steps" not in data and isinstance(data.get("tasks"), dict):
+                agents = None  # and it reads the tasks of the recipe only as a list
+            if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+                raise ValueError("the answer is not a recipe")
+
             return yaml_content
             
         except Exception as e:
@@ -662,7 +689,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 agent_def['type'] = agent_types[agent_name]
             
             # Add LLM default
-            agent_def['llm'] = 'gpt-4o-mini'
+            agent_def['llm'] = 'gpt-6-luna'
             
             yaml_data['agents'][agent_name] = agent_def
             
@@ -809,11 +836,14 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
     def _get_fallback_yaml(self, goal: str, tools: List[str]) -> str:
         """Generate fallback YAML if LLM fails."""
         tools_yaml = '\n      - '.join(tools[:5]) if tools else 'read_file'
+        import yaml
+        # a quoted YAML string, whatever the goal holds
+        goal = yaml.safe_dump(goal, default_style='"', allow_unicode=True, width=float("inf")).strip()
         return f'''framework: praisonai
-topic: "{goal}"
+topic: {goal}
 
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 
 agents:
   assistant:
@@ -827,7 +857,7 @@ agents:
 
 steps:
   - agent: assistant
-    action: "{goal}"
+    action: {goal}
     expected_output: "Completed task output"
 '''
     
@@ -990,11 +1020,11 @@ safety:
             tools=tools,
             agent_types=agent_types,
         )
-        (recipe_path / "agents.yaml").write_text(agents_yaml)
+        (recipe_path / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
         
         # Generate and write tools.py
         tools_py = self.generate_tools_py(task_tools)
-        (recipe_path / "tools.py").write_text(tools_py)
+        (recipe_path / "tools.py").write_text(tools_py, encoding="utf-8")
         
         # Note: TEMPLATE.yaml is no longer generated (simplified 2-file structure)
         # Metadata is now embedded in agents.yaml via the 'metadata' block

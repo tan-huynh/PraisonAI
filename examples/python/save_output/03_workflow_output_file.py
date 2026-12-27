@@ -20,7 +20,7 @@ workflow_config = {
         "writer": {
             "role": "Content Writer",
             "goal": "Create engaging content",
-            "llm": "gpt-4o-mini"
+            "llm": "gpt-6-luna"
         }
     },
     "steps": [
@@ -39,7 +39,7 @@ writer = Agent(
     name="writer",
     role=writer_cfg["role"],
     goal=writer_cfg["goal"],
-    llm=writer_cfg["llm"],
+    model=writer_cfg["llm"],
 )
 
 step_cfg = workflow_config["steps"][0]

@@ -60,7 +60,7 @@ agent = Agent(
     instructions="You are an API documentation assistant.",
     knowledge=[sample_doc],
     memory={"user_id": "hybrid_user"},
-    llm="openai/gpt-4o-mini",
+    model="openai/gpt-6-luna",
     output="minimal",
 )
 

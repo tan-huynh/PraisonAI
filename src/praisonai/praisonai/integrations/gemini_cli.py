@@ -5,7 +5,7 @@ Provides integration with Google's Gemini CLI for AI-powered coding tasks.
 
 Features:
 - Headless mode execution with JSON output
-- Model selection (gemini-2.5-pro, gemini-2.5-flash, etc.)
+- Model selection (gemini-3.8-flash, gemini-3.5-flash-lite, etc.)
 - Multi-directory context support
 - Google Search grounding
 - Usage statistics
@@ -26,6 +26,7 @@ Usage:
     tool = gemini.as_tool()
 """
 
+import contextlib
 import json
 import os
 from typing import AsyncIterator, Dict, Any, Optional, List, Tuple
@@ -34,7 +35,7 @@ from .base import BaseCLIIntegration
 
 
 # Default model configuration (resolved per-instance so env overrides are honored)
-DEFAULT_GEMINI_MODEL_FALLBACK = "gemini-2.5-flash-lite"
+DEFAULT_GEMINI_MODEL_FALLBACK = "gemini-3.5-flash-lite"
 
 # For backward compatibility, export the default for tests that import it
 DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_MODEL_FALLBACK
@@ -70,7 +71,7 @@ class GeminiCLIIntegration(BaseCLIIntegration):
             workspace: Working directory for CLI execution
             timeout: Timeout in seconds for CLI execution
             output_format: Output format ("json", "text", "stream-json")
-            model: Gemini model to use (e.g., "gemini-2.5-pro", "gemini-2.5-flash")
+            model: Gemini model to use (e.g., "gemini-3.8-flash", "gemini-3.5-flash-lite")
             include_directories: Additional directories to include in context
             sandbox: Whether to run in sandbox mode
         """
@@ -201,13 +202,9 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         options.pop("output_format", None)
         cmd = self._build_command(prompt, output_format="stream-json", **options)
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def get_last_stats(self) -> Optional[Dict[str, Any]]:
         """

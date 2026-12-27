@@ -36,11 +36,8 @@ waivers:
       Python's None resolves the same way in its body.
   Agent.__init__.model:
     owner: praisonai-ts
-    reason: 'Same resolution, run eagerly. TS now calls `resolveDefaultModel()` (src/llm/default-model.ts),
-      a byte-for-byte port of Python''s `Agent._PROVIDER_DEFAULT_MODELS` / `_resolve_default_model`, so
-      the same environment yields the same model on both sides. What still differs is only the moment:
-      TS resolves in the constructor, Python inside the body, and TS additionally honours `PRAISONAI_MODEL`
-      (a TypeScript-only alias).'
+    reason: 'Both SDKs resolve the same default model when the caller omits it.
+      OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback.'
   Agent.__init__.name:
     owner: praisonai-ts
     reason: TS generates `Agent_<random>`; Python leaves `name` None for an instruction-only agent and
@@ -48,13 +45,6 @@ waivers:
       and `Handoff` on a None-named Python agent raises AttributeError), and TS exposes no name-keyed
       lookup like Python's `AgentTeam.get_agent_details`. The one place the random name used to reach
       the model -- the handoff tool name -- is now sanitised by `defaultHandoffToolName`.
-  Agent.__init__.output:
-    owner: praisonai-ts
-    reason: 'Genuine divergence, newly visible: Python''s output=None resolves the silent preset (verbose,
-      markdown and stream all false) while TypeScript defaults markdown and stream to true and verbose
-      to PRAISON_VERBOSE. Aligning them changes default behaviour for every existing caller, so it needs
-      a product decision, not a quiet edit. Flattened rows were never compared until the comparator was
-      fixed, which is why this sat unseen.'
   Agent.__init__.role:
     owner: praisonai-ts
     reason: Same value, resolved at a different moment. TS now stores `config.role || 'Assistant'` in
@@ -105,6 +95,18 @@ waivers:
       `transfer_to_<lowercased, spaces-to-underscores name>` exactly (it previously said `handoff_to_<raw
       name>`, which could contain a space and be rejected by the provider). Only the moment of derivation
       differs.
+  LLM.__init__.server_side_conversation:
+    owner: praisonai-ts
+    reason: Issue 6690 adds opt-in continuation for the Python LLM's outbound OpenAI Responses path.
+      The TypeScript LLM uses Chat Completions and has no corresponding outbound Responses path.
+    issue: '#6690'
+    kinds: [missing]
+  LLM.__init__.timeout:
+    owner: praisonai-ts
+    reason: Same effective bound, applied by a different layer. Python's sentinel resolves an unset timeout
+      to 600s in the body (litellm would otherwise wait 6000s); TS leaves `timeout` undefined and the OpenAI
+      Node SDK applies its own 600s (10 minute) default. An explicit value is forwarded on both sides.
+    issue: '#5968'
   PraisonAIError.__init__.run_id:
     owner: praisonai-ts
     reason: 'Both sides mint a UUID at construction -- Python''s `self.run_id = run_id or str(uuid.uuid4())`
@@ -143,6 +145,15 @@ waivers:
     reason: 'Both sides mint a UUID at construction; Python''s `str(uuid.uuid4()) if id is None else str(id)`
       is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by
       TS, so `Task(id=5).id` is "5" in Python and 5 in TypeScript.'
+  Task.__init__.max_retries:
+    owner: praisonai-ts
+    issue: https://github.com/MervinPraison/PraisonAI/issues/6903
+    reason: 'Python now uses None to distinguish an omitted team-inheriting budget from an explicit
+      value, but still exposes the integer 3 on a newly constructed Task. Constructed the actual
+      Python Task and the checked TypeScript agent/types.ts Task with omitted, zero and three:
+      both expose 3, 0 and 3 respectively. This waives only the constructor default spelling;
+      TypeScript still materializes 3 and does not gain Python''s new team-budget inheritance.
+      Porting team retry behavior is outside the Python-only part 3 repair in issue #6903.'
   Task.__init__.routing:
     owner: praisonai-ts
     reason: 'TS routing falls back to condition, as Python does, and a plain-dict routing value lands

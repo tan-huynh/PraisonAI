@@ -13,12 +13,16 @@ content = read_file("example.txt")
 import os
 import json
 import hashlib
+from itertools import islice
+from os import scandir
 from typing import List, Dict, Union, Optional
 from pathlib import Path
 import shutil
 import logging
 from ..approval import require_approval
 from . import _file_locks
+
+logger = logging.getLogger(__name__)
 
 # Default cap on the number of lines returned by a single ``read_file`` call
 # when no explicit ``limit`` is given.  Keeps an unbounded whole-file read from
@@ -28,6 +32,14 @@ DEFAULT_MAX_LINES = 2000
 # Default cap on characters rendered per line so one pathologically long line
 # cannot dominate the window.
 DEFAULT_MAX_LINE_CHARS = 2000
+
+# Bound both the candidate scan and the directory listing in a missing-file hint.
+_NOT_FOUND_SCAN_LIMIT = 256
+_NOT_FOUND_MAX_ENTRIES = 10
+
+# Default byte cap for ``download_file`` so an endless or oversized response
+# cannot fill the disk. Override with PRAISONAI_MAX_DOWNLOAD_BYTES.
+_DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 
 def _render_with_line_numbers(lines, start_index, max_line_chars):
@@ -87,14 +99,15 @@ class FileTools:
         Raises:
             ValueError: If path contains suspicious patterns
         """
+        # Expand ~ to user home directory FIRST (before any validation)
+        if filepath.startswith('~'):
+            filepath = os.path.expanduser(filepath)
+        
         # If workspace is configured, use workspace validation
         if self._workspace is not None:
             return str(self._workspace.resolve(filepath))
         
         # Fallback to basic validation (when workspace=None)
-        # Expand ~ to user home directory FIRST (before any validation)
-        if filepath.startswith('~'):
-            filepath = os.path.expanduser(filepath)
         
         # Check for path traversal attempts BEFORE normalization
         # We check the original input for '..' to catch traversal attempts
@@ -111,6 +124,56 @@ class FileTools:
             raise ValueError(f"Path traversal detected: {filepath} escapes workspace {cwd}")
         
         return absolute
+
+    def _not_found_hint(self, safe_path: str) -> str:
+        """Return a hint that helps a model recover from a missing path.
+
+        Suggests look-alike names (wrong case or a typo) next to the missing
+        file and reports the nearest existing directory with a few of its
+        entries. Only paths inside the workspace root (or the current
+        directory when no workspace is set) are ever reported. Returns an
+        empty string when there is nothing useful to say.
+        """
+        try:
+            self._require_workspace_access(write=False)
+            if self._workspace is not None:
+                root = Path(self._workspace.root).resolve()
+            else:
+                root = Path(os.getcwd()).resolve()
+            target = Path(safe_path)
+            parent = target.parent
+            while not parent.is_dir():
+                if parent == root or root not in parent.parents:
+                    return ""
+                parent = parent.parent
+            if parent != root and root not in parent.parents:
+                return ""
+            with scandir(parent) as candidates:
+                entries = [entry.name for entry in islice(candidates, _NOT_FOUND_SCAN_LIMIT + 1)]
+        except (OSError, ValueError):
+            return ""
+
+        if len(entries) > _NOT_FOUND_SCAN_LIMIT:
+            return ""
+        entries.sort()
+
+        hints = []
+        if parent == target.parent:
+            from difflib import get_close_matches
+
+            matches = [e for e in entries if e.lower() == target.name.lower()]
+            for close in get_close_matches(target.name, entries, n=3, cutoff=0.6):
+                if close not in matches:
+                    matches.append(close)
+            if matches:
+                hints.append("Did you mean: " + ", ".join(
+                    (parent / m).relative_to(root).as_posix() for m in matches[:3]) + "?")
+        shown = ", ".join(entries[:_NOT_FOUND_MAX_ENTRIES])
+        if len(entries) > _NOT_FOUND_MAX_ENTRIES:
+            shown += ", ..."
+        hints.append(
+            f"Nearest existing directory: {parent.relative_to(root).as_posix()}/ (contains: {shown or 'nothing'})")
+        return " ".join(hints)
 
     @staticmethod
     def _content_hash(safe_path: str, encoding: str = 'utf-8') -> str:
@@ -157,6 +220,7 @@ class FileTools:
             str: Content of the requested window.  When truncated, a trailing
             hint tells the model how to page for the rest via ``offset``.
         """
+        safe_path = None
         try:
             # Validate path to prevent traversal attacks
             safe_path = self._validate_path(filepath)
@@ -174,7 +238,10 @@ class FileTools:
                     _file_locks.record_read_hash(
                         safe_path, self._content_hash(safe_path, encoding))
                 except Exception:
-                    pass
+                    logger.debug(
+                        "read_file: could not record read hash for %s; a later "
+                        "write will skip the stale-file check", safe_path,
+                        exc_info=True)
 
             # Fast path: preserve the exact legacy shape when the caller asks
             # for raw content of the whole file (no window requested).
@@ -217,9 +284,14 @@ class FileTools:
                     f"call again with offset={end + 1} for more)"
                 )
             return body
+        except FileNotFoundError:
+            error_msg = f"Error reading file {filepath}: File not found."
+            logger.error(error_msg)
+            hint = self._not_found_hint(safe_path) if safe_path else ""
+            return f"{error_msg} {hint}" if hint else error_msg
         except Exception as e:
             error_msg = f"Error reading file {filepath}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return error_msg
 
     @require_approval(risk_level="high")
@@ -266,12 +338,12 @@ class FileTools:
                         try:
                             current = self._content_hash(safe_path, encoding)
                         except Exception as e:
-                            logging.error(
+                            logger.error(
                                 "Refusing to write %s: could not verify staleness: %s",
                                 filepath, e)
                             return False
                         if current != recorded:
-                            logging.error(
+                            logger.error(
                                 "Refusing to write %s: file changed since it was "
                                 "read - re-read before writing (or pass force=True)",
                                 filepath)
@@ -287,20 +359,26 @@ class FileTools:
                     _file_locks.record_read_hash(
                         safe_path, self._content_hash(safe_path, encoding))
                 except Exception:
-                    pass
+                    logger.debug(
+                        "write_file: could not record content hash for %s; a "
+                        "later write may be wrongly flagged stale", safe_path,
+                        exc_info=True)
             return True
         except Exception as e:
             error_msg = f"Error writing to file {filepath}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return False
 
     def list_files(self, directory: str, pattern: Optional[str] = None) -> List[Dict[str, Union[str, int]]]:
         """
         List files in a directory with optional pattern matching.
         
+        Without a pattern the folders in it are listed too, with type "directory".
+        A folder that the read rules refuse is left out.
+        
         Args:
             directory: Directory path
-            pattern: Optional glob pattern (e.g., "*.txt")
+            pattern: Optional glob pattern (e.g., "*.txt"); matches files only
             
         Returns:
             List[Dict]: List of file information dictionaries
@@ -320,21 +398,26 @@ class FileTools:
             else:
                 files = path.iterdir()
 
+            from .path_safety import is_within_root, may_read
+
             result = []
             for file in files:
-                if file.is_file():
+                # A glob through an in-root symlink must not list outside files
+                is_folder = not pattern and file.is_dir() and may_read(str(file))
+                if (is_folder or file.is_file()) and is_within_root(str(file), safe_dir):
                     stat = file.stat()
                     result.append({
                         'name': file.name,
                         'path': str(file),
                         'size': stat.st_size,
                         'modified': stat.st_mtime,
-                        'created': stat.st_ctime
+                        'created': stat.st_ctime,
+                        **({'type': 'directory'} if is_folder else {}),
                     })
             return result
         except Exception as e:
             error_msg = f"Error listing files in {directory}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return [{'error': error_msg}]
 
     def get_file_info(self, filepath: str) -> Dict[str, Union[str, int]]:
@@ -352,7 +435,11 @@ class FileTools:
             safe_path = self._validate_path(filepath)
             path = Path(safe_path)
             if not path.exists():
-                return {'error': f'File not found: {filepath}'}
+                error = f'File not found: {filepath}'
+                hint = self._not_found_hint(safe_path)
+                if hint:
+                    error += f'. {hint}'
+                return {'error': error}
             
             stat = path.stat()
             return {
@@ -368,7 +455,7 @@ class FileTools:
             }
         except Exception as e:
             error_msg = f"Error getting file info for {filepath}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {'error': error_msg}
 
     @require_approval(risk_level="high")
@@ -395,7 +482,7 @@ class FileTools:
             return True
         except Exception as e:
             error_msg = f"Error copying file from {src} to {dst}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return False
 
     @require_approval(risk_level="high")
@@ -422,7 +509,7 @@ class FileTools:
             return True
         except Exception as e:
             error_msg = f"Error moving file from {src} to {dst}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return False
 
     @require_approval(risk_level="high")
@@ -445,7 +532,7 @@ class FileTools:
             return True
         except Exception as e:
             error_msg = f"Error deleting file {filepath}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return False
 
     @require_approval(risk_level="medium")
@@ -485,58 +572,63 @@ class FileTools:
             # Validate destination path
             safe_path = self._validate_path(destination)
             
-            # Validate URL to prevent SSRF
+            # Validate URL to prevent SSRF (shared guard used by all HTTP tools)
             from urllib.parse import urlparse
-            import ipaddress
-            import socket
-            
+            from .url_safety import is_safe_http_url, safe_stream
+
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https"):
                 return {
                     "success": False, "path": "", "size": 0,
                     "error": f"Unsupported URL scheme: {parsed.scheme}. Only http/https allowed."
                 }
-            
-            hostname = parsed.hostname or ""
-            # Resolve hostname and check for private/reserved IPs
-            try:
-                resolved = socket.getaddrinfo(hostname, parsed.port or 443)
-                for family, _, _, _, sockaddr in resolved:
-                    addr = ipaddress.ip_address(sockaddr[0])
-                    if addr.is_private or addr.is_loopback or addr.is_reserved or addr.is_link_local:
-                        return {
-                            "success": False, "path": "", "size": 0,
-                            "error": f"Access to private/internal addresses is blocked: {hostname}"
-                        }
-            except (socket.gaierror, ValueError):
-                pass  # Let httpx handle DNS failures naturally
-            
-            # Block cloud metadata endpoints
-            _blocked_hosts = {"169.254.169.254", "metadata.google.internal", "metadata.google.com"}
-            if hostname in _blocked_hosts:
+
+            # allow_local=False: download_file never had a local-access opt-in,
+            # so ALLOW_LOCAL_CRAWL must not bypass this check.
+            if not is_safe_http_url(url, allow_local=False):
                 return {
                     "success": False, "path": "", "size": 0,
-                    "error": f"Access to metadata service is blocked: {hostname}"
+                    "error": f"Access to private/internal addresses is blocked: {parsed.hostname or ''}"
                 }
-            
+
+            max_bytes = int(os.environ.get("PRAISONAI_MAX_DOWNLOAD_BYTES", _DEFAULT_MAX_DOWNLOAD_BYTES))
+
             # Create directory if needed
-            os.makedirs(os.path.dirname(safe_path) or ".", exist_ok=True)
-            
-            # Download file
-            with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
-                response.raise_for_status()
-                
-                total_size = int(response.headers.get("content-length", 0))
-                downloaded = 0
-                
-                with open(safe_path, "wb") as f:
+            dest_dir = os.path.dirname(safe_path) or "."
+            os.makedirs(dest_dir, exist_ok=True)
+
+            # Download into a temp file next to the destination and only
+            # replace the destination on success, so a failed or oversized
+            # download never clobbers an existing file.
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".part")
+            try:
+                with os.fdopen(fd, "wb") as f, \
+                        safe_stream(url, timeout=timeout, allow_local=False) as response:
+                    response.raise_for_status()
+
+                    total_size = int(response.headers.get("content-length", 0))
+                    downloaded = 0
+
                     for chunk in response.iter_bytes(chunk_size=8192):
-                        f.write(chunk)
                         downloaded += len(chunk)
-                        
+                        if downloaded > max_bytes:
+                            break
+                        f.write(chunk)
+
                         if progress_callback and total_size:
                             progress_callback(downloaded, total_size)
-            
+
+                if downloaded > max_bytes:
+                    return {
+                        "success": False, "path": "", "size": 0,
+                        "error": f"Download exceeds {max_bytes} bytes"
+                    }
+                os.replace(tmp_path, safe_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+
             return {
                 "success": True,
                 "path": safe_path,
@@ -546,7 +638,7 @@ class FileTools:
             
         except Exception as e:
             error_msg = f"Error downloading {url}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {
                 "success": False,
                 "path": "",

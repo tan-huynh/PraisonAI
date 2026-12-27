@@ -20,7 +20,7 @@ _REGISTRY_FAILED = object()
 @dataclass
 class REPLConfig:
     """Configuration for the interactive REPL."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     verbose: bool = False
     memory: bool = False
     tools: Optional[List] = None
@@ -46,6 +46,9 @@ DEFAULT_COMMANDS: Dict[str, str] = {
     "btw": "Ask a side question in a throwaway context (main task untouched)",
     "undo": "Undo the last turn (files + conversation)",
     "revert": "Revert the last N turns (files + conversation)",
+    "ship": "Commit, push, and open a draft PR (never merges)",
+    "steward": "Run one PR steward cycle (status/CI/review check; --once)",
+    "approvals": "Check a PR against .praisonai/approvals.yml",
 }
 
 
@@ -144,8 +147,6 @@ class InteractiveREPL:
         self._running = False
         self._conversation_history: List[Dict] = []
         self._session_id: Optional[str] = None
-        self._total_tokens = 0
-        self._total_cost = 0.0
         self._registry = None  # Unified command registry (lazy)
         self._pending_context: List[str] = []  # `!!cmd` output for next turn
         self._checkpoints = None  # SessionCheckpointManager (lazy)
@@ -348,6 +349,9 @@ class InteractiveREPL:
         
         elif cmd == "clear":
             self._conversation_history.clear()
+            from praisonai_code.cli.features.cost_tracker import reset_collected_usage
+
+            reset_collected_usage()
             self.io.success("Conversation cleared.")
             return True
         
@@ -368,8 +372,11 @@ class InteractiveREPL:
             return True
         
         elif cmd == "cost":
-            self.io.info(f"Total tokens: {self._total_tokens}")
-            self.io.info(f"Estimated cost: ${self._total_cost:.4f}")
+            from praisonai_code.cli.features.cost_tracker import collected_usage_line
+
+            tokens, cost_text = collected_usage_line(self.config.model)
+            self.io.info(f"Total tokens: {tokens}")
+            self.io.info(f"Estimated cost: {cost_text}")
             return True
         
         elif cmd == "history":
@@ -416,6 +423,13 @@ class InteractiveREPL:
         
         elif cmd == "revert":
             self._handle_revert(args)
+            return True
+
+        elif cmd in ("ship", "steward", "approvals"):
+            from praisonai_code.cli.interactive._ship_slash import run_ship_slash
+
+            output = run_ship_slash(cmd, args)
+            self.io.info(output)
             return True
         
         else:
@@ -692,7 +706,7 @@ class InteractiveREPL:
 
 
 def start_interactive(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     verbose: bool = False,
     memory: bool = False,
     tools: Optional[List] = None,

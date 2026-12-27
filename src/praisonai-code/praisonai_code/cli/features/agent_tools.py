@@ -6,6 +6,7 @@ making the Agent the central orchestrator for all actions.
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 from typing import Callable, Dict, List, Optional, TYPE_CHECKING
@@ -56,7 +57,8 @@ def _run_sync(coro, *, timeout: Optional[float] = _RUN_SYNC_TIMEOUT):
     # context manager: on ``__exit__`` it calls ``shutdown(wait=True)``, which
     # would re-block on a coroutine that is still hung — defeating the timeout.
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(asyncio.run, coro)
+    # The coroutine sees the caller's context, such as the agent's read rules.
+    future = pool.submit(contextvars.copy_context().run, asyncio.run, coro)
     try:
         return future.result(timeout=timeout)
     except concurrent.futures.TimeoutError:
@@ -121,10 +123,12 @@ def _sanitize_command(command: str) -> str:
     # argument, where it is not an operator at all. Reuse the single scanner
     # so the ACP path and the basic ``execute_command`` path agree on what
     # counts as shell syntax.
-    from .shell_exec import MODE_ENV_VAR, find_shell_syntax
+    from .shell_exec import MODE_ENV_VAR, MODE_SANDBOXED, find_shell_syntax, resolve_mode
 
     operator = find_shell_syntax(command)
-    if operator is not None:
+    # Only under ``sandboxed`` does the orchestrator run operators through a
+    # (contained) real shell; otherwise refuse them as before.
+    if operator is not None and resolve_mode() != MODE_SANDBOXED:
         raise ValueError(
             f"This command contains the shell operator {operator!r}, which the "
             f"ACP executor does not interpret (it runs argv directly, not via a "
@@ -207,6 +211,7 @@ def create_agent_centric_tools(
             
             # Update the plan step with actual content
             if plan.steps:
+                plan.steps[0].target = safe_path
                 plan.steps[0].params["content"] = content
             
             # Approve based on runtime config
@@ -277,6 +282,7 @@ def create_agent_centric_tools(
             
             # Update step with new content
             if plan.steps:
+                plan.steps[0].target = safe_path
                 plan.steps[0].params["new_content"] = new_content
             
             auto_approve = runtime.config.approval_mode == "auto"
@@ -329,6 +335,8 @@ def create_agent_centric_tools(
                 })
             
             plan = result.plan
+            if plan.steps:
+                plan.steps[0].target = safe_path
             
             # Delete requires explicit approval even in auto mode
             auto_approve = runtime.config.approval_mode == "auto"

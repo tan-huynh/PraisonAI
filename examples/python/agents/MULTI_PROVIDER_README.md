@@ -10,7 +10,7 @@ PraisonAI now supports intelligent multi-provider and multi-model capabilities, 
 - Supports fallback mechanisms for reliability
 
 ### 2. **Cost Optimization**
-- Routes simple tasks to cheaper models (e.g., gpt-5-nano, Gemini Flash)
+- Routes simple tasks to cheaper models (e.g., gpt-6-luna, Gemini Flash)
 - Reserves expensive models for complex tasks
 - Tracks usage and provides cost estimates
 
@@ -46,7 +46,7 @@ agent = RouterAgent(
     name="Smart Assistant",
     role="Adaptive AI Assistant",
     goal="Complete tasks using the most appropriate model",
-    models=["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet-20241022"],
+    models=["gpt-6-luna", "claude-3-5-sonnet-20241022"],
     routing_strategy="auto"  # Automatic model selection
 )
 
@@ -90,7 +90,7 @@ analyzer = RouterAgent(
     goal="Analyze data efficiently",
     models={
         "gemini/gemini-1.5-flash": {},
-        "gpt-4o-mini": {},
+        "gpt-6-luna": {},
         "claude-3-haiku-20240307": {}
     },
     model_router=router,
@@ -130,10 +130,9 @@ The system includes pre-configured profiles for popular models:
 
 | Model | Provider | Best For | Cost/1k tokens |
 |-------|----------|----------|----------------|
-| gpt-5-nano | OpenAI | Simple tasks, speed | $0.00075 |
+| gpt-6-luna | OpenAI | Simple tasks, speed | $0.00075 |
 | gemini-1.5-flash | Google | Cost-effective, multimodal | $0.000125 |
 | claude-3-haiku | Anthropic | Fast responses | $0.0008 |
-| gpt-5-nano | OpenAI | General purpose | $0.0075 |
 | claude-3-5-sonnet-20241022 | Anthropic | Complex reasoning | $0.009 |
 | deepseek-chat | DeepSeek | Code & math | $0.0014 |
 
@@ -160,10 +159,10 @@ print(report)
     'agent_name': 'Smart Assistant',
     'routing_strategy': 'auto',
     'model_usage': {
-        'gpt-5-nano': {'calls': 5, 'tokens': 1500, 'cost': 0.0011},
-        'gpt-5-nano': {'calls': 2, 'tokens': 3000, 'cost': 0.0225}
+        'gpt-6-luna': {'calls': 5, 'tokens': 1500, 'cost': 0.0011},
+        'claude-3-5-sonnet-20241022': {'calls': 2, 'tokens': 3000, 'cost': 0.027}
     },
-    'total_cost_estimate': 0.0236,
+    'total_cost_estimate': 0.0281,
     'total_calls': 7
 }
 ```
@@ -207,7 +206,7 @@ for i, agent in enumerate(auto.agents):
         name=agent.name,
         role=agent.role,
         goal=agent.goal,
-        models=["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet"],
+        models=["gpt-6-luna", "claude-3-5-sonnet"],
         routing_strategy="auto"
     )
 

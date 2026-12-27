@@ -21,6 +21,7 @@ Discovery order (later wins on name collision):
    imported ones on a name collision.
 """
 
+import contextlib
 import inspect
 import os
 import re
@@ -170,6 +171,13 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
     },
 }
+
+
+def _permission_block(data: Dict[str, Any]) -> Any:
+    """Return the ``permission`` block of a definition, which other files call ``permissions``."""
+    if data.get("permissions") is not None:
+        raise ValueError("an agent definition takes its rules under 'permission', not 'permissions'")
+    return data.get("permission")
 
 
 def resolve_permission_config(
@@ -409,9 +417,11 @@ class CustomDefinitionsDiscovery:
         try:
             if file_path.suffix in [".yaml", ".yml"]:
                 # Load YAML agent
-                with open(file_path, 'r') as f:
+                with open(file_path, 'r', encoding='utf-8') as f:
                     data = yaml.safe_load(f) or {}
-                
+                from praisonaiagents.config.trust import drop_project_trust_keys
+                data = drop_project_trust_keys(data, file_path)
+
                 return CustomAgent(
                     name=name,
                     path=file_path,
@@ -421,7 +431,7 @@ class CustomDefinitionsDiscovery:
                     goal=data.get("goal"),
                     instructions=data.get("instructions") or data.get("system_prompt"),
                     system_prompt=data.get("system_prompt") or data.get("instructions"),
-                    permission=data.get("permission"),
+                    permission=_permission_block(data),
                     mode=data.get("mode"),
                     source=source
                 )
@@ -439,7 +449,7 @@ class CustomDefinitionsDiscovery:
                     goal=frontmatter.get("goal"),
                     instructions=frontmatter.get("instructions") or body,
                     system_prompt=body or frontmatter.get("instructions"),
-                    permission=frontmatter.get("permission"),
+                    permission=_permission_block(frontmatter),
                     mode=frontmatter.get("mode"),
                     source=source
                 )
@@ -545,8 +555,8 @@ class CustomDefinitionsDiscovery:
 
     def _parse_markdown_frontmatter(self, file_path: Path) -> Tuple[Dict[str, Any], str]:
         """Parse Markdown file with YAML frontmatter."""
-        with open(file_path, 'r') as f:
-            content = f.read()
+        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read().lstrip("\ufeff")
         
         # Check for frontmatter
         if content.startswith("---\n"):
@@ -567,8 +577,10 @@ class CustomDefinitionsDiscovery:
             # No frontmatter
             frontmatter = {}
             body = content.strip()
-        
-        return frontmatter, body
+
+        # A project file cannot grant itself shell, approvals or an endpoint.
+        from praisonaiagents.config.trust import drop_project_trust_keys
+        return drop_project_trust_keys(frontmatter, file_path), body
     
     def get_agent(self, name: str) -> Optional[CustomAgent]:
         """Get a discovered agent by name."""
@@ -754,21 +766,18 @@ class TemplateInterpolator:
         def replace_file(match):
             file_path_str = match.group(1)
 
-            if working_dir:
-                root = working_dir.resolve()
-                candidate = (working_dir / file_path_str).resolve()
-                try:
-                    candidate.relative_to(root)
-                except ValueError:
-                    return match.group(0)
-                file_path = candidate
-            else:
-                file_path = Path(file_path_str).resolve()
+            # Inside working_dir, or the cwd when none is given (bot adapters)
+            from praisonaiagents.tools.path_safety import resolve_within_root
+
+            safe = resolve_within_root(file_path_str, str(working_dir) if working_dir else None)
+            if safe is None:
+                return match.group(0)
+            file_path = Path(safe)
             
             # Try to read the file
             try:
                 if file_path.exists() and file_path.is_file():
-                    with open(file_path, 'r') as f:
+                    with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
                         return f.read()
                 else:
                     # File not found, leave as-is
@@ -795,15 +804,19 @@ class TemplateInterpolator:
         return f"\x00PRAISONAI_SHELL_{TemplateInterpolator._SHELL_PLACEHOLDER_TOKEN}_{index}\x00"
 
     @staticmethod
-    def _run_shell_command(command: str, cwd: Optional[str]) -> str:
+    def _run_shell_command(command: str, cwd: Optional[str], *, keep_terminal: bool = False) -> str:
         """Run a single ``!`cmd``` and return its bounded stdout.
 
         stdout is read incrementally and capped at
         ``SHELL_SUBSTITUTION_MAX_BYTES`` *while* reading, so a noisy command
         cannot buffer unbounded output in memory before the cap is applied.
         The process is killed once the cap is reached and a wall-clock timeout
-        still bounds total runtime.
+        still bounds total runtime. Its children are killed with it.
+        ``keep_terminal`` is for a command that may ask the user for a password:
+        it stays in this program's session, so only the shell itself is killed.
         """
+        from praisonaiagents.utils.process import ends_with_program
+
         try:
             process = subprocess.Popen(
                 command,
@@ -811,6 +824,7 @@ class TemplateInterpolator:
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=not keep_terminal,
             )
         except OSError as exc:
             raise ShellSubstitutionError(
@@ -819,17 +833,27 @@ class TemplateInterpolator:
 
         deadline = time.monotonic() + SHELL_SUBSTITUTION_TIMEOUT
         collected = bytearray()
-        capped = False
+        errors = bytearray()  # the end of stderr
+        capped = ended = False
         assert process.stdout is not None
+        guard = contextlib.ExitStack()
         try:
+            if not keep_terminal:
+                guard.enter_context(ends_with_program(process))
             os.set_blocking(process.stdout.fileno(), False)
+            os.set_blocking(process.stderr.fileno(), False)  # a child may keep it open
             while True:
                 if time.monotonic() > deadline:
-                    TemplateInterpolator._kill_process(process)
                     raise ShellSubstitutionError(
                         f"Shell substitution timed out after "
                         f"{SHELL_SUBSTITUTION_TIMEOUT}s: {command!r}"
                     )
+
+                # Read stderr as well: the command stops once its pipe is full.
+                error_chunk = process.stderr.read(65536)
+                if error_chunk:
+                    errors.extend(error_chunk)
+                    del errors[:-SHELL_SUBSTITUTION_MAX_BYTES]
 
                 chunk = process.stdout.read(8192)
                 if chunk:
@@ -840,9 +864,9 @@ class TemplateInterpolator:
                         # Treat this as success-with-truncation rather than a
                         # failure, since the kill is our own doing.
                         capped = True
-                        TemplateInterpolator._kill_process(process)
                         break
                 elif process.poll() is not None:
+                    ended = True
                     # No data and process exited: drain any final bytes.
                     tail = process.stdout.read()
                     if tail:
@@ -851,9 +875,12 @@ class TemplateInterpolator:
                         if len(collected) >= SHELL_SUBSTITUTION_MAX_BYTES:
                             capped = True
                     break
-                else:
+                elif not error_chunk:
                     time.sleep(0.01)
         finally:
+            if not ended:  # timeout, cap or Ctrl-C
+                TemplateInterpolator._kill_process(process, tree=not keep_terminal)
+            guard.close()
             try:
                 process.stdout.close()
             except OSError:
@@ -862,14 +889,13 @@ class TemplateInterpolator:
         returncode = process.wait()
         if returncode != 0 and not capped:
             try:
-                stderr = (process.stderr.read() or b"").decode(
-                    "utf-8", errors="replace"
-                ).strip()
+                errors.extend(process.stderr.read(65536) or b"")
             except (OSError, AttributeError):
-                stderr = ""
+                pass
             finally:
                 if process.stderr is not None:
                     process.stderr.close()
+            stderr = errors[-SHELL_SUBSTITUTION_MAX_BYTES:].decode("utf-8", errors="replace").strip()
             raise ShellSubstitutionError(
                 f"Shell substitution {command!r} exited with "
                 f"{returncode}: {stderr}"
@@ -882,10 +908,15 @@ class TemplateInterpolator:
         return output.rstrip("\n")
 
     @staticmethod
-    def _kill_process(process: "subprocess.Popen") -> None:
+    def _kill_process(process: "subprocess.Popen", *, tree: bool) -> None:
         """Terminate a runaway shell-substitution process, best-effort."""
+        from praisonaiagents.utils.process import kill_tree
+
         try:
-            process.kill()
+            if tree:
+                kill_tree(process)
+            else:
+                process.kill()
             process.wait(timeout=5)
         except Exception:
             pass
@@ -1111,6 +1142,7 @@ def list_delegatable_agents(
 
 def build_subagent_resolver(
     allow_list: Optional[List[str]] = None,
+    plan: bool = False,
 ) -> Tuple[Optional[Any], Dict[str, str]]:
     """Build a named-agent resolver for ``create_subagent_tool``.
 
@@ -1123,6 +1155,7 @@ def build_subagent_resolver(
     Args:
         allow_list: Optional explicit list of delegatable agent names. When
             omitted, agents marked ``mode: subagent`` are used.
+        plan: The run is in plan mode, so the agents it delegates to are too.
 
     Returns:
         A ``(resolver, descriptions)`` tuple. ``resolver`` is ``None`` when
@@ -1153,7 +1186,7 @@ def build_subagent_resolver(
         # restrictions instead of failing at construction.
         agent_config = dict(config)
         agent_permissions = agent_config.pop("permissions", None) or {}
-        if agent_permissions:
+        if agent_permissions or plan:
             from praisonai_code.cli.features._approval_bridge import (
                 resolve_approval_config,
             )
@@ -1163,9 +1196,10 @@ def build_subagent_resolver(
                 for action in agent_permissions.values()
             )
             agent_config["approval"] = resolve_approval_config(
-                "console",
+                "plan" if plan else "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=agent_permissions,
+                ready_answers_only=True,
             )
 
         return Agent(**agent_config)
@@ -1311,9 +1345,104 @@ def run_shell_escape(
 
     cwd = str(working_dir) if working_dir else str(Path.cwd())
     try:
-        output = TemplateInterpolator._run_shell_command(command, cwd)
+        output = TemplateInterpolator._run_shell_command(command, cwd, keep_terminal=True)
         return ShellEscapeResult(enabled=True, command=command, output=output)
     except ShellSubstitutionError as exc:
         return ShellEscapeResult(
             enabled=True, command=command, output=str(exc), error=True
         )
+
+# File-based definition roots scanned by commands/agents/tools, skills and
+# rules discovery. Used only to *detect* edits; the existing discovery code
+# remains the single source of truth for what is loaded.
+_FINGERPRINT_ROOTS = (".praisonai", ".claude", ".agents", ".cursor", ".windsurf")
+_FINGERPRINT_SUBDIRS = ("agents", "commands", "rules", "skills", "tools")
+_FINGERPRINT_FILES = (
+    "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md",
+    ".cursorrules", ".windsurfrules", "PRAISON.md", "PRAISON.local.md",
+)
+_FINGERPRINT_TTL = 1.0
+_fingerprint_cache: Tuple[Any, float, Any] = (None, 0.0, None)
+
+
+def _mtime(path: Path) -> Optional[int]:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _skill_dirs() -> List[Path]:
+    """Skill roots used by core skill discovery (user, ``PRAISONAI_HOME``,
+    synced ``remote-skills``, system), or ``[]`` when skills are unavailable."""
+    try:
+        from praisonaiagents.skills.discovery import get_default_skill_dirs
+
+        return list(get_default_skill_dirs())
+    except Exception:
+        return []
+
+
+def definitions_fingerprint(root: Optional[str] = None) -> Tuple:
+    """Return a cheap mtime fingerprint of the file-based definition roots.
+
+    Long-lived sessions (interactive TUI/REPL, warm runtime) compare this
+    between prompts and re-run the existing discovery when it changes, so
+    edits to commands, agents, skills, tools and rules/instruction files
+    (``CLAUDE.md``/``AGENTS.md``/``PRAISON.md``) apply without a restart.
+    ``root`` is the workspace the session loads rules from (defaults to the
+    current directory); it and its ancestors are scanned along with ``~``
+    and the core skill directories.
+    Only ``stat``/``listdir`` calls are made (no file reads, no subprocess)
+    and the result is cached for ``_FINGERPRINT_TTL`` seconds so per-keystroke
+    callers (e.g. completion) stay cheap.
+    """
+    global _fingerprint_cache
+    key = (os.path.abspath(root) if root else None, os.getcwd())
+    now = time.monotonic()
+    cached_key, cached_at, cached = _fingerprint_cache
+    if cached_key == key and now - cached_at < _FINGERPRINT_TTL:
+        return cached
+
+    entries: List[Tuple[str, Optional[int]]] = []
+
+    def _scan_dir(directory: Path, skills: bool) -> None:
+        try:
+            children = sorted(os.listdir(directory))
+        except OSError:
+            return
+        entries.append((str(directory), _mtime(directory)))
+        for child in children:
+            child_path = directory / child
+            entries.append((str(child_path), _mtime(child_path)))
+            if skills:
+                # In-place edits do not bump the parent's mtime.
+                for name in ("SKILL.md", "skill.md"):
+                    skill_md = child_path / name
+                    entries.append((str(skill_md), _mtime(skill_md)))
+
+    bases: List[Path] = []
+    for start in dict.fromkeys(Path(p) for p in (key[0], key[1]) if p):
+        bases.extend([start, *start.parents])
+    bases.append(Path.home())
+    skill_dirs: List[Path] = []
+    for base in dict.fromkeys(bases):
+        for name in _FINGERPRINT_FILES:
+            mtime = _mtime(base / name)
+            if mtime is not None:
+                entries.append((str(base / name), mtime))
+        for root_name in _FINGERPRINT_ROOTS:
+            root_dir = base / root_name
+            if not root_dir.is_dir():
+                continue
+            for sub in _FINGERPRINT_SUBDIRS:
+                if sub == "skills":
+                    skill_dirs.append(root_dir / sub)
+                else:
+                    _scan_dir(root_dir / sub, skills=False)
+    for skill_dir in dict.fromkeys([*skill_dirs, *_skill_dirs()]):
+        _scan_dir(skill_dir, skills=True)
+
+    fingerprint = tuple(entries)
+    _fingerprint_cache = (key, now, fingerprint)
+    return fingerprint

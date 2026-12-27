@@ -10,6 +10,7 @@
  */
 
 import type { ToolMiddleware, ToolExecutionContext, ToolLogger } from './types';
+import { timerDelay } from '../../utils/timers';
 
 /**
  * Create a logging middleware
@@ -43,18 +44,21 @@ export function createTimeoutMiddleware(defaultTimeoutMs: number = 30000): ToolM
   return async (input, context, next) => {
     const timeoutMs = context.limits?.timeoutMs || defaultTimeoutMs;
     
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timer = setTimeout(() => {
         reject(new Error(`Tool execution timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, timerDelay(timeoutMs));
     });
 
-    return Promise.race([next(), timeoutPromise]);
+    return Promise.race([next(), timeoutPromise]).finally(() => clearTimeout(timer));
   };
 }
 
 /**
- * Create a redaction middleware for PII/sensitive data
+ * Replaces e-mail addresses, card, phone and social security numbers, and what matches
+ * `patterns`, with `[REDACTED]` in the result of a tool. The tool gets its input as it is,
+ * since a mail tool needs the address; `context.redaction.redactInput` changes the input.
  */
 export function createRedactionMiddleware(patterns?: RegExp[]): ToolMiddleware {
   const defaultPatterns = [
@@ -68,23 +72,24 @@ export function createRedactionMiddleware(patterns?: RegExp[]): ToolMiddleware {
     /\b\d{3}[-.]?\d{3}[-.]?\d{4}\b/g,
   ];
 
-  const allPatterns = [...defaultPatterns, ...(patterns || [])];
+  const everyMatch = (pattern: RegExp) => new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, '') + 'g');
+  const allPatterns = [...defaultPatterns, ...(patterns || []).map(everyMatch)];
 
-  const redact = (value: unknown): unknown => {
+  const redact = (value: unknown, patterns: RegExp[]): unknown => {
     if (typeof value === 'string') {
       let result = value;
-      for (const pattern of allPatterns) {
+      for (const pattern of patterns) {
         result = result.replace(pattern, '[REDACTED]');
       }
       return result;
     }
     if (Array.isArray(value)) {
-      return value.map(redact);
+      return value.map((item) => redact(item, patterns));
     }
     if (value && typeof value === 'object') {
       const result: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        result[k] = redact(v);
+        result[k] = redact(v, patterns);
       }
       return result;
     }
@@ -92,20 +97,11 @@ export function createRedactionMiddleware(patterns?: RegExp[]): ToolMiddleware {
   };
 
   return async (input, context, next) => {
-    // Redact input if hooks are set
-    const redactedInput = context.redaction?.redactInput 
-      ? context.redaction.redactInput(input)
-      : redact(input);
-
-    // Execute with redacted input
-    const result = await next();
-
-    // Redact output if hooks are set
-    const redactedOutput = context.redaction?.redactOutput
-      ? context.redaction.redactOutput(result)
-      : redact(result);
-
-    return redactedOutput;
+    const { redactInput, redactOutput, patterns: more = [] } = context.redaction ?? {};
+    const result = await (redactInput ? next(redactInput(input)) : next());
+    return redactOutput
+      ? redactOutput(result)
+      : redact(result, [...allPatterns, ...more.map((source) => new RegExp(source, 'g'))]);
   };
 }
 
@@ -147,6 +143,9 @@ export function createRetryMiddleware(
     let lastError: Error | undefined;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (context.signal?.aborted) {
+        throw context.signal.reason ?? new Error('The operation was aborted');
+      }
       try {
         return await next();
       } catch (error) {
@@ -154,7 +153,7 @@ export function createRetryMiddleware(
         
         if (attempt < maxRetries) {
           const delay = baseDelayMs * Math.pow(2, attempt);
-          await new Promise(resolve => setTimeout(resolve, delay));
+          await new Promise(resolve => setTimeout(resolve, timerDelay(delay)));
         }
       }
     }
@@ -212,7 +211,9 @@ export function createValidationMiddleware(): ToolMiddleware {
     const limits = context.limits;
     
     if (limits?.maxPayloadBytes) {
-      const size = JSON.stringify(input).length;
+      const serialized = JSON.stringify(input);
+      if (serialized === undefined) throw new TypeError('Input payload is not JSON serializable');
+      const size = new TextEncoder().encode(serialized).byteLength;
       if (size > limits.maxPayloadBytes) {
         throw new Error(`Input payload size (${size} bytes) exceeds limit (${limits.maxPayloadBytes} bytes)`);
       }
@@ -227,17 +228,16 @@ export function createValidationMiddleware(): ToolMiddleware {
  */
 export function composeMiddleware(...middlewares: ToolMiddleware[]): ToolMiddleware {
   return async (input, context, next) => {
-    let index = 0;
-    
-    const composedNext = async (): Promise<unknown> => {
+    // Each continuation keeps its own downstream position so retry middleware
+    // can invoke next() again without skipping the remaining layers.
+    const dispatch = async (index: number, current: unknown): Promise<unknown> => {
       if (index < middlewares.length) {
-        const mw = middlewares[index++];
-        return mw(input, context, composedNext);
+        return middlewares[index](current, context, (...changed) => dispatch(index + 1, changed.length ? changed[0] : current));
       }
-      return next();
+      return next(current);
     };
 
-    return composedNext();
+    return dispatch(0, input);
   };
 }
 

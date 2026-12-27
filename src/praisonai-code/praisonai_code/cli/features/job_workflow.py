@@ -26,7 +26,6 @@ import operator
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -140,7 +139,7 @@ class JobWorkflowExecutor:
                 if step_type == "agent":
                     agent_info = step_target if isinstance(step_target, dict) else {"instructions": step_target}
                     role = agent_info.get("role", "Assistant")
-                    model = agent_info.get("model", "gpt-4o-mini")
+                    model = agent_info.get("model", "gpt-6-luna")
                     display = f"agent: {role} (model: {model})"
                 elif step_type == "judge":
                     judge_info = step_target if isinstance(step_target, dict) else {"criteria": step_target}
@@ -261,15 +260,7 @@ class JobWorkflowExecutor:
                 return {"ok": False, "error": "Empty command after parsing"}
         except ValueError as e:
             return {"ok": False, "error": f"Invalid command syntax: {str(e)}"}
-        result = subprocess.run(
-            args, shell=False, cwd=cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
-        if result.returncode != 0:
-            error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
-            return {"ok": False, "error": error, "returncode": result.returncode}
-        return {"ok": True, "output": result.stdout.strip()}
+        return self._run_process(args, cwd, env, step)
 
     def _exec_python_script(self, script_path: str, step: Dict) -> Dict:
         """Execute a Python script file."""
@@ -283,11 +274,14 @@ class JobWorkflowExecutor:
         cmd = [sys.executable, str(resolved)] + args_list
 
         env = self._build_env(step)
-        result = subprocess.run(
-            cmd, cwd=self._cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
+        return self._run_process(cmd, self._cwd, env, step)
+
+    @staticmethod
+    def _run_process(args: List[str], cwd: str, env: Dict, step: Dict) -> Dict:
+        """Run a command; past the step's timeout, end it with everything it has started."""
+        from praisonaiagents.utils.process import run_command
+
+        result = run_command(args, cwd=cwd, env=env, timeout=step.get("timeout", 300))
         if result.returncode != 0:
             error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
             return {"ok": False, "error": error, "returncode": result.returncode}
@@ -316,6 +310,35 @@ class JobWorkflowExecutor:
             ast.alias,
         )
 
+        # str.format/format_map resolve "{0.attr}" fields internally, bypassing both checks below
+        _BLOCKED_ATTRS = frozenset({"format", "format_map"})
+
+        def _is_blocked_attr(name):
+            return name.startswith("_") or name in _BLOCKED_ATTRS
+
+        def _check_attr_name(name):
+            # Exact str only: a str subclass could override startswith/__eq__ to evade the check
+            if type(name) is not str:
+                raise TypeError("attribute name must be a plain str")
+            if _is_blocked_attr(name):
+                raise AttributeError(f"access to attribute '{name}' is not allowed")
+
+        def _safe_getattr(obj, name, *default):
+            _check_attr_name(name)
+            return getattr(obj, name, *default)
+
+        def _safe_hasattr(obj, name):
+            _check_attr_name(name)
+            return hasattr(obj, name)
+
+        def _safe_type(obj):
+            # One-argument form only, and never a metaclass: building a class lets a
+            # script install existing callables as dunder hooks the AST check can't see
+            cls = type(obj)
+            if issubclass(cls, type):
+                raise TypeError("type() of a class is not allowed")
+            return cls
+
         # Safe builtins whitelist — no __import__, exec, eval, open, compile
         _SAFE_BUILTINS = {
             "True": True, "False": False, "None": None,
@@ -325,9 +348,9 @@ class JobWorkflowExecutor:
             "zip": zip, "map": map, "filter": filter,
             "sorted": sorted, "reversed": reversed,
             "min": min, "max": max, "sum": sum, "abs": abs, "round": round,
-            "isinstance": isinstance, "type": type,
+            "isinstance": isinstance, "type": _safe_type,
             "print": print, "repr": repr,
-            "hasattr": hasattr, "getattr": getattr,
+            "hasattr": _safe_hasattr, "getattr": _safe_getattr,
         }
 
         # Safe namespace with whitelisted environment variables only
@@ -359,6 +382,10 @@ class JobWorkflowExecutor:
             for node in ast.walk(tree):
                 if not isinstance(node, _ALLOWED_NODES):
                     return {"ok": False, "error": f"Disallowed code node: {type(node).__name__}. Only safe expressions and limited statements are allowed."}
+
+                # Block private/dunder attribute access (sandbox escape via __class__ etc.)
+                if isinstance(node, ast.Attribute) and _is_blocked_attr(node.attr):
+                    return {"ok": False, "error": f"Access to attribute '{node.attr}' is not allowed."}
 
                 # Additional safety checks for imports
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -516,7 +543,7 @@ class JobWorkflowExecutor:
         agent_name = agent_config.get("name", step.get("name", "workflow-agent"))
         role = agent_config.get("role", "Assistant")
         instructions = agent_config.get("instructions", "")
-        model = agent_config.get("model", "gpt-4o-mini")
+        model = agent_config.get("model", "gpt-6-luna")
         tools = self._resolve_agent_tools(agent_config.get("tools", []))
         
         try:
@@ -527,6 +554,8 @@ class JobWorkflowExecutor:
                 tools=tools,
                 llm=model,
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             # Get prompt - use prompt field, or instructions, or goal
             prompt = agent_config.get("prompt", agent_config.get("goal", instructions))
@@ -588,7 +617,7 @@ class JobWorkflowExecutor:
         
         criteria = judge_config.get("criteria", "Output is high quality")
         threshold = float(judge_config.get("threshold", 7.0))
-        model = judge_config.get("model", "gpt-4o-mini")
+        model = judge_config.get("model", "gpt-6-luna")
         on_fail = judge_config.get("on_fail", "stop")  # stop | warn
 
         # 'retry' would require re-running the upstream gated step, which the

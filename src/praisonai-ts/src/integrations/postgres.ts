@@ -4,16 +4,28 @@
  * Provides NL->SQL capabilities for querying PostgreSQL databases.
  */
 
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
+
 export interface PostgresConfig {
   /** Database connection URL */
   connectionUrl: string;
   /** Schema to use (default: public) */
   schema?: string;
-  /** Read-only mode (default: true for safety) */
+  /**
+   * Read-only mode (default: true). Only statements that read are sent, and
+   * PostgreSQL enforces it: each runs alone in a READ ONLY transaction. For a
+   * hard boundary also connect with a database role that has only the grants it
+   * needs: a superuser can read files of the server with a SELECT.
+   */
   readOnly?: boolean;
-  /** Allowed tables (whitelist) */
+  /**
+   * Allowed tables (whitelist); checked against the tables a statement locks.
+   * Without it, `getSchema()` and the model leave out the `praisonai_` tables, in which `db()` keeps conversations.
+   */
   allowedTables?: string[];
-  /** Blocked tables (blacklist) */
+  /** Blocked tables (blacklist); checked against the tables a statement locks */
   blockedTables?: string[];
   /** Maximum rows to return (default: 100) */
   maxRows?: number;
@@ -95,6 +107,26 @@ export async function createNLPostgres(config: PostgresConfig): Promise<NLPostgr
   return client;
 }
 
+let statementCount = 0;
+
+/** Brackets and comments before a statement. A comment inside a comment is not taken: where it ends is unclear. */
+const LEAD = String.raw`^(?:\s|\(|--.*\n|\/\*(?:[^*/]|\*(?!\/)|\/(?!\*))*\*\/)*`;
+/** A statement that returns rows. */
+const RETURNS_ROWS = new RegExp(`${LEAD}(select|with|values|table)\\b`, 'i');
+/** What `readOnly` lets through. A READ ONLY transaction still allows COPY to a file or a program of the server. */
+const ONLY_READS = new RegExp(`${LEAD}(select|with|values|table|explain|show)\\b`, 'i');
+
+/** Tables, views and foreign tables the current transaction holds a lock on. */
+const TABLES_LOCKED_SQL = `
+  SELECT DISTINCT n.nspname AS schema, c.relname AS name
+  FROM pg_locks l
+  JOIN pg_class c ON c.oid = l.relation
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg_toast%'`;
+
 export class NLPostgresClient {
   private config: PostgresConfig;
   private pool: any = null;
@@ -107,8 +139,11 @@ export class NLPostgresClient {
       readOnly: true,
       maxRows: 100,
       timeout: 30000,
-      ...config,
+      // An option that is `undefined` keeps its default; readOnly above all.
+      ...(Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) as unknown as PostgresConfig),
     };
+    // Both hold the password of the connection.
+    setHidden(this, { config: this.config, pool: null });
   }
 
   /**
@@ -119,11 +154,18 @@ export class NLPostgresClient {
 
     try {
       // @ts-ignore - Optional dependency
-      const { Pool } = await import('pg');
+      const { Pool } = await optionalImport<any>('pg', () => import('pg'), { neededBy: 'The Postgres integration' });
       this.pool = new Pool({
         connectionString: this.config.connectionUrl,
         statement_timeout: this.config.timeout,
+        // A program that is done may exit without waiting for idle connections.
+        allowExitOnIdle: true,
       });
+
+      // A connection that the server drops is replaced on the next query, and the statement
+      // that it cuts off reports it. Without both listeners it ends the process.
+      this.pool.on('error', () => {});
+      this.pool.on('connect', (client: any) => client.on('error', () => {}));
 
       // Test connection
       await this.pool.query('SELECT 1');
@@ -132,10 +174,8 @@ export class NLPostgresClient {
       // Load schema
       await this.loadSchema();
     } catch (error: any) {
-      throw new Error(
-        `Failed to connect to PostgreSQL: ${error.message}. ` +
-        'Install with: npm install pg'
-      );
+      await this.disconnect().catch(() => {});
+      throw new Error(`Failed to connect to PostgreSQL: ${error.message}`);
     }
   }
 
@@ -144,8 +184,10 @@ export class NLPostgresClient {
    */
   async disconnect(): Promise<void> {
     if (this.pool) {
-      await this.pool.end();
+      const pool = this.pool;
+      this.pool = null;
       this.connected = false;
+      await pool.end();
     }
   }
 
@@ -167,6 +209,7 @@ export class NLPostgresClient {
         AND t.table_schema = c.table_schema
       LEFT JOIN pg_catalog.pg_statio_all_tables st
         ON st.relname = t.table_name
+        AND st.schemaname = t.table_schema
       LEFT JOIN pg_catalog.pg_description pgd
         ON pgd.objoid = st.relid
         AND pgd.objsubid = c.ordinal_position
@@ -180,13 +223,8 @@ export class NLPostgresClient {
     const tableMap = new Map<string, TableSchema>();
     
     for (const row of result.rows) {
-      // Check allowed/blocked tables
-      if (this.config.allowedTables && !this.config.allowedTables.includes(row.table_name)) {
-        continue;
-      }
-      if (this.config.blockedTables && this.config.blockedTables.includes(row.table_name)) {
-        continue;
-      }
+      if (!this.isTableAllowed(row.table_name)) continue;
+      if (!this.config.allowedTables && row.table_name.startsWith('praisonai_')) continue;
 
       if (!tableMap.has(row.table_name)) {
         tableMap.set(row.table_name, {
@@ -215,6 +253,11 @@ export class NLPostgresClient {
     return this.schema;
   }
 
+  /** One table of the schema, or `undefined` when there is none of that name. */
+  getTableSchema(name: string): TableSchema | undefined {
+    return this.schema.find((table) => table.name === name);
+  }
+
   /**
    * Get schema as a string for LLM context.
    */
@@ -237,47 +280,81 @@ export class NLPostgresClient {
     return context;
   }
 
+  private isTableAllowed(name: string): boolean {
+    const { allowedTables, blockedTables } = this.config;
+    if (allowedTables && !allowedTables.includes(name)) return false;
+    return !(blockedTables && blockedTables.includes(name));
+  }
+
   /**
    * Execute a raw SQL query.
+   *
+   * The statement runs on its own connection inside a transaction that is
+   * READ ONLY when `readOnly` is set, so PostgreSQL itself refuses writes. It
+   * is sent as a named prepared statement (extended protocol), which PostgreSQL
+   * limits to one statement, so an embedded `COMMIT;` cannot end the
+   * transaction. Table lists are checked against the relations the statement
+   * locked, which covers views and functions, before any row is returned.
    */
   async executeSQL(sql: string): Promise<QueryResult> {
     if (!this.connected) {
       throw new Error('Not connected to database');
     }
 
-    // Safety check for read-only mode
-    if (this.config.readOnly) {
-      const normalizedSQL = sql.trim().toLowerCase();
-      const writeOperations = ['insert', 'update', 'delete', 'drop', 'alter', 'create', 'truncate'];
-      
-      for (const op of writeOperations) {
-        if (normalizedSQL.startsWith(op)) {
-          throw new Error(`Write operation '${op}' not allowed in read-only mode`);
-        }
+    const statement = sql.trim().replace(/;\s*$/, '');
+    if (this.config.readOnly && !ONLY_READS.test(statement)) {
+      throw new Error('Only a SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW statement can run with readOnly');
+    }
+    // Add LIMIT if not present, on a line of its own: the last one may be a comment
+    const kind = RETURNS_ROWS.exec(statement)?.[1].toLowerCase();
+    const writes = kind === 'with' && !this.config.readOnly && /\b(insert|update|delete|merge)\b/i.test(statement);
+    const hasLimit = !kind || writes || /\blimit\s+\d+/i.test(statement);
+    const finalSQL = hasLimit ? statement : `${statement}\nLIMIT ${this.config.maxRows}`;
+
+    const client = await this.pool.connect();
+    let open = true;
+    try {
+      await client.query(this.config.readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+      if (this.config.schema && this.config.schema !== 'public') {
+        const path = `"${this.config.schema.replace(/"/g, '""')}", public`;
+        await client.query("SELECT set_config('search_path', $1, true)", [path]);
+      }
+      const startTime = Date.now();
+      const result = await client.query({ name: `praisonai_nlq_${++statementCount}`, text: finalSQL });
+      const executionTime = Date.now() - startTime;
+      await this.checkTablesUsed(client);
+      await client.query(this.config.readOnly ? 'ROLLBACK' : 'COMMIT');
+      open = false;
+      return {
+        rows: result.rows,
+        rowCount: result.rowCount,
+        fields: result.fields?.map((f: any) => ({ name: f.name, type: f.dataTypeID?.toString() })) || [],
+        executionTime,
+      };
+    } finally {
+      let broken = false;
+      if (open) await client.query('ROLLBACK').catch(() => { broken = true; });
+      client.release(broken || undefined);
+    }
+  }
+
+  /** Throw if the current transaction locked a table outside allowedTables/blockedTables. */
+  private async checkTablesUsed(client: any): Promise<void> {
+    if (!this.config.allowedTables && !this.config.blockedTables) return;
+    const locked = await client.query(TABLES_LOCKED_SQL);
+    for (const row of locked.rows) {
+      const name = row.schema === this.config.schema ? row.name : `${row.schema}.${row.name}`;
+      if (!this.isTableAllowed(name)) {
+        throw new Error(`Table '${name}' is not allowed by allowedTables/blockedTables`);
       }
     }
-
-    // Add LIMIT if not present
-    const hasLimit = /\blimit\s+\d+/i.test(sql);
-    const finalSQL = hasLimit ? sql : `${sql} LIMIT ${this.config.maxRows}`;
-
-    const startTime = Date.now();
-    const result = await this.pool.query(finalSQL);
-    const executionTime = Date.now() - startTime;
-
-    return {
-      rows: result.rows,
-      rowCount: result.rowCount,
-      fields: result.fields?.map((f: any) => ({ name: f.name, type: f.dataTypeID?.toString() })) || [],
-      executionTime,
-    };
   }
 
   /**
    * Query the database using natural language.
    */
   async query(naturalLanguageQuery: string, options?: { model?: string }): Promise<NLQueryResult> {
-    const model = options?.model || 'gpt-4o-mini';
+    const model = options?.model || FALLBACK_DEFAULT_MODEL;
     
     // Generate SQL from natural language
     const { generateText } = await import('../ai/generate-text');
@@ -288,7 +365,7 @@ export class NLPostgresClient {
 ${schemaContext}
 
 Rules:
-1. Only generate SELECT queries (read-only)
+1. ${this.config.readOnly ? 'Only generate SELECT queries (read-only)' : 'Generate a single statement; change data only when the query asks for it'}
 2. Use proper PostgreSQL syntax
 3. Include appropriate JOINs when needed
 4. Add reasonable LIMIT if not specified
@@ -301,7 +378,6 @@ SQL:`;
     const result = await generateText({
       model,
       prompt,
-      temperature: 0,
     });
 
     // Extract SQL from response
@@ -326,7 +402,7 @@ SQL:`;
    * Chat with the database (conversational interface).
    */
   async chat(message: string, options?: { model?: string; history?: Array<{ role: string; content: string }> }): Promise<string> {
-    const model = options?.model || 'gpt-4o-mini';
+    const model = options?.model || FALLBACK_DEFAULT_MODEL;
     const history = options?.history || [];
     
     const { generateText } = await import('../ai/generate-text');
@@ -358,7 +434,7 @@ Always be helpful and explain your findings clearly.`;
           properties: {
             sql: {
               type: 'string',
-              description: 'The SQL query to execute (SELECT only)',
+              description: this.config.readOnly ? 'The SQL query to execute (SELECT only)' : 'The SQL statement to execute',
             },
           },
           required: ['sql'],
@@ -400,7 +476,7 @@ Always be helpful and explain your findings clearly.`;
     
     for (const table of this.schema) {
       try {
-        const result = await this.executeSQL(`SELECT * FROM ${table.name} LIMIT 3`);
+        const result = await this.executeSQL(`SELECT * FROM "${table.name.replace(/"/g, '""')}" LIMIT 3`);
         sampleData[table.name] = result.rows;
       } catch {
         sampleData[table.name] = [];

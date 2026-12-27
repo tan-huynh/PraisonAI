@@ -119,6 +119,8 @@ class MCPToolDefinition:
             annotations["title"] = self.title
         
         schema["annotations"] = annotations
+        # Any tool may be called with a ``task`` field (MCPServer runs it).
+        schema["execution"] = {"taskSupport": "optional"}
         return schema
 
 
@@ -184,13 +186,18 @@ class MCPToolRegistry:
         if input_schema is None:
             input_schema = self._generate_input_schema(handler)
         
+        hints = dict(annotations) if annotations is not None else {}
         self._tools[name] = MCPToolDefinition(
             name=name,
             description=description,
             handler=handler,
             input_schema=input_schema,
             output_schema=output_schema,
-            annotations=annotations,
+            annotations=hints if annotations is not None else None,
+            read_only_hint=hints.get("readOnlyHint") is True,
+            destructive_hint=hints.get("destructiveHint") is not False,
+            idempotent_hint=hints.get("idempotentHint") is True,
+            open_world_hint=hints.get("openWorldHint") is not False,
         )
         logger.debug(f"Registered MCP tool: {name}")
     
@@ -218,6 +225,22 @@ class MCPToolRegistry:
         """Get a tool by name."""
         self._ensure_loaded()
         return self._tools.get(name)
+
+    def keep_only(self, patterns: List[str]) -> int:
+        """Drop every tool whose name matches none of ``patterns`` (globs).
+
+        Backs ``serve --tools``: the scope chosen in ``praisonai connect``.
+        Returns how many tools remain.
+        """
+        import fnmatch
+
+        self._ensure_loaded()
+        with self._lock:
+            self._tools = {
+                n: t for n, t in self._tools.items()
+                if any(fnmatch.fnmatchcase(n, p) for p in patterns)
+            }
+            return len(self._tools)
     
     def list_all(self) -> List[MCPToolDefinition]:
         """List all registered tools."""

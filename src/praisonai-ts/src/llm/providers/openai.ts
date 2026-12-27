@@ -2,10 +2,28 @@
  * OpenAI Provider - Implementation for OpenAI API
  */
 
-import OpenAI from 'openai';
-import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
-import { buildOpenAIClientOptions, getEnv } from '../openaiClientOptions';
+import type { ChatCompletionChunk, ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
+import { buildOpenAIClientOptions, isOpenAIHost, resolveOpenAIApiKey } from '../openaiClientOptions';
+import { openaiSettings, withOpenAISettings } from '../openai-settings';
+import {
+  openaiSamplingParams,
+  openaiTokenLimitParam,
+  isUnverifiedStreamError,
+  openCountedStream,
+  warnUnverifiedStreamFallback,
+} from '../openai-service';
+import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
+import { unwrappedText, withObjectRoot } from '../../schema/object-root';
 import { BaseProvider } from './base';
+import { toOpenAIContent } from './image-parts';
+import { checkModelRequest } from '../../model-harness/guard';
+import { spokenText } from '../answer-outcome';
+import { fitsStrictMode } from './schema-rules';
+import { openaiUsage } from './usage';
+import { OpenAIFetchClient, type ChatClient } from '../openai-fetch';
+import { createChat } from '../chat-request';
+import { ToolCallCollector } from '../tool-call-collector';
+import { openAIToolCalls } from '../tool-arguments';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -16,21 +34,21 @@ import type {
   GenerateObjectResult,
   Message,
   ToolDefinition,
-  ToolCall,
 } from './types';
 
 export class OpenAIProvider extends BaseProvider {
   readonly providerId = 'openai';
-  private client: OpenAI;
+  private client: ChatClient;
+  private unverifiedStreamWarned = new Set<string>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.client = new OpenAI(buildOpenAIClientOptions(
+    this.client = new OpenAIFetchClient(buildOpenAIClientOptions(
       {
-        apiKey: config.apiKey || getEnv('OPENAI_API_KEY'),
+        apiKey: resolveOpenAIApiKey(config.apiKey, config.baseUrl),
         baseURL: config.baseUrl,
-        timeout: config.timeout || 60000,
-        maxRetries: 0, // We handle retries ourselves
+        api: config.api,
+        timeout: config.timeout || 600_000,
       },
       { fetch: config.fetch, dangerouslyAllowBrowser: config.dangerouslyAllowBrowser }
     ));
@@ -38,24 +56,13 @@ export class OpenAIProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
-      const response = await this.client.chat.completions.create({
-        model: this.modelId,
-        messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
-        tools: options.tools ? this.formatTools(options.tools) : undefined,
-        tool_choice: options.toolChoice as any,
-        stop: options.stop,
-        top_p: options.topP,
-        frequency_penalty: options.frequencyPenalty,
-        presence_penalty: options.presencePenalty,
-      }, { signal: options.signal });
+      const response = await createChat(this.client, this.requestBody(options), { signal: options.signal, maxRetries: 0 });
 
       const choice = response.choices[0];
       const message = choice.message;
 
       return {
-        text: message.content || '',
+        text: spokenText(message),
         toolCalls: message.tool_calls?.map(tc => ({
           id: tc.id,
           type: 'function' as const,
@@ -64,115 +71,118 @@ export class OpenAIProvider extends BaseProvider {
             arguments: tc.function.arguments,
           },
         })),
-        usage: {
-          promptTokens: response.usage?.prompt_tokens || 0,
-          completionTokens: response.usage?.completion_tokens || 0,
-          totalTokens: response.usage?.total_tokens || 0,
-        },
+        usage: openaiUsage(response.usage),
         finishReason: this.mapFinishReason(choice.finish_reason),
         raw: response,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     
-    return {
+    return this.whole({
       async *[Symbol.asyncIterator]() {
-        const stream = await self.client.chat.completions.create({
-          model: self.modelId,
-          messages: self.formatMessages(options.messages),
-          temperature: options.temperature ?? 0.7,
-          max_tokens: options.maxTokens,
-          tools: options.tools ? self.formatTools(options.tools) : undefined,
-          tool_choice: options.toolChoice as any,
-          stop: options.stop,
-          stream: true,
-        }, { signal: options.signal });
+        checkModelRequest(self.modelId);
+        let stream: AsyncIterable<ChatCompletionChunk>;
+        try {
+          ({ stream } = await openCountedStream(self.client, self.requestBody(options), { signal: options.signal, maxRetries: self.config.maxRetries }));
+        } catch (err) {
+          if (!isUnverifiedStreamError(err)) throw err;
+          await warnUnverifiedStreamFallback(self.modelId, self.unverifiedStreamWarned);
+          const result = await self.generateText(options);
+          if (result.text && options.onToken) {
+            options.onToken(result.text);
+          }
+          yield {
+            ...(result.text ? { text: result.text } : {}),
+            toolCalls: result.toolCalls && result.toolCalls.length > 0 ? result.toolCalls : undefined,
+            usage: result.usage,
+            finishReason: result.finishReason,
+          };
+          return;
+        }
 
-        let toolCalls: ToolCall[] = [];
+        const toolCalls = new ToolCallCollector();
+        let usageSent = false;
+        let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta;
+          const delta = chunk.choices?.[0]?.delta;
           
-          if (delta?.content) {
-            if (options.onToken) {
-              options.onToken(delta.content);
-            }
-            yield { text: delta.content };
+          const text = spokenText(delta);
+          if (text) {
+            options.onToken?.(text);
+            yield { text };
           }
           
-          if (delta?.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              if (tc.index !== undefined) {
-                if (!toolCalls[tc.index]) {
-                  toolCalls[tc.index] = {
-                    id: tc.id || '',
-                    type: 'function',
-                    function: { name: '', arguments: '' },
-                  };
-                }
-                if (tc.id) toolCalls[tc.index].id = tc.id;
-                if (tc.function?.name) toolCalls[tc.index].function.name = tc.function.name;
-                if (tc.function?.arguments) toolCalls[tc.index].function.arguments += tc.function.arguments;
-              }
-            }
-          }
+          for (const piece of delta?.tool_calls ?? []) toolCalls.add(piece);
           
-          if (chunk.choices[0]?.finish_reason) {
+          const finishReason = chunk.choices[0]?.finish_reason;
+          if (!usageSent && chunk.usage) {
+            latestUsage = openaiUsage(chunk.usage);
+          }
+          const hasTerminalUsage = chunk.usage && (finishReason || chunk.choices.length === 0);
+          const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
+          if (usage) usageSent = true;
+          if (finishReason) {
+            const ordered = toolCalls.list();
             yield {
-              finishReason: chunk.choices[0].finish_reason,
-              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-              usage: chunk.usage ? {
-                promptTokens: chunk.usage.prompt_tokens,
-                completionTokens: chunk.usage.completion_tokens,
-                totalTokens: chunk.usage.total_tokens,
-              } : undefined,
+              finishReason,
+              toolCalls: ordered.length > 0 ? ordered : undefined,
+              usage,
             };
+          } else if (usage) {
+            // With include_usage the API sends usage in a final chunk whose
+            // `choices` is empty, after the finish_reason chunk.
+            yield { usage };
           }
         }
+        if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
-    };
+    }, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
+    const asked = jsonSchemaOf(options.schema);
+    const { schema, wrapped } = withObjectRoot(asked);
     return this.withRetry(async () => {
-      const response = await this.client.chat.completions.create({
-        model: this.modelId,
-        messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
+      const response = await createChat(this.client, {
+        ...this.requestBody(options),
         response_format: {
           type: 'json_schema',
-          json_schema: {
-            name: 'response',
-            schema: this.normalizeSchema(options.schema),
-            strict: true,
-          },
+          json_schema: { name: 'response', schema, strict: !isSchemaObject(options.schema) && fitsStrictMode(asked) },
         },
-      }, { signal: options.signal });
+      }, { signal: options.signal, maxRetries: 0 });
 
-      const choice = response.choices[0];
-      const content = choice.message.content || '{}';
-      
-      let parsed: T;
-      try {
-        parsed = JSON.parse(content);
-      } catch (e) {
-        throw new Error(`Failed to parse JSON response: ${content}`);
-      }
-
+      const { message, finish_reason: reason } = response.choices[0];
+      const refused = message.refusal ? 'content_filter' : this.mapFinishReason(reason);
+      const answer = spokenText(message) || (refused === 'length' ? '' : '{}');
       return {
-        object: parsed,
-        usage: {
-          promptTokens: response.usage?.prompt_tokens || 0,
-          completionTokens: response.usage?.completion_tokens || 0,
-          totalTokens: response.usage?.total_tokens || 0,
-        },
+        object: await this.objectIn<T>(wrapped ? unwrappedText(answer) : answer, refused, options.schema),
+        usage: openaiUsage(response.usage),
         raw: response,
       };
-    });
+    }, options.maxRetries, options.signal);
+  }
+
+  /** The same request for a whole answer, a streamed one and a structured one. */
+  private requestBody(options: GenerateTextOptions | GenerateObjectOptions): Record<string, any> {
+    const { tools: given, toolChoice } = options as GenerateTextOptions;
+    const tools = given && this.formatTools(given);
+    const { baseURL } = this.client;
+    return withOpenAISettings({
+      model: this.modelId,
+      messages: this.formatMessages(options.messages),
+      ...openaiSamplingParams(this.modelId, options.temperature, this.needsNoReasoning(tools), false, baseURL),
+      ...openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens),
+      ...(given ? { tools, tool_choice: toolChoice } : {}),
+    }, openaiSettings(this.modelId, options), isOpenAIHost(baseURL));
+  }
+
+  /** Chat Completions takes tools with some models only when they do not reason; the Responses API always does. */
+  private needsNoReasoning(tools?: unknown[]): boolean {
+    return Boolean(tools?.length) && this.config.api !== 'responses';
   }
 
   protected formatMessages(messages: Message[]): ChatCompletionMessageParam[] {
@@ -188,12 +198,12 @@ export class OpenAIProvider extends BaseProvider {
         return {
           role: 'assistant' as const,
           content: msg.content,
-          tool_calls: msg.tool_calls,
+          tool_calls: openAIToolCalls(msg.tool_calls),
         };
       }
       return {
         role: msg.role as 'system' | 'user' | 'assistant',
-        content: msg.content || '',
+        content: toOpenAIContent(msg.content) || '',
       };
     });
   }
@@ -217,15 +227,5 @@ export class OpenAIProvider extends BaseProvider {
       case 'content_filter': return 'content_filter';
       default: return 'stop';
     }
-  }
-
-  private normalizeSchema(schema: any): any {
-    // If it's a Zod schema, convert to JSON schema
-    if (schema && typeof schema.parse === 'function' && typeof schema._def === 'object') {
-      // This is a Zod schema - we need zod-to-json-schema
-      // For now, throw an error suggesting to use JSON schema directly
-      throw new Error('Zod schemas require zod-to-json-schema. Please use JSON schema directly or install zod-to-json-schema.');
-    }
-    return schema;
   }
 }

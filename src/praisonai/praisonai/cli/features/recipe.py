@@ -13,8 +13,37 @@ All commands use the canonical `praisonai recipe` prefix.
 import json
 import sys
 import os
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+import unicodedata
+from pathlib import Path, PureWindowsPath
+from typing import Any, Dict, Iterator, List, Optional
+
+
+# Folders of a recipe directory that are made on this machine and not packed.
+_UNPACKED_FOLDERS = {"__pycache__", "node_modules", "venv"}
+
+
+def _is_folder_name(name: Any) -> bool:
+    """Whether *name* is one visible folder; `recipe pack` allows spaces and any script."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    # Some scripts need U+200C and U+200D, and any other space is as good as " ".
+    shown = "".join(c for c in name if c not in "\u200c\u200d" and unicodedata.category(c) != "Zs")
+    return (shown.isprintable() and not name.startswith(".")
+            and PureWindowsPath(name).name == name)
+
+
+def _bundle_files(root: Path) -> Iterator[Path]:
+    """The files of a recipe directory that belong in a bundle.
+
+    Hidden files, everything below a hidden folder (``.git``, ``.venv``) and
+    the folders above stay out.
+    """
+    for path in root.rglob("*"):
+        parts = path.relative_to(root).parts
+        if any(part.startswith(".") for part in parts) or _UNPACKED_FOLDERS & {*parts[:-1]}:
+            continue
+        if path.is_file():
+            yield path
 
 
 class RecipeHandler:
@@ -222,53 +251,8 @@ class RecipeHandler:
     
     def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
         """Parse command arguments based on spec."""
-        result = {k: v.get("default") for k, v in spec.items()}
-        # Initialize multi-value options as empty lists
-        for k, v in spec.items():
-            if v.get("multi"):
-                result[k] = []
-        positional_keys = [k for k, v in spec.items() if v.get("positional")]
-        positional_idx = 0
-        
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            
-            if arg.startswith("--"):
-                key = arg[2:].replace("-", "_")
-                if key in spec:
-                    if spec[key].get("flag"):
-                        result[key] = True
-                    elif i + 1 < len(args):
-                        # Support multi-value options (--var can be used multiple times)
-                        if spec[key].get("multi"):
-                            result[key].append(args[i + 1])
-                        else:
-                            result[key] = args[i + 1]
-                        i += 1
-                i += 1
-            elif arg.startswith("-") and len(arg) == 2:
-                # Short flag
-                for key, val in spec.items():
-                    if val.get("short") == arg:
-                        if val.get("flag"):
-                            result[key] = True
-                        elif i + 1 < len(args):
-                            if val.get("multi"):
-                                result[key].append(args[i + 1])
-                            else:
-                                result[key] = args[i + 1]
-                            i += 1
-                        break
-                i += 1
-            else:
-                # Positional argument
-                if positional_idx < len(positional_keys):
-                    result[positional_keys[positional_idx]] = arg
-                    positional_idx += 1
-                i += 1
-        
-        return result
+        from ._argspec import parse_spec_args
+        return parse_spec_args(args, spec)
     
     def _parse_agents_spec(self, spec_str: str) -> Dict[str, Dict[str, Any]]:
         """Parse agents specification string.
@@ -649,7 +633,9 @@ class RecipeHandler:
         """Run a recipe."""
         spec = {
             "recipe": {"positional": True, "default": ""},
+            "positional_input": {"positional": True, "default": None},
             "input": {"short": "-i", "default": None},
+            "model": {"default": None},
             "config": {"short": "-c", "default": None},
             "session": {"short": "-s", "default": None},
             "var": {"multi": True},  # --var key=value, can be used multiple times
@@ -693,11 +679,8 @@ class RecipeHandler:
                 input_data = {"input": parsed["input"]}
             else:
                 input_data = {"input": parsed["input"]}
-        
-        # Check for positional input after recipe name
-        remaining_positional = [a for a in args[1:] if not a.startswith("-")]
-        if remaining_positional and not parsed["input"]:
-            input_data = {"input": remaining_positional[0]}
+        elif parsed["positional_input"] is not None:
+            input_data = {"input": parsed["positional_input"]}
         
         # Merge --var key=value pairs into input_data (variables)
         if parsed.get("var"):
@@ -952,7 +935,7 @@ steps:
     action: "Process the input: {{{{input}}}}"
     expected_output: Processed result
 '''
-            (output_dir / "agents.yaml").write_text(agents_yaml)
+            (output_dir / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
             
             # Create tools.py
             tools_py = '''"""Custom tools for this recipe."""
@@ -1096,18 +1079,17 @@ OPENAI_API_KEY=your-api-key
                     "files": [],
                 }
                 
-                for file_path in recipe_dir.rglob("*"):
-                    if file_path.is_file() and not file_path.name.startswith("."):
-                        rel_path = file_path.relative_to(recipe_dir)
-                        tar.add(file_path, arcname=str(rel_path))
+                for file_path in _bundle_files(recipe_dir):
+                    rel_path = file_path.relative_to(recipe_dir)
+                    tar.add(file_path, arcname=str(rel_path))
                         
-                        # Calculate checksum
-                        with open(file_path, "rb") as f:
-                            checksum = hashlib.sha256(f.read()).hexdigest()
-                        manifest["files"].append({
-                            "path": str(rel_path),
-                            "checksum": checksum,
-                        })
+                    # Calculate checksum
+                    with open(file_path, "rb") as f:
+                        checksum = hashlib.sha256(f.read()).hexdigest()
+                    manifest["files"].append({
+                        "path": str(rel_path),
+                        "checksum": checksum,
+                    })
                 
                 # Add manifest
                 import io
@@ -1168,6 +1150,14 @@ OPENAI_API_KEY=your-api-key
                         recipe_name = bundle_path.stem.split("-")[0]
                 except Exception:
                     recipe_name = bundle_path.stem.split("-")[0]
+                
+                # The name becomes a folder below the output directory.
+                if not _is_folder_name(recipe_name):
+                    self._print_error(
+                        f"Invalid recipe name in bundle: {recipe_name!r}. "
+                        "It must be the name of one folder that is not hidden."
+                    )
+                    return self.EXIT_VALIDATION_ERROR
                 
                 # Extract to recipe directory
                 recipe_dir = output_dir / recipe_name
@@ -1379,7 +1369,7 @@ OPENAI_API_KEY=your-api-key
             return self.EXIT_SUCCESS
             
         except ImportError:
-            self._print_error("Serve dependencies not installed. Run: pip install praisonai[serve]")
+            self._print_error("Serve dependencies not installed. Run: pip install praisonai[api]")
             return self.EXIT_MISSING_DEPS
         except Exception as e:
             self._print_error(str(e))
@@ -1430,13 +1420,12 @@ OPENAI_API_KEY=your-api-key
                         "files": [],
                     }
                     
-                    for file_path in bundle_path.rglob("*"):
-                        if file_path.is_file() and not file_path.name.startswith("."):
-                            rel_path = file_path.relative_to(bundle_path)
-                            tar.add(file_path, arcname=str(rel_path))
-                            with open(file_path, "rb") as f:
-                                checksum = hashlib.sha256(f.read()).hexdigest()
-                            manifest["files"].append({"path": str(rel_path), "checksum": checksum})
+                    for file_path in _bundle_files(bundle_path):
+                        rel_path = file_path.relative_to(bundle_path)
+                        tar.add(file_path, arcname=str(rel_path))
+                        with open(file_path, "rb") as f:
+                            checksum = hashlib.sha256(f.read()).hexdigest()
+                        manifest["files"].append({"path": str(rel_path), "checksum": checksum})
                     
                     import io
                     manifest_bytes = json.dumps(manifest, indent=2).encode()

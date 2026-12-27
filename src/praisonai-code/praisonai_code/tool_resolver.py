@@ -22,6 +22,7 @@ Usage:
     tools = resolve_tools(["tavily_search", "internet_search"])
 """
 
+import contextvars
 import logging
 import os
 import importlib.util
@@ -54,6 +55,7 @@ def extract_functions_from_loaded_module(
     *,
     functions_only: bool = False,
     skip_private: bool = False,
+    exclude_classes: bool = False,
 ) -> Dict[str, Callable]:
     """Canonical public-callable extraction walk for an already-loaded module.
 
@@ -67,18 +69,32 @@ def extract_functions_from_loaded_module(
             accepted (excludes callable class instances). Defaults to False to
             preserve the broader ``isfunction or callable`` behaviour.
         skip_private: If True, members whose name starts with ``_`` are skipped.
+        exclude_classes: If True, class objects are skipped even though they
+            are callable (callable instances are still accepted), so a class
+            imported into a tools module is not registered as a tool.
     """
-    def _accept(name: str, obj: object) -> bool:
-        if skip_private and name.startswith('_'):
+    def _accept(obj: object) -> bool:
+        if exclude_classes and isinstance(obj, type):
             return False
         if functions_only:
             return inspect.isfunction(obj)
         return inspect.isfunction(obj) or callable(obj)
 
-    return {
-        name: obj for name, obj in inspect.getmembers(module)
-        if _accept(name, obj)
-    }
+    # Private names are skipped before their attribute is looked up, so a
+    # lazy private member (a module ``__getattr__`` that raises, a property)
+    # is never resolved. Otherwise this is ``inspect.getmembers``: names in
+    # sorted order, and a name whose lookup raises AttributeError is skipped.
+    found = {}
+    for name in sorted(dir(module)):
+        if skip_private and name.startswith('_'):
+            continue
+        try:
+            obj = getattr(module, name)
+        except AttributeError:
+            continue
+        if _accept(obj):
+            found[name] = obj
+    return found
 
 
 class _ResolveResult:
@@ -92,6 +108,19 @@ class _ResolveResult:
 
 # Sentinel for cache - needed because None is a valid cached result (tool not found)
 _SENTINEL = object()
+_quiet_lookup: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "quiet_tool_lookup", default=False,
+)
+
+# Desktop computer-use tool names lazily resolved via ``praisonai.computer``.
+_COMPUTER_TOOL_NAMES = frozenset({
+    "computer",
+    "observe_screen",
+    "guide_highlight",
+    "perform_action",
+    "run_batched_plan",
+    "stop_computer_session",
+})
 
 
 class ToolSource(Protocol):
@@ -226,6 +255,33 @@ def _coerce_source(obj: Any) -> "ToolSource":
     )
 
 
+def _yaml_role_configs(yaml_config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Agent configs from the legacy ``roles`` or canonical ``agents`` shape."""
+    roles = yaml_config.get('roles') or yaml_config.get('agents') or {}
+    return [cfg for cfg in roles.values() if isinstance(cfg, dict)]
+
+
+def _yaml_tool_names(yaml_config: Dict[str, Any]) -> set:
+    """Every tool name referenced in a parsed YAML config.
+
+    Single owner of which keys carry tool names (``roles[*].tools``,
+    ``roles[*].planning_tools`` and ``roles[*].tasks[*].tools``) so building
+    and validating cannot drift (#5753, #6281).
+    """
+    names: set = set()
+    for role_cfg in _yaml_role_configs(yaml_config):
+        tasks = role_cfg.get('tasks') or {}
+        # Handle both dict and list formats for tasks
+        task_list = tasks.values() if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else []
+        sources = [role_cfg] + [t for t in task_list if isinstance(t, dict)]
+        lists = [cfg.get('tools') for cfg in sources] + [role_cfg.get('planning_tools')]
+        for tools in lists:
+            if not isinstance(tools, list):
+                continue
+            names.update(t.strip() for t in tools if isinstance(t, str) and t.strip())
+    return names
+
+
 class ToolResolver:
     """Resolves tool names to callables from multiple sources.
     
@@ -267,6 +323,8 @@ class ToolResolver:
         self._local_tools_cache: Mapping[str, Callable] = MappingProxyType({})
         self._local_tools_loaded: bool = False
         self._praisonai_tools_available: Optional[bool] = None
+        # Tools that exist but could not be loaded -> why, for describe_unresolved()
+        self._load_errors: Dict[str, str] = {}
         self._local_tools_lock = threading.Lock()
         # Cache for the tools/ directory class scan so a long-running multi-agent
         # process does not re-glob the directory and re-import every module on
@@ -276,6 +334,8 @@ class ToolResolver:
         # tools/ tree instead of returning a stale first-scan result.
         self._local_tools_dir_cache: Dict[str, Dict[str, Any]] = {}
         self._local_tools_dir_lock = threading.Lock()
+        self._computer_tools_instance: Optional[Any] = None
+        self._computer_tools_lock = threading.Lock()
         self._registry = registry
         self._source_registry = source_registry
         
@@ -427,6 +487,12 @@ class ToolResolver:
                     # Use __getattr__ to lazily load the tool
                     try:
                         tool = getattr(agent_tools, name)
+                        if inspect.ismodule(tool) and callable(getattr(tool, name, None)):
+                            # `web_search` is a tool and also the submodule that
+                            # defines it. Once imported, the submodule hides the
+                            # tool, so ask the lazy loader again. The core has
+                            # get_builtin_tool for this, but an older core does not.
+                            tool = agent_tools.__getattr__(name)
                     except Exception as e:
                         # Tool exists in TOOL_MAPPINGS but failed to load
                         # (e.g. missing dependency like psutil)
@@ -457,14 +523,17 @@ class ToolResolver:
         # Genuinely not present
         return _ResolveResult(None)
     
-    def _resolve_from_praisonai_tools(self, name: str) -> Optional[Callable]:
+    def _resolve_from_praisonai_tools(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
         """Resolve tool from praisonai-tools package (external).
-        
+
         Args:
             name: Tool name to resolve
-            
+
         Returns:
-            Callable if found, None otherwise
+            Callable if found, None otherwise. A tool that exists but lacks an
+            optional package gives an uncached ``_ResolveResult(None)``.
         """
         # Cache availability check
         if self._praisonai_tools_available is None:
@@ -476,40 +545,49 @@ class ToolResolver:
         
         try:
             import praisonai_tools
-            
+        except ImportError:
+            self._praisonai_tools_available = False
+            return None
+        except Exception as e:  # a broken install must not hide the "not found" message
+            logger.debug(f"Error importing praisonai-tools: {e}")
+            return None
+
+        try:
             # Try to get the tool via __getattr__ (lazy loading)
             tool = getattr(praisonai_tools, name, None)
             if tool is not None:
                 logger.debug(f"Resolved '{name}' from praisonai-tools")
                 return tool
-                
-        except ImportError:
-            self._praisonai_tools_available = False
-        except AttributeError:
-            pass
+        except ImportError as e:
+            # This one tool lacks an optional package. The other tools still load,
+            # and this one does as soon as the package is installed.
+            logger.debug(f"Tool '{name}' of praisonai-tools cannot be loaded: {e}")
+            with self._resolve_cache_lock:
+                self._load_errors[name] = str(e)
+            return _ResolveResult(None, cacheable=False)
         except Exception as e:
             logger.debug(f"Error resolving '{name}' from praisonai-tools: {e}")
         
         return None
     
-    def _resolve_from_wrapper_registry(self, name: str) -> Optional[Callable]:
-        """Resolve tool from the wrapper ToolRegistry.
+    def _resolve_from_wrapper_registry(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
+        """Resolve tool from the wrapper ToolRegistry or built-in wrapper toolkits.
         
         Args:
             name: Tool name to resolve
             
         Returns:
-            Callable if found, None otherwise
+            Callable or _ResolveResult if found, None otherwise
         """
-        if self._registry is None:
-            return None
-        
-        tool = self._registry.get_function(name)
-        if tool is not None:
-            logger.debug(f"Resolved '{name}' from wrapper ToolRegistry")
-            return tool
-        
-        return None
+        if self._registry is not None:
+            tool = self._registry.get_function(name)
+            if tool is not None:
+                logger.debug(f"Resolved '{name}' from wrapper ToolRegistry")
+                return tool
+
+        return self._resolve_from_computer_tools(name)
     
     def _resolve_from_registry(self, name: str) -> Optional[Callable]:
         """Resolve tool from the global tool registry.
@@ -532,6 +610,39 @@ class ToolResolver:
             logger.debug(f"Error resolving '{name}' from registry: {e}")
         
         return None
+
+    def _resolve_from_computer_tools(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
+        """Lazily resolve desktop computer-use tools via ``importlib``.
+
+        Preserves Tier 2 dependency isolation (no static ``praisonai`` import)
+        and pays zero import cost for unrelated tool names.
+        """
+        if name not in _COMPUTER_TOOL_NAMES:
+            return None
+        try:
+            import importlib
+
+            mod = importlib.import_module("praisonai.computer")
+            computer_tools_cls = getattr(mod, "ComputerTools", None)
+            if computer_tools_cls is None:
+                return _ResolveResult(None, cacheable=False)
+            if name == "computer":
+                return _ResolveResult(computer_tools_cls)
+            with self._computer_tools_lock:
+                if self._computer_tools_instance is None:
+                    self._computer_tools_instance = computer_tools_cls(mode="guide")
+                instance = self._computer_tools_instance
+            method = getattr(instance, name, None)
+            if callable(method):
+                return _ResolveResult(method)
+        except ImportError:
+            return _ResolveResult(None, cacheable=False)
+        except Exception as e:
+            logger.debug("Error resolving computer tool %r: %s", name, e)
+            return _ResolveResult(None, cacheable=False)
+        return _ResolveResult(None)
     
     def invalidate(self, name: Optional[str] = None) -> None:
         """Invalidate cached tool lookups.
@@ -543,8 +654,10 @@ class ToolResolver:
             self._resolve_cache_epoch += 1
             if name is None:
                 self._resolve_cache.clear()
+                self._load_errors.clear()
                 logger.debug("Cleared entire tool resolution cache")
             else:
+                self._load_errors.pop(name, None)
                 if name in self._resolve_cache:
                     del self._resolve_cache[name]
                     logger.debug(f"Invalidated cached resolution for '{name}'")
@@ -641,11 +754,16 @@ class ToolResolver:
                     f"Tool '{name}' resolution invalidated during lookup; not caching"
                 )
             elif tool is not None:
+                self._load_errors.pop(name, None)
                 if cacheable:
                     self._resolve_cache[name] = tool
             elif allow_none_cache:
-                logger.warning(f"Tool '{name}' not found in any source")
+                self._load_errors.pop(name, None)
+                if not _quiet_lookup.get():
+                    logger.warning("Tool %r not found in any source", name)
                 self._resolve_cache[name] = None
+            elif name in self._load_errors and not _quiet_lookup.get():
+                logger.warning("Tool %r cannot be loaded: %s", name, self._load_errors[name])
             else:
                 logger.debug(f"Tool '{name}' failed transiently; not caching None")
 
@@ -653,6 +771,43 @@ class ToolResolver:
             return tool()
         return tool
     
+    @staticmethod
+    def _name_variations(name: str) -> tuple[str, ...]:
+        variations = (
+            name,
+            name.lower(),
+            name.replace("-", "_"),
+            name.replace("_", "-"),
+            f"{name}_tool",
+            f"{name}Tool",
+        )
+        return tuple(dict.fromkeys(variations))
+
+    def _load_error_for(self, name: str) -> Optional[str]:
+        with self._resolve_cache_lock:
+            for variation in self._name_variations(name.strip()):
+                error = self._load_errors.get(variation)
+                if error is not None:
+                    return error
+        return None
+
+    def _resolve_with_name_variations(self, name: str) -> Optional[Callable]:
+        """Try exact and legacy spellings, leaving miss reporting to the caller."""
+        name = name.strip()
+        if not name:
+            return None
+
+        # Probe through resolve() so custom resolvers retain their behavior.
+        token = _quiet_lookup.set(True)
+        try:
+            for variation in self._name_variations(name):
+                tool = self.resolve(variation)
+                if tool is not None:
+                    return tool
+            return None
+        finally:
+            _quiet_lookup.reset(token)
+
     def _is_class(self, obj) -> bool:
         """Check if object is a class (not an instance)."""
         import inspect
@@ -817,26 +972,18 @@ class ToolResolver:
         Returns:
             List of tool/toolset names that could not be resolved (empty if all valid)
         """
-        missing = []
-        
-        roles = yaml_config.get('roles', {})
-        # Also support 'agents' key for canonical format
-        if not roles:
-            roles = yaml_config.get('agents', {})
-        
-        for role_name, role_config in roles.items():
-            if not isinstance(role_config, dict):
-                continue
-            
-            # Validate tools
-            tools = role_config.get('tools', [])
-            if isinstance(tools, list):
-                for tool_name in tools:
-                    if not tool_name or not isinstance(tool_name, str):
-                        continue
-                    if not self.has_tool(tool_name.strip()):
-                        missing.append(tool_name)
-            
+        missing = [
+            name for name in _yaml_tool_names(yaml_config)
+            if self._resolve_with_name_variations(name) is None
+        ]
+        if missing:
+            # Accept the same local sources the build merges in, so a tool that
+            # only lives in tools.py / tools/ / .praisonai/tools/ is not
+            # falsely reported missing. Only scanned when something is unresolved.
+            local_names = set().union(*self._yaml_local_tool_sources())
+            missing = [name for name in missing if name not in local_names]
+
+        for role_config in _yaml_role_configs(yaml_config):
             # Validate toolsets
             toolsets = role_config.get('toolsets', [])
             if toolsets:
@@ -875,6 +1022,10 @@ class ToolResolver:
         import os
 
         clean = (name or "").strip()
+
+        load_error = self._load_error_for(clean)
+        if load_error is not None:
+            return f"'{name}' cannot be loaded: {load_error}"
 
         try:
             available = list(self._discover_available().keys())
@@ -921,6 +1072,7 @@ class ToolResolver:
             self._local_tools_dir_cache = {}
         with self._resolve_cache_lock:
             self._resolve_cache.clear()
+            self._load_errors.clear()
             self._resolve_cache_epoch += 1
     
     def get_local_callables(self) -> List[Callable]:
@@ -1063,54 +1215,30 @@ class ToolResolver:
     def resolve_all_from_yaml(self, yaml_config: Dict[str, Any]) -> Dict[str, Callable]:
         """Resolve every tool name referenced in a parsed YAML config.
 
-        Walks roles[*].tools and roles[*].tasks[*].tools, resolves each via
-        self.resolve(), instantiates classes, and merges in local tools.py /
-        tools/ contents. Returns a {name: callable} dict ready for the adapter.
+        Walks the tool-bearing YAML keys, tries exact names and legacy template
+        spellings, instantiates classes, and merges in local tools.py / tools/
+        contents. Returns a {name: callable} dict ready for the adapter.
         """
         tools_dict: Dict[str, Callable] = {}
-        needed: set[str] = set()
-        # Accept both the legacy ``roles`` shape and the canonical ``agents``
-        # shape (mirrors validate_yaml_tools) so tools resolve consistently.
-        role_configs = yaml_config.get('roles') or yaml_config.get('agents') or {}
-        for role_cfg in role_configs.values():
-            if not isinstance(role_cfg, dict):
-                continue
-            for t in role_cfg.get('tools') or []:
-                if isinstance(t, str) and t.strip():
-                    needed.add(t.strip())
-            tasks = role_cfg.get('tasks') or {}
-            # Handle both dict and list formats for tasks
-            if isinstance(tasks, dict):
-                task_list = tasks.values()
-            elif isinstance(tasks, list):
-                task_list = tasks
-            else:
-                task_list = []
-            
-            for task_cfg in task_list:
-                if not isinstance(task_cfg, dict):
-                    continue
-                for t in task_cfg.get('tools') or []:
-                    if isinstance(t, str) and t.strip():
-                        needed.add(t.strip())
-
-        for name in needed:
-            resolved = self.resolve(name)
+        tool_names = _yaml_tool_names(yaml_config)
+        for name in tool_names:
+            resolved = self._resolve_with_name_variations(name)
             if resolved is None:
-                logger.warning("Tool %r not found", name)
                 continue
-            tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
-
-        # Restore original mutual exclusion: tools.py OR tools/ directory, not both.
-        # Honor this resolver's bound tools.py path so explicit/custom locations
-        # are respected instead of always assuming CWD.
-        tools_py_path = Path(self._tools_py_path)
-        tools_dir = tools_py_path.parent / 'tools'
+            try:
+                tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
+            except Exception as e:
+                if any(resolved is tool for tool in self._load_local_tools().values()):
+                    raise  # a mistake in the user's own tools.py
+                # Only this tool cannot be used, for example because its optional
+                # package is missing. The warning below gives the reason.
+                with self._resolve_cache_lock:
+                    self._load_errors[name] = str(e) or repr(e)
 
         # Local class-based tools (path B semantics) are layered on top of the
         # chain result. Surface any name collision so a silent override of a
         # chain-resolved tool by a same-named local class is debuggable.
-        def _merge_local(local_tools: Dict[str, Any]) -> None:
+        for local_tools in self._yaml_local_tool_sources():
             for name in local_tools:
                 if name in tools_dict:
                     logger.warning(
@@ -1119,15 +1247,34 @@ class ToolResolver:
                     )
             tools_dict.update(local_tools)
 
+        for name in sorted(tool_names - tools_dict.keys()):
+            load_error = self._load_error_for(name)
+            if load_error is not None:
+                logger.warning("Tool %r cannot be loaded: %s", name, load_error)
+            else:
+                logger.warning("Tool %r not found", name)
+        return tools_dict
+
+    def _yaml_local_tool_sources(self) -> List[Dict[str, Any]]:
+        """Local tool dicts merged into YAML builds, in precedence order.
+
+        Shared by :meth:`resolve_all_from_yaml` and :meth:`validate_yaml_tools`
+        so validation accepts exactly the local tools the build supplies.
+        """
+        # Restore original mutual exclusion: tools.py OR tools/ directory, not both.
+        # Honor this resolver's bound tools.py path so explicit/custom locations
+        # are respected instead of always assuming CWD.
+        tools_py_path = Path(self._tools_py_path)
+        tools_dir = tools_py_path.parent / 'tools'
+        sources: List[Dict[str, Any]] = []
+
         # Mutual exclusion: prefer tools.py when it exists, otherwise tools/.
         if tools_py_path.is_file():
-            local_tools = self.get_local_tool_classes()
-            if local_tools:
-                _merge_local(local_tools)
+            sources.append(self.get_local_tool_classes())
             logger.debug("%s exists. Loading tools.py and skipping tools folder.", tools_py_path)
         # Otherwise load from tools/ directory if it exists
         elif tools_dir.is_dir():
-            _merge_local(self.get_local_tool_classes_from_dir(tools_dir))
+            sources.append(self.get_local_tool_classes_from_dir(tools_dir))
             logger.debug("tools folder exists in the root directory")
 
         # Additively merge project-local .praisonai/tools/*.py @tool functions,
@@ -1136,8 +1283,8 @@ class ToolResolver:
         # tools.py / tools/ paths above rather than replacing them, so a
         # @tool-decorated function dropped into .praisonai/tools/ is available
         # to YAML-defined agents by its tool name.
-        _merge_local(self._discover_praisonai_dir_tools())
-        return tools_dict
+        sources.append(self._discover_praisonai_dir_tools())
+        return sources
 
     def _discover_praisonai_dir_tools(self) -> Dict[str, Any]:
         """Discover @tool functions from the ``.praisonai/tools/`` convention.
@@ -1266,7 +1413,6 @@ class ToolResolver:
 
 # Context-local resolver for multi-project safety
 import contextlib
-import contextvars
 from collections import OrderedDict
 from typing import Iterator
 

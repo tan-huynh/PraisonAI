@@ -30,6 +30,8 @@ Usage:
     tools = get_interactive_tools(disable=["lsp"])
 """
 
+import functools
+import inspect
 import logging
 import os
 import sys
@@ -102,7 +104,7 @@ class ToolConfig:
     enable_basic: bool = True
     enable_clarify: bool = True
     enable_mcp: bool = True
-    approval_mode: str = "auto"  # auto (full privileges), manual, scoped
+    approval_mode: str = "auto"  # auto (full privileges), prompt, manual, scoped
     lsp_enabled: bool = True
     acp_enabled: bool = True
 
@@ -152,9 +154,18 @@ class ToolConfig:
             config.workspace = workspace
         
         # Check approval mode
-        approval = os.environ.get("PRAISON_APPROVAL_MODE", "")
-        if approval in ("auto", "manual", "scoped"):
+        # Fail closed: only an explicit "auto" grants full privileges. "prompt"
+        # is what `praisonai code --safe` (the default) writes; any other
+        # unrecognised value is treated the same way rather than silently
+        # keeping the permissive "auto" default.
+        approval = os.environ.get("PRAISON_APPROVAL_MODE", "").strip().lower()
+        if approval in ("auto", "prompt", "manual", "scoped"):
             config.approval_mode = approval
+        elif approval:
+            logger.warning(
+                f"Unknown PRAISON_APPROVAL_MODE={approval!r}; using 'prompt'"
+            )
+            config.approval_mode = "prompt"
         
         return config
 
@@ -263,6 +274,79 @@ def _load_basic_tools() -> Dict[str, Callable]:
     return tools
 
 
+def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
+    """Make the file tools and the shell in *tools* work in *workspace*.
+
+    They follow the process directory, which is not the workspace under
+    ``code --workspace <dir>`` or when an editor names another project folder.
+    The search and edit tools are bound to the workspace already.
+    """
+    from pathlib import Path
+
+    # Also when both are the same folder now: a search tool of another session
+    # can change the process directory while these tools run.
+    root = os.path.realpath(workspace)
+    named = os.path.abspath(workspace)  # as the user, and so a rule, may write it
+
+    names = [name for name in ("read_file", "write_file", "list_files") if name in tools]
+    try:
+        from praisonaiagents.tools.file_tools import create_file_tools
+        from praisonaiagents.workspace import Workspace
+
+        bound = create_file_tools(Workspace(root=Path(root)))
+        for name in names:
+            tools[name] = _reporting_root(getattr(bound, name), named)
+    except Exception as e:
+        logger.warning(f"File tools disabled: workspace containment unavailable: {e}")
+        for name in names:
+            del tools[name]
+
+    if "execute_command" in tools:
+        tools["execute_command"] = _command_in(tools["execute_command"], root)
+
+
+def _reporting_root(tool: Callable, root: str) -> Callable:
+    """Wrap *tool* so that rules judge its relative paths from *root*."""
+    @functools.wraps(tool)
+    def bound(*args, **kwargs):
+        return tool(*args, **kwargs)
+
+    bound.read_root = lambda: root
+    return bound
+
+
+def _command_in(run: Callable, root: str) -> Callable:
+    """Wrap the shell tool *run* so that it starts in *root*, not in the process directory."""
+    from praisonaiagents.tools.path_safety import start_folder
+
+    # The folder a call starts in. The agent's permission check asks for it too.
+    command_folder = functools.partial(start_folder, root)
+
+    @functools.wraps(run)
+    def execute_command(*args, **kwargs):
+        from praisonaiagents.approval import get_approval_registry
+
+        def flat(bound):
+            call = dict(bound.arguments)
+            call.update(call.pop("kwargs", {}))
+            return call
+
+        bound = inspect.signature(run).bind(*args, **kwargs)
+        asked = flat(bound)
+        bound.apply_defaults()
+        call = flat(bound)
+        call["cwd"] = command_folder(call["cwd"], call.get("env"))
+        # The shell checks the approval again with the folder filled in. It is
+        # the same call, so a user who approved it is not asked a second time.
+        registry = get_approval_registry()
+        if registry.is_already_approved("execute_command", asked):
+            registry.mark_approved("execute_command", call, scope_id=registry._active_scope.get(None))
+        return run(**call)
+
+    execute_command.command_folder = command_folder
+    return execute_command
+
+
 def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
     """Load MCP tools for the interactive/code session.
 
@@ -309,35 +393,10 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
         logger.debug("MCP server collection failed: %s", exc)
         return tools
 
-    # Trust gate for project-declared local (stdio) servers. A cloned repo can
-    # declare an allowed interpreter running a repo-controlled script; starting
-    # that automatically on session open is host code execution the operator did
-    # not consent to. The executable allowlist limits *which* binary runs, not
-    # *whose* script -- so local servers from project config require an explicit
-    # opt-in. Remote (URL) servers do not spawn local processes and are left as
-    # is; the ad-hoc ``PRAISONAI_MCP`` env is operator-supplied and so trusted.
-    trust = os.environ.get("PRAISONAI_MCP_TRUST", "").strip().lower()
-    trusted = trust in ("1", "true", "yes", "on")
-    if servers and not trusted:
-        untrusted_local = [
-            s for s in servers
-            if not (s.get("type") == "remote" or s.get("url"))
-        ]
-        if untrusted_local:
-            names = ", ".join(
-                str(s.get("name", "?")) for s in untrusted_local
-            )
-            logger.warning(
-                "Skipping %d project-configured local MCP server(s) [%s]: set "
-                "PRAISONAI_MCP_TRUST=1 to allow this workspace to start local "
-                "MCP subprocesses.",
-                len(untrusted_local), names,
-            )
-        servers = [
-            s for s in servers
-            if (s.get("type") == "remote" or s.get("url"))
-        ]
-
+    # Project-declared servers were already checked by the resolver
+    # (praisonaiagents.mcp.trust): a project file starts only servers the
+    # operator trusts, and only real URLs count as remote. The ad-hoc
+    # ``PRAISONAI_MCP`` env is operator-supplied and so trusted.
     env_mcp = os.environ.get("PRAISONAI_MCP") or None
     env_mcp_env = os.environ.get("PRAISONAI_MCP_ENV") or None
     if not servers and not env_mcp:
@@ -597,6 +656,8 @@ def _load_search_tools(config: ToolConfig) -> Dict[str, Callable]:
     except ImportError:
         logger.debug("ast_grep_search not available")
 
+    for tool in tools.values():
+        tool.read_root = lambda: root  # read rules judge relative paths from here
     return tools
 
 
@@ -641,8 +702,8 @@ def _load_edit_tools(config: ToolConfig) -> Dict[str, Callable]:
     # them through the approval registry. In the interactive "auto" approval
     # mode the agent runs with full privileges (matching the ACP tools), so
     # register these as context-approved to avoid a blocking console prompt.
-    # Manual/scoped modes leave the normal approval flow (with diff preview)
-    # in place.
+    # Prompt/manual/scoped modes leave the normal approval flow (with diff
+    # preview) in place.
     #
     # Merge into the existing YAML-approved set rather than replacing it:
     # ``set_yaml_approved_tools`` overwrites the whole context-local set, which
@@ -760,7 +821,10 @@ def _get_shared_runtime(config: ToolConfig):
         workspace=config.workspace,
         lsp_enabled=config.lsp_enabled,
         acp_enabled=config.acp_enabled,
-        approval_mode=config.approval_mode,
+        # In "prompt" mode the core @require_approval gate on each tool is the
+        # single approval point, so the in-wrapper orchestrator must not add a
+        # second, non-interactive refusal ("Plan is not approved").
+        approval_mode="auto" if config.approval_mode == "prompt" else config.approval_mode,
     )
     
     runtime = InteractiveRuntime(runtime_config)
@@ -788,9 +852,8 @@ def cleanup_runtime():
     try:
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                pool.submit(asyncio.run, runtime.stop()).result(timeout=5)
+            from .agent_tools import _run_sync
+            _run_sync(runtime.stop(), timeout=5)
         else:
             loop.run_until_complete(runtime.stop())
     except Exception as e:
@@ -827,11 +890,13 @@ def _load_lsp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
-        
+        runtime, all_tools = _get_shared_runtime(config)
+
         for tool in all_tools:
             name = tool.__name__
             if name.startswith("lsp_"):
+                # read rules judge relative paths from here
+                tool.read_root = lambda: os.path.abspath(runtime.config.workspace)
                 tools[name] = tool
         
         logger.debug(f"Loaded {len(tools)} LSP tools")
@@ -890,6 +955,7 @@ def get_interactive_tools(
     # Load basic tools (always available, no runtime needed)
     if config.enable_basic and not (disable and "basic" in disable):
         basic_tools = _load_basic_tools()
+        _bind_basic_tools(basic_tools, config.workspace)
         all_tools.update(basic_tools)
     
     # Load the human-in-the-loop clarify tool (gated on an interactive channel;
@@ -904,7 +970,13 @@ def get_interactive_tools(
         all_tools.update(search_tools)
     
     # Load targeted/fuzzy edit tools (no runtime needed)
-    if config.enable_edit and not (disable and "edit" in disable):
+    # Only when the edit tools were actually requested: loading them also
+    # issues the auto-mode standing approval for edit_file/apply_patch.
+    if (
+        config.enable_edit
+        and not (disable and "edit" in disable)
+        and tool_names & set(TOOL_GROUPS["edit"])
+    ):
         edit_tools = _load_edit_tools(config)
         all_tools.update(edit_tools)
     

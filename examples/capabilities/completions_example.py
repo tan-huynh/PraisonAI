@@ -14,7 +14,7 @@ result = chat_completion(
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "What is 2 + 2? Answer in one word."}
     ],
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     max_tokens=10
 )
 print(f"Response: {result.content}")
@@ -25,7 +25,7 @@ print(f"Usage: {result.usage}")
 print("\n=== Text Completion ===")
 result = text_completion(
     prompt="The capital of France is",
-    model="gpt-3.5-turbo-instruct",
+    model="gpt-5.6-terra",
     max_tokens=10
 )
 print(f"Response: {result.content}")

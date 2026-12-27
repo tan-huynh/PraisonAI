@@ -5,8 +5,6 @@ transparent fall-back, and an end-to-end loopback round-trip against the
 stdlib HTTP runtime server using a stubbed warm agent.
 """
 
-import pytest
-
 import os
 import threading
 import time
@@ -175,7 +173,7 @@ def test_run_skips_warm_runtime_when_auto_save_enabled(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
@@ -203,7 +201,7 @@ def test_run_attaches_warm_runtime_when_no_save(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
@@ -236,7 +234,7 @@ def test_run_skips_warm_runtime_when_thinking_budget_set(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
@@ -250,6 +248,7 @@ def test_run_skips_warm_runtime_when_thinking_budget_set(monkeypatch):
     assert attach_calls == []
 
 
+@pytest.mark.allow_sleep
 def test_server_roundtrip(monkeypatch):
     """Boot the real stdlib server with a stubbed agent and round-trip a prompt."""
     from praisonai.runtime import server as server_mod
@@ -430,6 +429,31 @@ def test_warm_runtime_publishes_session_events():
     assert done["result"] == "echo: hello"
 
 
+def _record_subscriptions(monkeypatch, server_mod):
+    """Return a dict of session id -> threading.Event set when a client subscribes.
+
+    The attach tests used a fixed sleep before starting the run; when the SSE
+    subscription took longer, ``run.start`` was published to nobody and the
+    test failed intermittently (seen on main and in CI).
+    """
+    seen = {}
+    real = server_mod.SessionEventHub.subscribe
+
+    def subscribe(self, session_id):
+        q = real(self, session_id)
+        seen.setdefault(session_id, threading.Event()).set()
+        return q
+
+    monkeypatch.setattr(server_mod.SessionEventHub, "subscribe", subscribe)
+    return seen
+
+
+def _wait_subscribed(seen, session_id, timeout=5.0):
+    event = seen.setdefault(session_id, threading.Event())
+    assert event.wait(timeout), f"attach client never subscribed to {session_id!r}"
+
+
+@pytest.mark.allow_sleep
 def test_attach_streams_live_session_events(monkeypatch):
     """End-to-end: a run with session_id is observable via client.attach()."""
     from praisonai.runtime import server as server_mod
@@ -446,6 +470,7 @@ def test_attach_streams_live_session_events(monkeypatch):
     import praisonaiagents
 
     monkeypatch.setattr(praisonaiagents, "Agent", _SlowAgent, raising=False)
+    subscribed = _record_subscriptions(monkeypatch, server_mod)
 
     t = threading.Thread(
         target=server_mod.serve_runtime,
@@ -474,7 +499,7 @@ def test_attach_streams_live_session_events(monkeypatch):
 
         watcher = threading.Thread(target=_collect, daemon=True)
         watcher.start()
-        time.sleep(0.1)  # let the SSE stream connect
+        _wait_subscribed(subscribed, "sess-live")
 
         result = client.run("ping", session_id="sess-live")
         assert result == "done: ping"
@@ -487,6 +512,7 @@ def test_attach_streams_live_session_events(monkeypatch):
         RuntimeDescriptor.remove()
 
 
+@pytest.mark.allow_sleep
 def test_attach_session_id_with_reserved_chars_round_trips(monkeypatch):
     """A session id with path/query-reserved chars must encode and route back.
 
@@ -507,6 +533,7 @@ def test_attach_session_id_with_reserved_chars_round_trips(monkeypatch):
     import praisonaiagents
 
     monkeypatch.setattr(praisonaiagents, "Agent", _SlowAgent, raising=False)
+    subscribed = _record_subscriptions(monkeypatch, server_mod)
 
     t = threading.Thread(
         target=server_mod.serve_runtime,
@@ -536,7 +563,7 @@ def test_attach_session_id_with_reserved_chars_round_trips(monkeypatch):
 
         watcher = threading.Thread(target=_collect, daemon=True)
         watcher.start()
-        time.sleep(0.1)
+        _wait_subscribed(subscribed, session)
 
         result = client.run("ping", session_id=session)
         assert result == "done: ping"

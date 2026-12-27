@@ -1,6 +1,6 @@
 """PraisonAIUI — Default App (Dashboard with Agents + Feature Explorer).
 
-Loaded by ``praisonai claw`` → ``aiui run app.py``.
+Loaded by ``praisonai dashboard`` → ``aiui run app.py``.
 All built-in sidebar pages are enabled by default.
 
 Agents: Researcher, Writer, Coder
@@ -10,7 +10,7 @@ Custom page: Feature Explorer
 import os
 
 import praisonaiui as aiui
-from praisonai_bot.integration.host_app import configure_host, create_host_app
+from praisonai_bot.integration.host_app import DASHBOARD_PAGES, configure_host, create_host_app
 
 # ── Agent definitions ───────────────────────────────────────
 AGENTS = [
@@ -22,7 +22,7 @@ AGENTS = [
             "You are a research assistant. Provide well-structured answers "
             "with key facts. Keep responses concise but informative."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "🔬",
     },
     {
@@ -33,7 +33,7 @@ AGENTS = [
             "You are a creative writer. Write engaging content in a clear, "
             "professional style. Keep responses focused and well-organized."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "✍️",
     },
     {
@@ -45,7 +45,7 @@ AGENTS = [
             "code with explanations. Support Python, JavaScript, and "
             "other popular languages."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "💻",
     },
 ]
@@ -61,26 +61,22 @@ def _build_praison_agents():
 
 
 configure_host(
-    pages=[
-        "chat",
-        "channels",
-        "agents",
-        "skills",
-        "memory",
-        "knowledge",
-        "cron",
-        "guardrails",
-        "sessions",
-        "usage",
-        "kanban",        # ADD
-        "jobs-board",    # ADD
-        "config",
-        "logs",
-        "debug",
-    ],
+    pages=DASHBOARD_PAGES,
     agents=_build_praison_agents(),
     modules=["jobs"],
+    # Chat + Canvas: tables and code the agents write open beside the chat.
+    # (`aiui run` alone opens the plain Chat layout.)
+    layout="chat-canvas",
 )
+
+
+# The greeting in the new-chat hero (aiui >= 0.3.170 shows it in every layout).
+@aiui.welcome
+async def _welcome():
+    await aiui.say(
+        "🦅 Welcome to PraisonAI! Ask anything; the tables and code "
+        "your agents write open in the canvas."
+    )
 
 
 # ── Custom page: Feature Explorer ───────────────────────────

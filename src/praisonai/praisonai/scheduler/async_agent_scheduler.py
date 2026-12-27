@@ -11,10 +11,12 @@ from datetime import datetime
 from typing import Optional, Dict, Any, Callable, Union
 from abc import ABC, abstractmethod
 
-from .shared import ScheduleParser, ScheduleTicker, backoff_delay, safe_call, safe_call_async
+from .shared import (  # noqa: F401 - backoff_delay stays importable here
+    ScheduleParser, ScheduleTicker, backoff_delay, safe_call, safe_call_async,
+)
 from ._base_scheduler import (
     _BaseAgentScheduler,
-    _compute_run_cost,
+    _BlueprintCost,
     build_from_blueprint,
     build_from_recipe,
     build_from_yaml,
@@ -34,10 +36,7 @@ class AsyncRecipeExecutorAgent:
     async def astart(self, task: str) -> Any:
         from praisonai.recipe.bridge import execute_resolved_recipe
         # Run recipe execution in thread to avoid blocking async loop
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, lambda: execute_resolved_recipe(self.resolved)
-        )
+        return await asyncio.to_thread(execute_resolved_recipe, self.resolved)
 
     def start(self, task: str) -> Any:
         from praisonai.recipe.bridge import execute_resolved_recipe
@@ -45,22 +44,23 @@ class AsyncRecipeExecutorAgent:
         return execute_resolved_recipe(self.resolved)
 
 
-class AsyncBlueprintAgent:
+class AsyncBlueprintAgent(_BlueprintCost):
     """Async twin of ``BlueprintAgent`` — dispatches without blocking the loop."""
 
     def __init__(self, prompt_text: str, blueprint_name: str):
+        super().__init__()
         self.prompt_text = prompt_text
         self.name = f"Blueprint:{blueprint_name}"
 
     async def astart(self, task: str) -> Any:
         from praisonaiagents import Agent
-        agent = Agent(instructions=self.prompt_text)
+        agent = self._watch(Agent(instructions=self.prompt_text))
         return await adispatch_agent(agent, self.prompt_text)
 
     def start(self, task: str) -> Any:
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
-        agent = Agent(instructions=self.prompt_text)
+        agent = self._watch(Agent(instructions=self.prompt_text))
         return run_sync(adispatch_agent(agent, self.prompt_text))
 
 
@@ -167,6 +167,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
         if self.deliver:
             self._build_delivery()
         self._total_cost = 0.0
+        self._run_cost()  # What the agent spent earlier is not this scheduler's
         
         self.is_running = False
         self._task: Optional[asyncio.Task] = None
@@ -270,7 +271,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
 
             # Start background task
             self._task = asyncio.create_task(
-                self._run_schedule(ticker, max_retries)
+                self._run_schedule(ticker, max_retries, wait_for_interval=run_immediately)
             )
             
             logger.info("Async agent scheduler started successfully")
@@ -387,27 +388,28 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
     # surfaces return the same dict shape (incl. runtime_seconds /
     # cost_per_execution) and read the delivery counters under the delivery lock.
     
-    async def _run_schedule(self, ticker: "ScheduleTicker", max_retries: int):
+    async def _run_schedule(
+        self, ticker: "ScheduleTicker", max_retries: int, *, wait_for_interval: bool = False
+    ):
         """Internal method to run scheduled agent executions.
 
         For a wall-clock cron schedule this sleeps until the next real
         occurrence (running once immediately if a slot was already missed
-        during downtime); for a plain interval it sleeps the fixed interval —
-        preserving the previous behaviour.
+        during downtime). A plain schedule waits the fixed interval after each
+        execution, including one performed by start().
         """
         try:
             self._ensure_async_primitives()
             while not self._stop_event.is_set():
-                # For cron, sleep until the next wall-clock slot *before*
-                # running (unless a missed slot is already due → catch up once).
-                if ticker.is_cron and not ticker.is_due():
+                should_wait = not ticker.is_due() if ticker.is_cron else wait_for_interval
+                if should_wait:
                     delay = ticker.seconds_until_next()
-                    logger.info(f"Next execution in {delay:.0f} seconds (cron)")
+                    logger.info(f"Next execution in {delay:.0f} seconds")
                     try:
                         await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
                         break  # Stop event was set
                     except asyncio.TimeoutError:
-                        pass  # Slot reached
+                        pass  # Schedule reached
                     if self._stop_event.is_set():
                         break
 
@@ -421,19 +423,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 self._last_run_at = ticker.last_run_at
 
                 await self._execute_with_retry(max_retries)
-
-                if ticker.is_cron:
-                    # Loop back: the top of the loop computes the next slot.
-                    continue
-
-                # Interval schedule: wait the fixed interval then run again.
-                interval = ticker.seconds_until_next()
-                logger.info(f"Next execution in {interval:.0f} seconds ({interval/3600:.1f} hours)")
-                try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-                    break  # Stop event was set
-                except asyncio.TimeoutError:
-                    continue  # Timeout reached, continue with next execution
+                wait_for_interval = True
         finally:
             self.is_running = False
     
@@ -456,25 +446,23 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             self._execution_count += 1
 
         last_exc: Optional[Exception] = None
+        attempts_made = 0
         for attempt in range(max_retries):
+            turns = ()
             try:
                 logger.info(f"Async attempt {attempt + 1}/{max_retries}")
                 
                 # Execute with timeout if specified
-                if self.timeout:
+                with self._attempt() as turns:
                     result = await asyncio.wait_for(
-                        self._executor.execute(self.task), 
-                        timeout=self.timeout
+                        self._executor.execute(self.task),
+                        timeout=self.timeout or None
                     )
-                else:
-                    result = await self._executor.execute(self.task)
                 
                 logger.info(f"Async agent execution successful on attempt {attempt + 1}")
                 logger.info(f"Result: {result}")
                 
-                # Compute real cost from the agent response's token usage.
-                # Falls back to $0 (not a fake constant) when no usage metadata.
-                run_cost, in_tok, out_tok, model = _compute_run_cost(result)
+                run_cost, in_tok, out_tok, model = self._run_cost(result)
                 async with self._stats_lock:
                     self._success_count += 1
                     self._total_cost += run_cost
@@ -509,31 +497,27 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 await asyncio.to_thread(self._update_state_if_daemon)
                 return
                 
-            except asyncio.TimeoutError as e:
-                last_exc = e
-                logger.error(f"Async execution timeout on attempt {attempt + 1}: {e}")
-                if attempt < max_retries - 1:
-                    wait_time = backoff_delay(attempt)
-                    logger.info(f"Waiting {wait_time}s before async retry after timeout...")
-                    if await self._sleep_or_stop(wait_time):
-                        return
             except Exception as e:
                 last_exc = e
-                logger.error(f"Async agent execution failed on attempt {attempt + 1}: {e}")
-                
-                if attempt < max_retries - 1:
-                    wait_time = backoff_delay(attempt)
-                    logger.info(f"Waiting {wait_time}s before async retry...")
-                    if await self._sleep_or_stop(wait_time):
-                        return
+                # A timeout has no text of its own, so the log line has to name it.
+                what = "execution timeout" if isinstance(e, asyncio.TimeoutError) else "agent execution failed"
+                logger.error(f"Async {what} on attempt {attempt + 1}: {e}")
+                attempts_made = attempt + 1
+                wait_time = self._retry_delay(attempt, max_retries, e, turns)
+                if wait_time is None:
+                    break
+                logger.info(f"Waiting {wait_time}s before async retry...")
+                if await self._sleep_or_stop(wait_time):
+                    return
         
         async with self._stats_lock:
             self._failure_count += 1
-        logger.error(f"Async agent execution failed after {max_retries} attempts")
+            self._total_cost += self._run_cost()[0]  # Failed calls are billed too
+        logger.error(f"Async agent execution failed after {attempts_made} attempts")
         safe_call(
             self.on_failure,
             last_exc if last_exc is not None
-            else RuntimeError(f"Failed after {max_retries} attempts")
+            else RuntimeError(f"Failed after {attempts_made} attempts")
         )
         await asyncio.to_thread(self._update_state_if_daemon)
 
@@ -564,6 +548,9 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             Agent execution result
         """
         logger.info("Executing agent once (async)")
+        if self._budget_exceeded():
+            logger.warning(f"Budget limit reached: ${self._total_cost:.4f} >= ${self.max_cost}; skipping run")
+            return None
         try:
             result = await self._executor.execute(self.task)
             logger.info(f"One-time async execution successful: {result}")

@@ -159,11 +159,14 @@ def test_subagent_stop_fires_when_a_subagent_completes(fresh_default_registry):
             return "done: " + prompt
 
     spawn = _subagent_tool(lambda **kw: _Agent())
-    result = spawn(task="summarise the log", agent_name="helper")
+    result = spawn(task="summarise the log", agent_name="helper", session_id="explicit-session")
     assert result["success"] is True
 
     assert len(seen) == 1, "SUBAGENT_STOP hook never fired when the subagent finished"
     assert seen[0].agent_name == "helper"
+    assert seen[0].session_id == "explicit-session"
+    assert seen[0].job_id is None
+    assert "job_id" not in seen[0].to_dict()
     assert seen[0].task == "summarise the log"
     assert seen[0].success is True
     assert seen[0].event_name == HookEvent.SUBAGENT_STOP.value
@@ -192,7 +195,15 @@ def test_subagent_stop_fires_when_a_subagent_fails(fresh_default_registry):
     assert "subagent exploded" in (seen[0].error or "")
 
 
-def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry):
+def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry, monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.background import job_manager
+
+    manager = job_manager.BackgroundJobManager()
+    monkeypatch.setattr(job_manager, "get_job_manager", lambda: manager)
+
     seen = []
     fresh_default_registry.register_function(
         event=HookEvent.SUBAGENT_STOP,
@@ -207,11 +218,21 @@ def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry):
             return "bg done"
 
     spawn = _subagent_tool(lambda **kw: _Agent())
-    handle = spawn(task="background work", background=True)
-    collect = spawn._subagent_result
-    collect(handle["job_id"], wait=True)
+    parent = SimpleNamespace(session_id=lambda: "parent-session")
+    try:
+        token = _active_turn_cancel.set((parent, None))
+        try:
+            handle = spawn(task="background work", background=True)
+        finally:
+            _active_turn_cancel.reset(token)
+        spawn._subagent_result(handle["job_id"], wait=True)
+    finally:
+        manager.shutdown()
 
     assert len(seen) == 1, "SUBAGENT_STOP never fired for a background subagent"
+    assert seen[0].session_id == "parent-session"
+    assert seen[0].job_id == handle["job_id"]
+    assert seen[0].to_dict()["job_id"] == handle["job_id"]
     assert seen[0].task == "background work"
     assert seen[0].success is True
 
@@ -256,32 +277,63 @@ KNOWN_DEAD_OUT_OF_SCOPE = {
 }
 
 
+def _product_event_references(root):
+    """Index references once across the same non-test Python source scope."""
+    import os
+    from pathlib import Path
+    import re
+
+    references = set()
+    pattern = re.compile(r"(?:HookEvent|PluginHook)\.([A-Za-z_][A-Za-z_0-9]*)")
+    for directory, folders, files in os.walk(root):
+        folders[:] = [name for name in folders if name != "tests"]
+        for name in files:
+            path = Path(directory) / name
+            if path.suffix != ".py" or "hooks/types.py" in path.as_posix():
+                continue
+            references.update(pattern.findall(path.read_text(encoding="utf-8", errors="replace")))
+    return references
+
+
+def test_reference_scan_reads_product_files_once(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    product = tmp_path / "src" / "module.py"
+    product.parent.mkdir()
+    product.write_text("HookEvent.BEFORE_TOOL\nPluginHook.ON_INIT\n", encoding="utf-8")
+    excluded = tmp_path / "tests" / "test_fake.py"
+    excluded.parent.mkdir()
+    excluded.write_text("HookEvent.TEST_ONLY\n", encoding="utf-8")
+    definitions = tmp_path / "src" / "hooks" / "types.py"
+    definitions.parent.mkdir()
+    definitions.write_text("HookEvent.DEFINITION_ONLY\n", encoding="utf-8")
+    reads = []
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert _product_event_references(tmp_path) == {"BEFORE_TOOL", "ON_INIT"}
+    assert reads == [product]
+
+
 def test_no_new_hook_event_is_declared_without_an_emission_site():
     """Every canonical HookEvent must be referenced by non-test product code."""
-    import subprocess
     from pathlib import Path
 
     # tests/unit/hooks/<file> -> repo root
     root = Path(__file__).resolve().parents[5]
 
-    def _refs(name):
-        hits = []
-        for prefix in ("HookEvent.", "PluginHook."):
-            hits += subprocess.run(
-                ["grep", "-rn", "--include=*.py", f"{prefix}{name}", str(root)],
-                capture_output=True, text=True,
-            ).stdout.splitlines()
-        return [
-            h for h in hits
-            if "/tests/" not in h and "hooks/types.py" not in h
-        ]
+    references = _product_event_references(root)
 
     # Control probe (must be non-zero): a known-live event.
-    assert _refs("BEFORE_TOOL"), "control probe failed - the grep found nothing for a live event"
+    assert "BEFORE_TOOL" in references, "control probe failed - no reference to a live event"
     # Control probe (must be zero): a name that does not exist.
-    assert not _refs("DEFINITELY_NOT_AN_EVENT"), "control probe failed - grep matched a bogus name"
+    assert "DEFINITELY_NOT_AN_EVENT" not in references, "control probe matched a bogus name"
 
-    dead = sorted(m.name for m in HookEvent if not _refs(m.name))
+    dead = sorted(m.name for m in HookEvent if m.name not in references)
     unexpected = sorted(set(dead) - KNOWN_DEAD_OUT_OF_SCOPE)
     assert unexpected == [], (
         "HookEvent members declared with no emission site (registering on one "

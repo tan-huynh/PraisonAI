@@ -19,10 +19,20 @@
  *   named provider.
  */
 
-import OpenAI from 'openai';
+import { notYetHonoured } from '../utils/parity-notice';
+import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
-import { buildOpenAIClientOptions, getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
+import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
+import { refusesN } from './openai-settings';
+import { checkModelRequest } from '../model-harness/guard';
+import { cancelledOr, spokenText, untilFinished } from './answer-outcome';
+import type { LoopMessage, LoopToolCall, ModelReply, ModelRequest } from '../agent/loop/types';
+import { OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
+import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
+import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 
 // ============================================================================
 // Events (Python parity: `events: List[Any]` -> litellm callbacks)
@@ -113,61 +123,15 @@ export interface LLMFailoverManager {
   markHealthy?(provider: string, latency?: number): void;
 }
 
-/** Python parity: `LLM.classify_error_kind`. */
-export type LLMErrorKind =
-  | 'auth_permanent'
-  | 'auth'
-  | 'billing'
-  | 'rate_limit'
-  | 'model_not_found'
-  | 'context_overflow'
-  | 'format_error'
-  | 'overloaded'
-  | 'connection_error'
-  | 'unknown';
+import { classifyLLMError, type LLMErrorKind } from './model-error';
+export { classifyLLMError };
+export type { LLMErrorKind };
 
 export interface LLMFailoverDecision {
   action: 'retry' | 'rotate_profile' | 'surface_error';
   reason: LLMErrorKind;
   backoffMs: number;
   isRetryable: boolean;
-}
-
-/** Map a provider/network error onto Python's error kinds. */
-export function classifyLLMError(error: unknown): LLMErrorKind {
-  const err = error as { status?: number; code?: string; message?: string; name?: string } | undefined;
-  const status = typeof err?.status === 'number' ? err.status : undefined;
-  const code = err?.code ?? '';
-  const msg = String(err?.message ?? error ?? '').toLowerCase();
-
-  if (
-    ['invalid api key', 'api key not found', 'invalid_api_key', 'incorrect api key', 'authentication_error',
-      'token has been revoked', 'oauth session expired', 'could not be refreshed'].some(s => msg.includes(s))
-  ) {
-    return 'auth_permanent';
-  }
-  if (status === 401 || status === 403 || ['unauthorized', 'api key', 'authentication failed'].some(s => msg.includes(s))) {
-    return 'auth';
-  }
-  if (
-    status === 402 ||
-    ['insufficient quota', 'quota exceeded', 'billing', 'payment required', 'subscription required', 'plan limit'].some(s => msg.includes(s))
-  ) {
-    return 'billing';
-  }
-  if (status === 429 || /rate.?limit|too many requests/.test(msg)) return 'rate_limit';
-  if (status === 404 || /model.*not found|does not exist|not_found_error/.test(msg)) return 'model_not_found';
-  if (/context.?length|context window|maximum context|too many tokens|prompt is too long/.test(msg)) return 'context_overflow';
-  if (status === 400 || status === 422) return 'format_error';
-  if ((status !== undefined && status >= 500) || /overloaded|service unavailable|server error/.test(msg)) return 'overloaded';
-  if (
-    err?.name === 'APIConnectionError' || err?.name === 'APIConnectionTimeoutError' ||
-    /^E(CONN|NOTFOUND|AI_AGAIN|PIPE|HOSTUNREACH|TIMEDOUT)/.test(code) ||
-    /network|fetch failed|connection|timed? ?out/.test(msg)
-  ) {
-    return 'connection_error';
-  }
-  return 'unknown';
 }
 
 // ============================================================================
@@ -239,6 +203,13 @@ export interface LLMConfig {
   maxTokens?: number;
   apiKey?: string;
   baseURL?: string;
+  /**
+   * `'responses'` sends OpenAI's requests to its Responses API, where GPT-6 Sol
+   * and Luna can reason while they use tools; `'chat'` keeps to Chat Completions.
+   * Unset: Chat Completions, except for the models that take tools only through
+   * the Responses API (GPT-6 Astra, and GPT-6.1 and later) on OpenAI's own server.
+   */
+  api?: OpenAIApi;
   /** Python parity: timeout (Optional[int], default None). Seconds; applied to the client and every request. */
   timeout?: number;
   /** Python parity: top_p (Optional[float], default None). Sent as `top_p`. */
@@ -305,9 +276,17 @@ export interface LLMConfig {
    */
   failoverManager?: LLMFailoverManager;
   /**
+   * Python parity: fallback_models (Optional[List[str]], default None). Models an
+   * Agent asks in turn when `model` is overloaded, out of reach or gone, after
+   * the usual retries. Each turn starts with `model` again. A model of another
+   * provider takes its key from the environment.
+   */
+  fallbackModels?: string[];
+  /**
    * Python parity: auth (Optional[str], default None). Credentials resolved
    * through {@link resolveAuth}: `{ apiKey, baseURL, headers }`, a function
    * returning that, or a name registered with {@link registerAuthProvider}.
+   * `OPENAI_API_KEY` is never used in place of an `apiKey` that it leaves out.
    */
   auth?: LLMAuthSource;
   /** Python parity: max_iter (Optional[int], default None -> 20). Tool-calling loop budget for {@link BaseLLM.generateWithTools}. */
@@ -380,9 +359,6 @@ export interface LLMRequestOptions {
   headers?: Record<string, string>;
 }
 
-/** Python parity: the sentinel used when tool-call arguments cannot be parsed. */
-const TOOL_ARGUMENTS_PARSE_FAILED = Symbol('TOOL_ARGUMENTS_PARSE_FAILED');
-
 type CacheableMessage = { role: string; content?: unknown; [k: string]: unknown };
 
 function normaliseProfile(profile: LLMFailoverProfile | string | null | undefined): LLMFailoverProfile | null {
@@ -402,24 +378,27 @@ function profileKey(profile: LLMFailoverProfile | null): string {
  * `apiVersion`, Ollama, vLLM, OpenRouter, LiteLLM proxies, ...).
  *
  * @example
- * const llm = new BaseLLM({ model: 'gpt-4o-mini', topP: 0.9, seed: 7, stopPhrases: ['END'] });
+ * const llm = new BaseLLM({ model: 'gpt-6-luna', topP: 0.9, seed: 7, stopPhrases: ['END'] });
  * const { text } = await llm.generate('Say hi');
  */
 export class BaseLLM implements LLM {
-  config: LLMConfig;
-  private client: OpenAI | null = null;
-  private profileClients = new Map<string, OpenAI>();
+  config!: LLMConfig;
+  private client!: OpenAI | null;
+  private chatClients = new Map<string, ChatClient>();
   private listeners: LLMEventListener[];
-  private resolvedAuth: LLMAuth | null = null;
-  private initialProfile: LLMFailoverProfile | null | undefined = undefined;
+  private resolvedAuth!: LLMAuth | null;
+  private initialProfile!: LLMFailoverProfile | null | undefined;
 
   constructor(config: LLMConfig) {
-    this.config = {
-      ...config,
-      events: config.events ?? [],
-    };
+    setHidden(this, {
+      config: { ...config, events: config.events ?? [] },
+      client: null,
+      resolvedAuth: null,
+      initialProfile: undefined,
+    });
     this.listeners = [...(this.config.events ?? [])];
     this.validateAnthropicOnlyOptions(config);
+    if (config.fallbackModels?.length) notYetHonoured('LLM', 'fallbackModels', 'Only an Agent changes to another model.');
   }
 
   /**
@@ -506,23 +485,25 @@ export class BaseLLM implements LLM {
    * given, a failover profile's overrides.
    */
   buildClientOptions(profile?: LLMFailoverProfile | null): Record<string, unknown> {
+    const apiKey = profile?.apiKey ?? this.resolvedAuth?.apiKey ?? this.config.apiKey;
+    const baseURL = profile?.baseURL || this.resolvedAuth?.baseURL || this.config.baseURL;
     const options: Record<string, unknown> = {
-      apiKey: this.config.apiKey ?? getEnv('OPENAI_API_KEY'),
+      // `auth` says who pays, so OPENAI_API_KEY never takes the place of a key it does not give.
+      apiKey: this.config.auth === undefined ? resolveOpenAIApiKey(apiKey, baseURL || undefined) : apiKey ?? 'not-needed',
     };
-    if (this.config.baseURL) options.baseURL = this.config.baseURL;
+    if (baseURL) options.baseURL = baseURL;
+    if (this.config.api) options.api = this.config.api;
     if (this.config.timeout !== undefined) options.timeout = this.config.timeout * 1000;
     if (this.config.apiVersion !== undefined) {
       options.defaultQuery = { 'api-version': this.config.apiVersion };
     }
     const headers: Record<string, string> = {};
-    if (this.resolvedAuth) {
-      if (this.resolvedAuth.apiKey !== undefined) options.apiKey = this.resolvedAuth.apiKey;
-      if (this.resolvedAuth.baseURL) options.baseURL = this.resolvedAuth.baseURL;
+    // A profile with a server and a key of its own gets nothing from `auth`.
+    const home = this.resolvedAuth?.baseURL || this.config.baseURL;
+    if (this.resolvedAuth && !(profile?.apiKey && profile.baseURL && profile.baseURL !== home)) {
       Object.assign(headers, this.resolvedAuth.headers ?? {});
     }
     if (profile) {
-      if (profile.apiKey !== undefined) options.apiKey = profile.apiKey;
-      if (profile.baseURL) options.baseURL = profile.baseURL;
       Object.assign(headers, profile.headers ?? {});
     }
     if (Object.keys(headers).length > 0) options.defaultHeaders = headers;
@@ -542,27 +523,37 @@ export class BaseLLM implements LLM {
   /** Resolve `config.auth` once (Python caches subscription credentials too). */
   private async ensureAuth(): Promise<void> {
     if (this.config.auth === undefined || this.resolvedAuth) return;
-    this.resolvedAuth = await resolveAuth(this.config.auth);
+    const auth = await resolveAuth(this.config.auth);
+    if (!auth.apiKey && !auth.baseURL && !auth.headers && !this.config.apiKey) {
+      throw new Error('LLM option "auth" gave no apiKey, headers or baseURL. The request was not sent: OPENAI_API_KEY does not take their place.');
+    }
+    this.resolvedAuth = auth;
   }
 
-  /** The lazily constructed OpenAI-compatible client (default credentials). */
+  /**
+   * A client of the `openai` package with this LLM's credentials, for the
+   * package's other features. Once you have asked for it, or when a subclass
+   * returns its own, chat requests go through it too.
+   */
   async getClient(): Promise<OpenAI> {
     await this.ensureAuth();
-    if (!this.client) {
-      this.client = new OpenAI(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]);
-    }
+    if (this.client) return this.client;
+    const { default: Client } = await import('openai');
+    if (this.client) return this.client;
+    this.client = new Client(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]);
+    if (this.config.api) (this.client as ChatClient).api = this.config.api;
     return this.client;
   }
 
-  /** A client for a failover profile, cached per profile. */
-  private async getClientFor(profile: LLMFailoverProfile | null): Promise<OpenAI> {
-    if (!profile) return this.getClient();
+  /** The client that sends chat requests, kept for each failover profile. */
+  private async getClientFor(profile: LLMFailoverProfile | null): Promise<ChatClient> {
+    if (!profile && (this.client || this.getClient !== BaseLLM.prototype.getClient)) return this.getClient();
     await this.ensureAuth();
     const key = profileKey(profile);
-    let client = this.profileClients.get(key);
+    let client = this.chatClients.get(key);
     if (!client) {
-      client = new OpenAI(this.buildClientOptions(profile) as ConstructorParameters<typeof OpenAI>[0]);
-      this.profileClients.set(key, client);
+      client = new OpenAIFetchClient(this.buildClientOptions(profile));
+      this.chatClients.set(key, client);
     }
     return client;
   }
@@ -669,19 +660,88 @@ export class BaseLLM implements LLM {
   }
 
   /**
+   * Apply model-specific compatibility params (`max_tokens` vs
+   * `max_completion_tokens`, Luna `reasoning_effort: 'none'`, and stripping
+   * unsupported sampling/penalty params on reasoning models) for `model`.
+   * Re-evaluated per-attempt in {@link completion} so failover to another
+   * model never leaks reasoning-only fields or loses config sampling params.
+   */
+  private applyModelCompatParams(body: Record<string, unknown>, model: string): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...body, model };
+    if (out.temperature === undefined && this.config.temperature !== undefined) {
+      out.temperature = this.config.temperature;
+    }
+    if (out.top_p === undefined && this.config.topP !== undefined) {
+      out.top_p = this.config.topP;
+    }
+    if (out.presence_penalty === undefined && this.config.presencePenalty !== undefined) {
+      out.presence_penalty = this.config.presencePenalty;
+    }
+    if (out.frequency_penalty === undefined && this.config.frequencyPenalty !== undefined) {
+      out.frequency_penalty = this.config.frequencyPenalty;
+    }
+    if (out.logit_bias === undefined && this.config.logitBias !== undefined) {
+      out.logit_bias = this.config.logitBias;
+    }
+
+    const tokenLimit =
+      (out.max_completion_tokens as number | undefined) ??
+      (out.max_tokens as number | undefined) ??
+      this.config.maxTokens;
+    delete out.max_tokens;
+    delete out.max_completion_tokens;
+    Object.assign(out, openaiTokenLimitParam(model, tokenLimit));
+
+    delete out.reasoning_effort;
+    const isReasoningModel = 'max_completion_tokens' in openaiTokenLimitParam(model, 1);
+    const hasTools = Array.isArray(out.tools) && out.tools.length > 0;
+    const hasExplicitSampling =
+      out.temperature !== undefined ||
+      out.top_p !== undefined ||
+      out.logprobs !== undefined ||
+      out.top_logprobs !== undefined;
+    const lunaSampling = openaiSamplingParams(
+      model,
+      out.temperature as number | undefined,
+      hasTools && this.config.api !== 'responses',
+      hasExplicitSampling,
+      this.config.baseURL
+    );
+    if (lunaSampling.reasoning_effort) {
+      out.reasoning_effort = lunaSampling.reasoning_effort;
+    }
+    if (isReasoningModel) {
+      delete out.presence_penalty;
+      delete out.frequency_penalty;
+      delete out.logit_bias;
+      delete out.stop;
+      if (refusesN(model)) delete out.n;
+      if ((lunaSampling.reasoning_effort as string | undefined) !== 'none') {
+        delete out.temperature;
+        delete out.top_p;
+      }
+    }
+    return out;
+  }
+
+  /**
    * The Chat Completions request body for `messages`, carrying every
    * request-shaped config field under its wire name. Only fields that were
    * set are included so provider defaults stay in force. `tools` are the
    * function tools to offer; Anthropic server tools (`web_fetch`, `memory`)
    * are appended when configured, as Python does.
    */
-  buildRequestParams(messages: ChatCompletionMessageParam[], tools?: unknown[]): Record<string, unknown> {
+  buildRequestParams(
+    messages: ChatCompletionMessageParam[],
+    tools?: unknown[],
+    modelOverride?: string
+  ): Record<string, unknown> {
     const c = this.config;
+    const model = modelOverride ?? c.model;
     // Snapshot the messages: the tool loop keeps mutating its history array, and a
     // request body that aliases it would change after the request was sent.
-    const body: Record<string, unknown> = { model: c.model, messages: this.applyPromptCaching(messages).slice() };
+    const body: Record<string, unknown> = { model, messages: this.applyPromptCaching(messages).slice() };
     if (c.temperature !== undefined) body.temperature = c.temperature;
-    if (c.maxTokens !== undefined) body.max_tokens = c.maxTokens;
     if (c.topP !== undefined) body.top_p = c.topP;
     if (c.n !== undefined) body.n = c.n;
     if (c.presencePenalty !== undefined) body.presence_penalty = c.presencePenalty;
@@ -708,7 +768,7 @@ export class BaseLLM implements LLM {
     const memory = this.claudeMemoryToolDefinition();
     if (memory) allTools.push(memory);
     if (allTools.length > 0) body.tools = allTools;
-    return body;
+    return this.applyModelCompatParams(body, model);
   }
 
   private buildMessages(prompt: string, options?: LLMGenerateOptions): ChatCompletionMessageParam[] {
@@ -722,7 +782,7 @@ export class BaseLLM implements LLM {
 
   /** Overridable for tests; mirrors Python's `time.sleep(retry_delay)`. */
   protected sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   /** Python parity: `resolve_failover_decision`. `attempt` is 1-based. */
@@ -786,21 +846,23 @@ export class BaseLLM implements LLM {
    * mark the active profile failed, rotate to the next profile and retry
    * (up to `DEFAULT_MAX_RETRIES`), surfacing the error when no alternate
    * profile exists or the error is not retryable. Without a manager the
-   * request is made once (the OpenAI SDK's own transport retries still apply).
+   * request only gets the usual quick retries of `createChat`.
    */
   protected async completion(body: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+    checkModelRequest(String(body.model ?? this.config.model));
     const options = this.buildRequestOptions(signal);
     const manager = this.config.failoverManager;
     let active = this.startingProfile();
     const maxRetries = DEFAULT_MAX_RETRIES;
 
     for (let attempt = 0; ; attempt++) {
-      const request = active?.model ? { ...body, model: active.model } : body;
+      const activeModel = active?.model ?? String(body.model ?? this.config.model);
+      const request = this.applyModelCompatParams(body, activeModel);
       const started = Date.now();
       this.emit({ type: 'llm_start', request, model: String(request.model) });
       try {
         const client = await this.getClientFor(active);
-        const response = await client.chat.completions.create(request as any, options as any);
+        const response = await createChat(client, request as any, { ...options, ...(manager ? { maxRetries: 0 } : {}) } as any);
         this.managerMarkSuccess(active);
         this.emit({ type: 'llm_end', request, response, durationMs: Date.now() - started, model: String(request.model) });
         return response;
@@ -856,7 +918,7 @@ export class BaseLLM implements LLM {
       throw new Error('No response from LLM');
     }
     const response: LLMResponse = {
-      text: message.content ?? '',
+      text: spokenText(message),
       metadata: {
         model: completion.model ?? this.config.model,
         finishReason: choice.finish_reason,
@@ -890,8 +952,12 @@ export class BaseLLM implements LLM {
     const messages = this.buildMessages(prompt, options);
     const body = { ...this.buildRequestParams(messages), stream: true };
     const stream: any = await this.completion(body, options?.signal);
-    for await (const chunk of stream) {
-      const token = chunk?.choices?.[0]?.delta?.content;
+    const chunks = untilFinished(stream as AsyncIterable<any>, (chunk) => {
+      const choice = chunk?.choices?.[0];
+      return { text: spokenText(choice?.delta), finished: choice?.finish_reason };
+    }, options?.signal);
+    for await (const chunk of chunks) {
+      const token = spokenText(chunk?.choices?.[0]?.delta);
       if (token) yield token;
     }
   }
@@ -914,37 +980,28 @@ export class BaseLLM implements LLM {
     }
   }
 
-  private static parseToolArguments(raw: unknown): Record<string, unknown> | typeof TOOL_ARGUMENTS_PARSE_FAILED {
+  /** The arguments of a call, or `null` when they cannot be read. */
+  private static parseToolArguments(raw: unknown): Record<string, unknown> | null {
     if (raw === undefined || raw === null || raw === '') return {};
-    if (typeof raw === 'object') return raw as Record<string, unknown>;
     try {
-      const parsed = JSON.parse(String(raw));
-      return parsed && typeof parsed === 'object' ? parsed : TOOL_ARGUMENTS_PARSE_FAILED;
+      const parsed = typeof raw === 'object' ? raw : JSON.parse(String(raw));
+      return parsed && typeof parsed === 'object' ? parsed : null;
     } catch {
-      return TOOL_ARGUMENTS_PARSE_FAILED;
+      return null;
     }
   }
 
-  /**
-   * Python parity: `_finalise_on_limit`. One extra call with tools disabled
-   * and the wrap-up nudge; falls back to the last text, then to the fixed
-   * fallback message, if that call fails.
-   */
-  private async finaliseOnLimit(messages: ChatCompletionMessageParam[], lastText: string, signal?: AbortSignal): Promise<any> {
-    const wrapUp: ChatCompletionMessageParam = { role: 'user', content: STEP_LIMIT_WRAP_UP_PROMPT };
-    try {
-      const body = this.buildRequestParams([...messages, wrapUp]);
-      delete body.tools;
-      body.tool_choice = 'none';
-      const completion = await this.completion(body, signal);
-      const text = completion?.choices?.[0]?.message?.content;
-      if (typeof text === 'string' && text.trim()) return completion;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      console.warn(`[praisonai] step-limit wrap-up call failed: ${reason}`);
-    }
-    const text = lastText.trim() || STEP_LIMIT_FALLBACK_MESSAGE;
-    return { model: this.config.model, choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }] };
+  /** Preserve reasoning alongside assistant history for compatible providers such as DeepSeek. */
+  private static assistantReasoning(message?: { reasoning_content?: unknown }): { reasoning_content?: string } {
+    const reasoning = message?.reasoning_content;
+    return typeof reasoning === 'string' && reasoning ? { reasoning_content: reasoning } : {};
+  }
+
+  /** A tool call as the loop takes it. Some servers leave out the id, or the `function` around the name. */
+  private static toLoopCall(call: any, position: number): LoopToolCall {
+    if (call.id && call.function) return call;
+    const { name = '', arguments: args = '' } = call.function ?? call;
+    return { ...call, id: call.id ?? `call_${position}`, type: 'function', function: { name, arguments: args } };
   }
 
   /**
@@ -954,108 +1011,127 @@ export class BaseLLM implements LLM {
    * calls or `maxIter` (config `maxIter`, default 20) model calls have
    * returned tool calls - at which point one final tools-disabled call
    * summarises what was done (`stopReason: 'max_steps'`).
+   *
+   * As Python's `LLM`, it lets a model repeat one call: only an Agent has a guard for that.
    */
   async generateWithTools(
     messages: ChatCompletionMessageParam[],
     tools: LLMTool[],
     options?: LLMToolLoopOptions
   ): Promise<LLMToolLoopResult> {
+    const { runLoop } = await import('../agent/loop/run-loop');
+    const { planToolRound, runToolRound } = await import('../agent/features/tool-round');
+    const signal = options?.signal;
     const toolObjects = tools.map(t => (t instanceof FunctionTool ? t : new FunctionTool(t)));
     const byName = new Map(toolObjects.map(t => [t.name, t]));
     const offered = toolObjects.filter(t => t.isAvailable()).map(t => t.toOpenAITool());
-    const maxIter = Math.max(1, options?.maxIter ?? this.config.maxIter ?? DEFAULT_MAX_ITER);
     const memory = this.claudeMemoryBackend();
-    const history: ChatCompletionMessageParam[] = [...messages];
+    const history = [...messages] as LoopMessage[];
     const records: LLMToolCallRecord[] = [];
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     let sawUsage = false;
-    let iteration = 0;
-    let stopReason: LLMToolLoopResult['stopReason'] = 'completed';
-    let finalCompletion: any = null;
+    let iterations = 0;
+    let completion: any;
 
-    const accumulate = (completion: any) => {
+    const ask = async ({ messages: sent, wrapUp }: ModelRequest): Promise<ModelReply> => {
+      const body = this.buildRequestParams(sent as ChatCompletionMessageParam[], wrapUp ? undefined : offered);
+      if (wrapUp) {
+        delete body.tools;
+        // Some servers refuse a tool choice without tools. Python leaves it out as well.
+        delete body.tool_choice;
+      }
+      try {
+        completion = await this.completion(body, signal);
+      } catch (error) {
+        if (!wrapUp || signal?.aborted) throw error;
+        console.warn(`[praisonai] step-limit wrap-up call failed: ${error instanceof Error ? error.message : String(error)}`);
+        completion = undefined;
+        return { text: '' };
+      }
       if (completion?.usage) {
         sawUsage = true;
         usage.promptTokens += completion.usage.prompt_tokens ?? 0;
         usage.completionTokens += completion.usage.completion_tokens ?? 0;
         usage.totalTokens += completion.usage.total_tokens ?? 0;
       }
+      const message = completion?.choices?.[0]?.message;
+      if (!message) {
+        if (!wrapUp) throw new Error('No response from LLM');
+        completion = undefined;
+        return { text: '' };
+      }
+      const calls: any[] = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      return { text: spokenText(message), toolCalls: calls.map((call, i) => BaseLLM.toLoopCall(call, records.length + i)) };
     };
 
-    while (iteration < maxIter) {
-      if (options?.signal?.aborted) throw new Error('Tool loop aborted');
-      const completion = await this.completion(this.buildRequestParams(history, offered), options?.signal);
-      accumulate(completion);
-      const message = completion?.choices?.[0]?.message;
-      if (!message) throw new Error('No response from LLM');
-      const toolCalls: any[] = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-
-      if (toolCalls.length === 0) {
-        finalCompletion = completion;
-        break;
+    const execute = async (name: string, args: Record<string, unknown>, id: string): Promise<unknown> => {
+      if (name === 'memory' && memory) {
+        return memory.execute
+          ? memory.execute(args)
+          : { error: 'claudeMemory is enabled but no backend with execute() was supplied' };
       }
+      const tool = byName.get(name);
+      return tool ? tool.execute(args, { ...options?.toolContext, signal, runId: id }) : { error: `Unknown tool '${name}'` };
+    };
 
-      history.push({
-        role: 'assistant',
-        content: message.content ?? null,
-        tool_calls: toolCalls,
-      } as ChatCompletionMessageParam);
+    const runsAlone = (name: string): boolean => {
+      const tool = byName.get(name);
+      return name === 'memory' || tool?.parallel === false || Boolean(tool?.needsApproval);
+    };
 
-      for (const call of toolCalls) {
-        const id: string = call.id ?? `call_${records.length}`;
-        const name: string = call.function?.name ?? call.name ?? '';
-        const args = BaseLLM.parseToolArguments(call.function?.arguments ?? call.arguments);
-        let content: string;
-        let result: unknown;
-
-        if (args === TOOL_ARGUMENTS_PARSE_FAILED) {
+    const runTools = async (calls: LoopToolCall[]): Promise<LoopMessage[]> => {
+      const said = completion.choices[0].message;
+      Object.assign(history[history.length - 1], { content: said.content ?? null, ...BaseLLM.assistantReasoning(said) });
+      const first = records.length;
+      const answers: LoopMessage[] = [];
+      await runToolRound(calls.length, planToolRound(calls, runsAlone), async (at) => {
+        const { id, function: { name, arguments: json } } = calls[at];
+        const args = BaseLLM.parseToolArguments(json);
+        const answer = (result: unknown) => {
+          records[first + at] = { id, name, arguments: args, result, iteration: iterations };
+          answers[at] = { role: 'tool', tool_call_id: id, content: BaseLLM.toolResultContent(result) };
+        };
+        if (!args) {
           // Never dispatch with {} - the model must re-emit the call.
-          result = { error: `Could not parse arguments for tool '${name}'; re-emit the call with valid JSON arguments.` };
-          content = BaseLLM.toolResultContent(result);
-        } else {
-          this.emit({ type: 'tool_call', toolName: name, toolCallId: id, arguments: args });
-          try {
-            if (name === 'memory' && memory) {
-              result = memory.execute
-                ? await memory.execute(args)
-                : { error: 'claudeMemory is enabled but no backend with execute() was supplied' };
-            } else {
-              const tool = byName.get(name);
-              if (!tool) {
-                result = { error: `Unknown tool '${name}'` };
-              } else {
-                result = await tool.execute(args, { ...options?.toolContext, signal: options?.signal, runId: id });
-              }
-            }
-          } catch (error) {
-            result = { error: error instanceof Error ? error.message : String(error) };
-          }
-          content = BaseLLM.toolResultContent(result);
-          this.emit({ type: 'tool_result', toolName: name, toolCallId: id, arguments: args, result });
+          answer({ error: `Could not parse arguments for tool '${name}'; re-emit the call with valid JSON arguments.` });
+          return undefined;
         }
+        this.emit({ type: 'tool_call', toolName: name, toolCallId: id, arguments: args });
+        return async () => {
+          const result = await execute(name, args, id)
+            .catch((error) => ({ error: error instanceof Error ? error.message : String(error) }));
+          answer(result);
+          this.emit({ type: 'tool_result', toolName: name, toolCallId: id, arguments: args, result });
+        };
+      }, signal);
+      iterations++;
+      return answers;
+    };
 
-        records.push({ id, name, arguments: args === TOOL_ARGUMENTS_PARSE_FAILED ? null : args, result, iteration });
-        history.push({ role: 'tool', tool_call_id: id, content });
-      }
+    const { text, atLimit } = await runLoop({
+      port: { ask },
+      messages: history,
+      tools: offered,
+      maxRounds: Math.max(1, options?.maxIter ?? this.config.maxIter ?? DEFAULT_MAX_ITER),
+      repeats: { stopped: false },
+      signal,
+      runTools,
+    }).catch((error) => { throw cancelledOr(error, signal); });
 
-      if (iteration + 1 >= maxIter) {
-        stopReason = 'max_steps';
-        finalCompletion = await this.finaliseOnLimit(history, message.content ?? '', options?.signal);
-        accumulate(finalCompletion);
-        break;
-      }
-      iteration += 1;
+    let message = completion?.choices[0].message;
+    if (atLimit && !message?.content?.trim()) {
+      message = { role: 'assistant', content: text.trim() || STEP_LIMIT_FALLBACK_MESSAGE };
+      completion = { model: this.config.model, choices: [{ message, finish_reason: 'stop' }] };
     }
-
-    const response = this.toResponse(finalCompletion);
-    const finalMessage = finalCompletion?.choices?.[0]?.message;
-    history.push({ role: 'assistant', content: finalMessage?.content ?? '' });
+    history[history.length - 1] = { role: 'assistant', content: message.content ?? '', ...BaseLLM.assistantReasoning(message) };
+    const stopReason = atLimit ? 'max_steps' : 'completed';
+    const response = this.toResponse(completion);
     return {
       ...response,
       ...(sawUsage ? { usage } : {}),
-      metadata: { ...response.metadata, stopReason, iterations: iteration },
-      messages: history,
-      iterations: iteration,
+      metadata: { ...response.metadata, stopReason, iterations },
+      messages: history as unknown as ChatCompletionMessageParam[],
+      iterations,
       toolCalls: records,
       stopReason,
     };

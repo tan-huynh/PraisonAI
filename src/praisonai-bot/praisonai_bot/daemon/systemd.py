@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
-import sys
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -35,9 +33,12 @@ def _unit_path() -> str:
 
 def _generate_unit(config_path: str) -> str:
     """Generate a systemd unit file for the bot."""
-    python = shutil.which("python3") or shutil.which("python") or sys.executable
-    abs_config = os.path.abspath(config_path)
+    from . import service_config_path, service_python
+    python = service_python().replace("\\", "\\\\")
+    abs_config = service_config_path(config_path)
     working_dir = os.path.dirname(abs_config) or os.getcwd()
+    from . import stop_timeout_seconds
+    stop_timeout = stop_timeout_seconds(abs_config)
 
     return f"""[Unit]
 Description=PraisonAI Bot Service
@@ -46,13 +47,21 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-Type=simple
+# The gateway sends READY=1 once serving and WATCHDOG=1 from its event loop,
+# so systemd gates start on real readiness and restarts a wedged loop (#6123).
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
 WorkingDirectory={working_dir}
-ExecStart={python} -m praisonai_bot gateway start --config {abs_config}
+ExecStart="{python}" -m praisonai_bot gateway start --config "{abs_config.replace(chr(92), chr(92) * 2)}"
 Restart=on-failure
 RestartSec=5
 SuccessExitStatus=0
 RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}
+# Allow the configured graceful drain to finish before SIGKILL, and signal only
+# the gateway first so it can drain its own children in order (#5815).
+TimeoutStopSec={stop_timeout}
+KillMode=mixed
 Environment=PATH={os.environ.get('PATH', '/usr/bin')}
 
 [Install]
@@ -62,6 +71,10 @@ WantedBy=default.target
 
 def install(config_path: str = "bot.yaml", **kwargs: Any) -> Dict[str, Any]:
     """Install the systemd user service."""
+    from . import check_service_python
+    error = check_service_python(config_path)
+    if error:
+        return {"ok": False, "error": error}
     unit_dir = _user_unit_dir()
     os.makedirs(unit_dir, exist_ok=True)
 

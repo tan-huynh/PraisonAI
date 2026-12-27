@@ -209,6 +209,32 @@ def test_dispatch_cli_config_merges_run_ctx_without_mutating_user_config():
         gen.close()
 
 
+def test_build_tools_and_run_ctx_returns_per_run_context_without_touching_self():
+    # Concurrent runs on one generator must not race on ``self._run_ctx``: the
+    # run paths take the per-run closures from the returned context and pass
+    # it to dispatch explicitly, so another run cannot overwrite them (#5904).
+    gen = _make_generator()
+
+    class _FakeResolver:
+        def resolve_all_from_yaml(self, config):
+            return {"plain": lambda: "ok"}
+
+    gen.tool_resolver = _FakeResolver()
+    gen.tools = []
+    gen._run_ctx = {"_tool_timeout_wrap": "stale"}
+
+    try:
+        gen.cli_config = {"tool_timeout": 5}
+        _tools, run_ctx = gen._build_tools_and_run_ctx({"roles": {"a": {}}})
+        assert callable(run_ctx["_tool_timeout_wrap"])
+        assert gen._run_ctx == {"_tool_timeout_wrap": "stale"}
+
+        dispatched = gen._dispatch_cli_config(run_ctx)
+        assert dispatched["_tool_timeout_wrap"] is run_ctx["_tool_timeout_wrap"]
+    finally:
+        gen.close()
+
+
 def test_dispatch_cli_config_returns_base_when_no_run_ctx():
     # Before any _build_tools_dict call there is no per-run context; dispatch
     # must return the user config unchanged rather than fabricating closure keys.
@@ -261,6 +287,47 @@ def test_timeout_proxy_preserves_isinstance_and_schema():
         executor.shutdown()
 
 
+def test_timeout_proxy_keeps_what_a_base_tool_sets_on_itself():
+    # BaseTool.__init__ fills in name, description and parameters on the
+    # instance; the class still holds "" and None. The model must get the former.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from praisonaiagents import BaseTool, tool
+    from praisonai.agents_generator import _wrap_with_timeout
+
+    class LookupTool(BaseTool):
+        """Look something up."""
+
+        def run(self, query: str) -> str:
+            return f"found {query}"
+
+    @tool
+    def search(query: str) -> str:
+        """Search something."""
+        return f"found {query}"
+
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        for inner in (LookupTool(), search):
+            submitted = []
+
+            def factory():
+                submitted.append(1)
+                return executor
+
+            proxy = _wrap_with_timeout(
+                inner, 5.0, factory, owner_key=uuid.uuid4(), native_delegates_to_core=True
+            )
+            assert proxy is not inner
+            assert proxy.name == inner.name
+            assert proxy.get_schema() == inner.get_schema()
+            assert proxy.get_schema()["function"]["parameters"]["required"] == ["query"]
+            assert proxy.run(query="x") == "found x"
+            assert submitted, "run() must still go through the timeout wrapper"
+    finally:
+        executor.shutdown()
+
+
 def test_timeout_proxy_isolated_across_generators():
     # One generator's executor must never leak into another's calls. After the
     # first generator's pool is shut down, a second generator's proxy (built on
@@ -302,37 +369,19 @@ def test_timeout_proxy_isolated_across_generators():
         exec_b.shutdown()
 
 
-def test_explicit_workflow_timeout_ignores_cli_default():
-    # The legacy CLI always injects its --tool-timeout argparse default (60)
-    # into cli_config, so a bare default must NOT be treated as a user request
-    # (otherwise every ordinary workflow YAML run would raise). Regression for
-    # the workflow tool_timeout fail-fast (PR #3963).
+@pytest.mark.parametrize("cli_config, expected", [
+    ({"tool_timeout": 60}, None),  # bare argparse default (PR #3963)
+    ({"tool_timeout": 60, "_tool_timeout_explicit": True}, 60.0),
+    ({"tool_timeout": 30}, 30.0),
+    ({"tool_timeout": 0}, 0.0),
+    ({"tool_timeout": True}, None),
+    ({}, None),
+    (None, None),
+])
+def test_explicit_cli_tool_timeout(cli_config, expected):
     gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 60}
-    assert gen._resolve_explicit_workflow_tool_timeout({}) is None
-    assert gen._resolve_explicit_workflow_tool_timeout(
-        {"roles": {"a": {}}}
-    ) is None
-
-
-def test_explicit_workflow_timeout_flags_changed_cli_value():
-    gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 30}
-    assert gen._resolve_explicit_workflow_tool_timeout({}) == 30.0
-
-
-def test_explicit_workflow_timeout_flags_yaml_declared():
-    gen = _make_generator()
-    gen.cli_config = {"tool_timeout": 60}  # bare CLI default
-    config = {"roles": {"a": {"tool_timeout": 10}}}
-    assert gen._resolve_explicit_workflow_tool_timeout(config) == 10.0
-
-
-def test_explicit_workflow_timeout_ignores_bool_yaml():
-    gen = _make_generator()
-    gen.cli_config = {}
-    config = {"agents": {"a": {"tool_timeout": True}}}
-    assert gen._resolve_explicit_workflow_tool_timeout(config) is None
+    gen.cli_config = cli_config
+    assert gen._explicit_cli_tool_timeout() == expected
 
 
 def test_ag2_not_in_default_priority():
@@ -540,6 +589,32 @@ def test_build_agent_specs_applies_per_agent_wrap():
     assert seen == {"alpha": True, "beta": True}
 
 
+def test_build_agent_specs_preserves_exact_keys_and_wraps_trimmed_yaml_tools():
+    from praisonai.framework_adapters._config_builder import build_agent_specs
+
+    def lookup():
+        return "standard"
+
+    def custom():
+        return "explicit"
+
+    def wrap(tool):
+        return lambda: ("guarded", tool())
+
+    config = {"roles": {"alpha": {
+        "tools": [" lookup ", "unknown", "   "],
+        "tasks": {"search": {"tools": [" lookup ", "lookup "]}}
+    }}}
+    specs = build_agent_specs(
+        config, "topic", {"lookup": lookup, "lookup ": custom, "": custom},
+        lambda text, topic: text, agent_tool_wrap_resolver=lambda key: wrap,
+    )
+    assert [tool() for tool in specs[0].tools] == [("guarded", "standard")]
+    assert [tool() for tool in specs[0].tasks[0].tools] == [
+        ("guarded", "standard"), ("guarded", "explicit"),
+    ]
+
+
 def test_build_agent_specs_no_wrap_when_resolver_absent():
     from praisonai.framework_adapters._config_builder import build_agent_specs
 
@@ -732,3 +807,411 @@ def test_sync_wrapper_retries_on_concurrent_cancel():
         assert wrapped(21) == 42
     finally:
         live.shutdown()
+
+
+# --- Issue #5650: native tools delegate per-tool timeout to core --------------
+
+
+def test_native_delegation_returns_plain_callable_unwrapped():
+    # On the native framework a plain callable is enforced by core's own tool
+    # executor, so the wrapper must NOT bind it to a second pool — it returns
+    # the callable unchanged (identity) rather than a timeout wrapper.
+    from praisonai.agents_generator import _wrap_with_timeout
+
+    def tool(x):
+        return x + 1
+
+    def _factory():  # must never be consulted on the native path
+        raise AssertionError("native plain callable must not build an executor")
+
+    wrapped = _wrap_with_timeout(
+        tool, 5.0, _factory, owner_key=uuid.uuid4(), native_delegates_to_core=True
+    )
+    assert wrapped is tool
+
+
+def test_native_delegation_still_wraps_framework_tool_objects():
+    # Framework tool objects (CrewAI/LangChain BaseTool) never reach core's
+    # executor, so even on the native path they must still be wrapped so their
+    # args_schema survives and the per-call timeout is enforced by the wrapper.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from praisonai.agents_generator import _wrap_with_timeout, _TimeoutBoundTool
+
+    class FrameworkTool:
+        name = "calc"
+        description = "doubles x"
+        args_schema = {"x": "int"}
+
+        def _run(self, x=1):
+            return x * 2
+
+        def run(self, x=1):
+            return self._run(x)
+
+    inner = FrameworkTool()
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        proxy = _wrap_with_timeout(
+            inner, 5.0, lambda: executor, owner_key=uuid.uuid4(),
+            native_delegates_to_core=True,
+        )
+        # Framework objects are still wrapped (schema-preserving proxy), never
+        # passed through as the bare inner object.
+        assert proxy is not inner
+        assert isinstance(proxy, _TimeoutBoundTool)
+        assert isinstance(proxy, FrameworkTool)
+        assert proxy.args_schema == {"x": "int"}
+        assert proxy.run(x=3) == 6
+    finally:
+        executor.shutdown()
+
+
+def test_native_delegation_off_by_default_wraps_everything():
+    # Backward compatibility: without the flag a plain callable is wrapped as
+    # before (crewai/autogen frameworks that never flow through core).
+    from concurrent.futures import ThreadPoolExecutor
+    from praisonai.agents_generator import _wrap_with_timeout
+
+    def tool(x):
+        return x + 1
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        wrapped = _wrap_with_timeout(
+            tool, 5.0, lambda: executor, owner_key=uuid.uuid4()
+        )
+        # A wrapper was installed (not identity), preserving existing behaviour.
+        assert wrapped is not tool
+        assert wrapped(41) == 42
+    finally:
+        executor.shutdown()
+
+
+def test_build_tools_dict_native_leaves_plain_callables_unwrapped():
+    # End-to-end on the native framework: the uniform CLI timeout no longer
+    # wraps plain callables (core enforces), and the generator exposes the raw
+    # per-agent budget so the native adapter can set the core tool_config.
+    gen = _make_generator()
+    gen.framework = "praisonai"
+    gen.cli_config = {"tool_timeout": 5}
+
+    def sentinel():
+        return "ok"
+
+    class _FakeResolver:
+        def resolve_all_from_yaml(self, config):
+            return {"plain": sentinel}
+
+    gen.tool_resolver = _FakeResolver()
+    gen.tools = []
+
+    try:
+        tools_dict = gen._build_tools_dict({"roles": {"a": {}}})
+        # Native path: plain callable is left unwrapped for core to enforce.
+        assert tools_dict["plain"] is sentinel
+        # The raw per-agent timeout resolver is exposed for the native adapter.
+        native_resolver = gen._run_ctx.get("_native_tool_timeout_resolver")
+        assert callable(native_resolver)
+        assert native_resolver("a") == 5.0
+    finally:
+        gen.close()
+
+
+def test_build_tools_dict_non_native_still_wraps_and_no_native_resolver():
+    # A non-native framework keeps wrapper-side wrapping and exposes no native
+    # timeout resolver (core does not own those tools).
+    gen = _make_generator()
+    gen.framework = "crewai"
+    gen.cli_config = {"tool_timeout": 5}
+
+    never = threading.Event()
+
+    def _blocking():
+        never.wait(30)
+        return "done"
+
+    class _FakeResolver:
+        def resolve_all_from_yaml(self, config):
+            return {"blocking": _blocking}
+
+    gen.tool_resolver = _FakeResolver()
+    gen.tools = []
+
+    try:
+        from praisonai.agents_generator import ToolTimeoutError
+        tools_dict = gen._build_tools_dict({"roles": {"a": {}}})
+        # Non-native: the plain callable is still wrapped (identity changed).
+        assert tools_dict["blocking"] is not _blocking
+        gen.cli_config = {"tool_timeout": 0.3}
+        # Re-wrap with a tight budget to assert enforcement still happens.
+        wrapped = gen._wrap_tool_with_timeout(_blocking, 0.3)
+        with pytest.raises(ToolTimeoutError):
+            wrapped()
+        assert gen._run_ctx.get("_native_tool_timeout_resolver") is None
+    finally:
+        never.set()
+        gen.close()
+
+
+def test_native_adapter_forwards_tool_timeout_to_core_tool_config():
+    # The native adapter must configure each core Agent's tool_config timeout
+    # from the generator's resolved per-agent budget so native tools keep their
+    # timeout even though the wrapper no longer wraps them (#5650).
+    try:
+        from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+        from praisonaiagents.config.feature_configs import ToolConfig
+    except ImportError:
+        pytest.skip("PraisonAIAdapter / core ToolConfig not available")
+
+    import praisonaiagents
+    from unittest import mock
+
+    adapter = PraisonAIAdapter.__new__(PraisonAIAdapter)
+    adapter._format_template = lambda v, topic="": v
+
+    captured = {}
+
+    # Capture Agent kwargs without constructing a real agent; patch only the
+    # Agent/Task symbols on the real core module so its submodules still import.
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    class _FakeTask:
+        def __init__(self, **kwargs):
+            pass
+
+    config = {"roles": {"a": {"role": "A", "tool_timeout": 7, "tools": []}}}
+
+    def _native_resolver(agent_key):
+        return 7.0 if agent_key == "a" else None
+
+    cli_config = {"_native_tool_timeout_resolver": _native_resolver}
+
+    with mock.patch.object(praisonaiagents, "Agent", _FakeAgent), \
+         mock.patch.object(praisonaiagents, "Task", _FakeTask):
+        adapter._build_agents_and_tasks(
+            config, "topic", {}, None, None, "gpt-4o-mini",
+            cli_config=cli_config,
+        )
+
+    tc = captured.get("tool_config")
+    assert isinstance(tc, ToolConfig)
+    assert tc.timeout == 7
+
+
+def test_native_adapter_preserves_subsecond_tool_timeout():
+    # Regression (#5650 review): a subsecond per-agent budget must survive the
+    # forward to core unrounded. Previously the adapter did int(round(budget)),
+    # collapsing 0.4 -> 0; core treats a non-positive timeout as "no timeout"
+    # and the native callable is left unwrapped, so enforcement was silently
+    # lost. The fractional budget must reach core intact.
+    try:
+        from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+        from praisonaiagents.config.feature_configs import ToolConfig
+    except ImportError:
+        pytest.skip("PraisonAIAdapter / core ToolConfig not available")
+
+    import praisonaiagents
+    from unittest import mock
+
+    adapter = PraisonAIAdapter.__new__(PraisonAIAdapter)
+    adapter._format_template = lambda v, topic="": v
+
+    captured = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    class _FakeTask:
+        def __init__(self, **kwargs):
+            pass
+
+    config = {"roles": {"a": {"role": "A", "tool_timeout": 0.4, "tools": []}}}
+
+    def _native_resolver(agent_key):
+        return 0.4 if agent_key == "a" else None
+
+    cli_config = {"_native_tool_timeout_resolver": _native_resolver}
+
+    with mock.patch.object(praisonaiagents, "Agent", _FakeAgent), \
+         mock.patch.object(praisonaiagents, "Task", _FakeTask):
+        adapter._build_agents_and_tasks(
+            config, "topic", {}, None, None, "gpt-4o-mini",
+            cli_config=cli_config,
+        )
+
+    tc = captured.get("tool_config")
+    assert isinstance(tc, ToolConfig)
+    # Fractional budget preserved exactly (not rounded to 0, not to 1).
+    assert tc.timeout == 0.4
+    assert tc.timeout > 0
+
+
+def test_build_tools_dict_keeps_python_callables_and_framework_tools():
+    """Python-API ``tools=[...]`` entries that are not classes (plain callables,
+    framework tool instances) must be registered, not silently dropped (#5808)."""
+    gen = _make_generator()
+
+    def my_search(q: str) -> str:
+        return q
+
+    class _FrameworkTool:
+        name = "fw_tool"
+        description = "d"
+        args_schema = None
+
+        def _run(self, q):
+            return q
+
+    class _ToolClass:
+        pass
+
+    class _FakeResolver:
+        def resolve_all_from_yaml(self, config):
+            return {}
+
+    fw = _FrameworkTool()
+    gen.tool_resolver = _FakeResolver()
+    gen.tools = [my_search, fw, _ToolClass, 42]
+
+    tools_dict = gen._build_tools_dict({"roles": {"a": {}}})
+    assert tools_dict["my_search"] is my_search
+    assert tools_dict["fw_tool"] is fw
+    assert isinstance(tools_dict["_ToolClass"], _ToolClass)
+    assert 42 not in tools_dict.values()
+
+
+def test_sync_timeout_retry_shares_single_deadline():
+    """A CancelledError retry (pool recycled under a queued future) must not
+    restart the full ``tool_timeout`` budget (#5808)."""
+    import concurrent.futures
+    from unittest import mock
+    from praisonai.agents_generator import _wrap_with_timeout, ToolTimeoutError
+
+    waits = []
+
+    class _Future:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def result(self, timeout=None):
+            waits.append(timeout)
+            raise self._exc
+
+        def cancel(self):
+            return True
+
+    futures = iter([
+        _Future(concurrent.futures.CancelledError()),
+        _Future(concurrent.futures.TimeoutError()),
+    ])
+
+    class _Executor:
+        def submit(self, fn, *a, **kw):
+            return next(futures)
+
+    # deadline, pre-check 0, wait 0, pre-check 1 (3s spent), wait 1 (pool
+    # setup took another 1s and must be charged to the budget).
+    ticks = [100.0, 100.0, 100.0, 103.0, 104.0]
+
+    def _clock():
+        return ticks.pop(0) if len(ticks) > 1 else ticks[0]
+
+    with mock.patch("time.monotonic", _clock):
+        wrapped = _wrap_with_timeout(lambda: None, 5.0, lambda: _Executor())
+        with pytest.raises(ToolTimeoutError):
+            wrapped()
+    # Second attempt only gets the remaining budget, not a fresh 5s.
+    assert waits == [5.0, 1.0]
+
+
+def test_run_sync_or_offload_cancels_submitted_work_when_worker_never_joins(monkeypatch):
+    """If the worker thread does not finish within the join window, the async
+    work must already be submitted so it can be cancelled rather than left
+    running (or started later) on the shared bridge loop (#5808)."""
+    import asyncio
+    from praisonai import _async_bridge
+
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOOP_BLOCKING", "true")
+    submitted = []
+    real_submit = _async_bridge.AsyncBridge.submit
+
+    def _spy_submit(self, coro):
+        fut = real_submit(self, coro)
+        submitted.append(fut)
+        return fut
+
+    class _StalledThread:
+        """Worker that never gets scheduled within the join window."""
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return True
+
+    # Spin the bridge loop up before stalling Thread so only the worker stalls.
+    _async_bridge._default_bridge().run_sync(asyncio.sleep(0))
+    monkeypatch.setattr(_async_bridge.AsyncBridge, "submit", _spy_submit)
+    monkeypatch.setattr(_async_bridge.threading, "Thread", _StalledThread)
+
+    async def _slow():
+        await asyncio.sleep(30)
+
+    async def _caller():
+        with pytest.raises(TimeoutError):
+            _async_bridge.run_sync_or_offload(_slow(), timeout=0.05)
+
+    asyncio.run(_caller())
+    assert len(submitted) == 1
+    assert submitted[0].cancelled()
+
+
+@pytest.mark.parametrize("argv, yaml_timeouts, expected", [
+    ([], [None], [None]),
+    ([], [7], [7]),
+    ([], [60], [60]),
+    ([], [0, 7], [None, 7]),
+    ([], [0, None], [None, None]),
+    (["--tool-timeout", "60"], [None], [60]),
+    (["--tool-timeout", "30"], [7, None], [30, 30]),
+    (["--tool-timeout", "0"], [7], [None]),
+])
+def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_timeouts, expected):
+    import sys
+    import yaml
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    cli = object.__new__(PraisonAI)
+    cli.args, _, _ = build_argument_parser(in_test_env=False)
+    agents = {}
+    for i, timeout in enumerate(yaml_timeouts):
+        agent = {"instructions": "Write a paragraph", "llm": "gpt-4o-mini"}
+        if timeout is not None:
+            agent["tool_timeout"] = timeout
+        agents[f"writer{i}"] = agent
+    generator = AgentsGenerator(
+        agent_file="workflow.yaml", framework="praisonai", config_list=[],
+        cli_config=cli._extract_cli_config_for_yaml(),
+        agent_yaml=yaml.safe_dump({
+            "process": "workflow", "agents": agents,
+            "steps": [{"agent": name, "action": "Write"} for name in agents],
+        }),
+    )
+    config = generator._load_config()
+    workflow, _ = generator._build_yaml_workflow(config)
+    assert [step.agent._tool_timeout for step in workflow.steps] == expected

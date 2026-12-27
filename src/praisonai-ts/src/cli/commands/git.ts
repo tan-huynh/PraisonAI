@@ -4,6 +4,8 @@
  */
 
 import { GitManager, createGitManager, DiffViewer, createDiffViewer } from '../features/git-integration';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
   const subcommand = args[0] || 'help';
@@ -36,8 +38,7 @@ async function handleStatus(cwd: string, isJson: boolean): Promise<void> {
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const status = await git.getStatus();
@@ -54,8 +55,7 @@ async function handleDiff(options: Record<string, unknown>, cwd: string, isJson:
   const staged = Boolean(options.staged);
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const diff = await git.getDiff(staged);
@@ -82,8 +82,7 @@ async function handleLog(options: Record<string, unknown>, cwd: string, isJson: 
   const limit = (options.limit as number) || 10;
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const commits = await git.getLog(limit);
@@ -103,8 +102,7 @@ async function handleBranches(cwd: string, isJson: boolean): Promise<void> {
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const branches = await git.getBranches();
@@ -124,8 +122,7 @@ async function handleStash(args: string[], cwd: string, isJson: boolean): Promis
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const stashes = await git.getStashList();
@@ -172,21 +169,9 @@ function showHelp(isJson: boolean): void {
     ]
   };
 
-  if (isJson) {
-    console.log(JSON.stringify(help, null, 2));
-  } else {
-    console.log('Git - Repository operations (read-only)\n');
-    console.log('Subcommands:');
-    for (const [cmd, desc] of Object.entries(help.subcommands)) {
-      console.log(`  ${cmd.padEnd(12)} ${desc}`);
-    }
-    console.log('\nFlags:');
-    for (const [flag, desc] of Object.entries(help.flags)) {
-      console.log(`  ${flag.padEnd(12)} ${desc}`);
-    }
-    console.log('\nExamples:');
-    for (const ex of help.examples) {
-      console.log(`  ${ex}`);
-    }
-  }
+  printPlainHelp(isJson, help, 'Git - Repository operations (read-only)', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Flags:', entries: help.flags },
+    { label: 'Examples:', items: help.examples }
+  ]);
 }

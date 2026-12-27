@@ -8,7 +8,7 @@ by installing it inside the Harbor container and driving it headlessly.
 Usage:
     harbor run -d terminal-bench/terminal-bench-2-1 \
         --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \
-        -m openai/gpt-4o-mini \
+        -m openai/gpt-6-luna \
         --ae OPENAI_API_KEY=$OPENAI_API_KEY \
         -n 4
 
@@ -70,8 +70,11 @@ class PraisonAICodeAgent(BaseInstalledAgent):
         await self.exec_as_agent(
             environment,
             command=(
-                f"pip install --break-system-packages praisonai{version_spec} "
-                "praisonaiagents"
+                # TB images ship apt-installed Python libs without pip RECORD files;
+                # upgrading deps (typing_extensions) fails with uninstall-no-record-file
+                # unless we ignore the distro copies (#3932-class install failures).
+                f"pip install --break-system-packages --ignore-installed "
+                f"praisonai{version_spec} praisonaiagents"
             ),
         )
 
@@ -82,14 +85,17 @@ class PraisonAICodeAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         """Drive `praisonai code` headlessly on the instruction."""
-        model = self.model_name or "openai/gpt-4o-mini"
+        model = self.model_name or "openai/gpt-6-luna"
 
         command = (
             "log_file=$(mktemp /tmp/praisonai_code.XXXXXX); "
             "chmod 600 \"$log_file\"; "
-            f"praisonai code -p --output json {shlex.quote(instruction)} "
+            # Options must precede the prompt; Typer treats trailing tokens as
+            # subcommands (e.g. "No such command '--dangerously-skip-approval'").
+            f"praisonai code -p --output json "
             f"--dangerously-skip-approval "
             f"--model {shlex.quote(model)} "
+            f"{shlex.quote(instruction)} "
             "> \"$log_file\" 2>&1; "
             # Capture the real exit status so install/auth/startup failures still
             # surface instead of being silently masked (Harbor otherwise records a
@@ -144,4 +150,4 @@ if __name__ == "__main__":
     print("Usage:")
     print("  harbor run -d terminal-bench/terminal-bench-2-1 \\")
     print('    --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \\')
-    print("    -m openai/gpt-4o-mini --ae OPENAI_API_KEY=$OPENAI_API_KEY -n 4")
+    print("    -m openai/gpt-6-luna --ae OPENAI_API_KEY=$OPENAI_API_KEY -n 4")

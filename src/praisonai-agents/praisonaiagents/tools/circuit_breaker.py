@@ -7,6 +7,7 @@ Following the protocol-driven architecture from AGENTS.md.
 """
 
 import asyncio
+import logging
 import time
 import threading
 from abc import ABC, abstractmethod
@@ -14,6 +15,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable, Union
 from concurrent.futures import Future
+
+logger = logging.getLogger(__name__)
 
 
 class CircuitState(str, Enum):
@@ -120,6 +123,17 @@ class CircuitBreakerException(Exception):
         super().__init__(f"Circuit breaker open for service '{service_name}', state: {state.value}")
 
 
+class _NeutralOutcome(Exception):
+    """Raised by a guarded callable whose outcome says nothing about the service's
+    health (e.g. a caller's bad input): recorded as neither success nor failure,
+    so it can neither open the circuit nor close a half-open one. Carries the
+    real outcome in ``value`` for the caller to unwrap."""
+
+    def __init__(self, value):
+        super().__init__("neutral outcome")
+        self.value = value
+
+
 class CircuitBreaker:
     """Lightweight circuit breaker implementation.
     
@@ -208,24 +222,18 @@ class CircuitBreaker:
             Exception: Original function exceptions
         """
         with self._lock:
-            self._stats.total_requests += 1
-            
-            # Check if circuit is open
-            if self._stats.state == CircuitState.OPEN:
-                if not self._should_attempt_reset():
-                    self._stats.rejected_requests += 1
-                    if self.config.graceful_degradation and self._fallback:
-                        return self._fallback(*args, **kwargs)
-                    raise CircuitBreakerException(self.name, self._stats.state)
-                else:
-                    self._stats.state = CircuitState.HALF_OPEN
-                    self._stats.success_count = 0
+            if not self._admit():
+                if self.config.graceful_degradation and self._fallback:
+                    return self._fallback(*args, **kwargs)
+                raise CircuitBreakerException(self.name, self._stats.state)
         
         # Execute function
         try:
             result = func(*args, **kwargs)
             self._on_success()
             return result
+        except _NeutralOutcome:
+            raise
         except Exception as e:
             self._on_failure()
             raise
@@ -245,21 +253,13 @@ class CircuitBreaker:
             Exception: Original function exceptions
         """
         with self._lock:
-            self._stats.total_requests += 1
-            
-            # Check if circuit is open
-            if self._stats.state == CircuitState.OPEN:
-                if not self._should_attempt_reset():
-                    self._stats.rejected_requests += 1
-                    if self.config.graceful_degradation and self._fallback:
-                        if asyncio.iscoroutinefunction(self._fallback):
-                            return await self._fallback(*args, **kwargs)
-                        else:
-                            return self._fallback(*args, **kwargs)
-                    raise CircuitBreakerException(self.name, self._stats.state)
-                else:
-                    self._stats.state = CircuitState.HALF_OPEN
-                    self._stats.success_count = 0
+            if not self._admit():
+                if self.config.graceful_degradation and self._fallback:
+                    if asyncio.iscoroutinefunction(self._fallback):
+                        return await self._fallback(*args, **kwargs)
+                    else:
+                        return self._fallback(*args, **kwargs)
+                raise CircuitBreakerException(self.name, self._stats.state)
         
         # Execute function
         try:
@@ -269,6 +269,8 @@ class CircuitBreaker:
                 result = func(*args, **kwargs)
             self._on_success()
             return result
+        except _NeutralOutcome:
+            raise
         except Exception as e:
             self._on_failure()
             raise
@@ -280,6 +282,17 @@ class CircuitBreaker:
             self._stats.failure_count = 0
             self._stats.success_count = 0
             self._failure_times.clear()
+    
+    def _admit(self) -> bool:
+        """Count a call and check if it may run. The caller holds the lock."""
+        self._stats.total_requests += 1
+        if self._stats.state == CircuitState.OPEN:
+            if not self._should_attempt_reset():
+                self._stats.rejected_requests += 1
+                return False
+            self._stats.state = CircuitState.HALF_OPEN
+            self._stats.success_count = 0
+        return True
     
     def _should_attempt_reset(self) -> bool:
         """Check if circuit should attempt to transition to half-open."""
@@ -315,10 +328,13 @@ class CircuitBreaker:
             cutoff = current_time - self.config.monitor_window
             self._failure_times = [t for t in self._failure_times if t > cutoff]
             
-            # Check if should open circuit
-            if (self._stats.state in (CircuitState.CLOSED, CircuitState.HALF_OPEN) and 
-                len(self._failure_times) >= self.config.failure_threshold):
+            # Check if should open circuit (any failure in HALF_OPEN re-opens immediately)
+            if self._stats.state == CircuitState.HALF_OPEN or (
+                self._stats.state == CircuitState.CLOSED
+                and len(self._failure_times) >= self.config.failure_threshold
+            ):
                 self._stats.state = CircuitState.OPEN
+                self._stats.success_count = 0
                 just_opened = True
             else:
                 just_opened = False
@@ -373,7 +389,8 @@ class CircuitBreaker:
                         break
                     except Exception:
                         # Ignore health check errors
-                        pass
+                        logger.debug("Circuit %r: health check raised; circuit "
+                                     "stays open", self.name, exc_info=True)
             finally:
                 # Clear our own reference so a future OPEN can restart probing.
                 # Only clear if the stored task is still us (a concurrent

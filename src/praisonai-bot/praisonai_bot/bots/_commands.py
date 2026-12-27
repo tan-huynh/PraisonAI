@@ -30,22 +30,30 @@ class CommandAccessPolicy:
     # policy is configured (admin_users and/or user_allowed_commands set). They
     # remain available to everyone when no policy is configured, so this stays
     # backward-compatible. /learn reads host sources and authors skills that
-    # alter future agent behaviour, so it belongs here.
-    PRIVILEGED_COMMANDS = frozenset({"learn"})
+    # alter future agent behaviour, /undo rolls back files on the host, and
+    # /blueprint and /automations create scheduled jobs, so they belong here.
+    # /handoff copies a transcript to another channel the gateway can reach.
+    PRIVILEGED_COMMANDS = frozenset({"learn", "undo", "blueprint", "automations", "handoff"})
     
     def __init__(
         self, 
         admin_users: Optional[Set[str]] = None,
-        user_allowed_commands: Optional[Set[str]] = None
+        user_allowed_commands: Optional[Set[str]] = None,
+        platform: str = "",
     ):
         """Initialize command access policy.
         
         Args:
-            admin_users: Set of user IDs who can run any command
+            admin_users: Set of user IDs who can run any command. An empty set
+                means no admins (privileged commands are restricted); None
+                means not configured
             user_allowed_commands: Set of commands regular users can run.
                 None means all commands allowed (backward compatibility)
+            platform: Channel platform; phone ids compare by their digits
         """
+        self.platform = platform
         self.admin_users = admin_users or set()
+        self._admins_written = admin_users is not None
         self.user_allowed_commands = user_allowed_commands
 
     @property
@@ -55,8 +63,14 @@ class CommandAccessPolicy:
         When False the policy is permissive (legacy behaviour); when True the
         privileged-command guard applies.
         """
-        return bool(self.admin_users) or self.user_allowed_commands is not None
+        return bool(self.admin_users) or self._admins_written or self.user_allowed_commands is not None
     
+    def is_admin(self, user_id: str) -> bool:
+        """Whether *user_id* is one of ``admin_users``, in any form an id is written."""
+        from ._channel_access import is_listed
+
+        return is_listed(user_id, self.admin_users, self.platform)
+
     def can_run(self, user_id: str, command: str) -> bool:
         """Check if user can run a specific command.
         
@@ -68,7 +82,7 @@ class CommandAccessPolicy:
             True if user can run the command
         """
         # Admins can run any command
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return True
         
         # Always-allowed commands are available to everyone
@@ -100,7 +114,7 @@ class CommandAccessPolicy:
         Returns:
             Set of command names the user can run
         """
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return all_commands
         
         if self.user_allowed_commands is None:
@@ -356,7 +370,7 @@ class CommandRegistry:
             lines.append(f"Username: {username}")
         
         if policy:
-            if user_id in policy.admin_users:
+            if policy.is_admin(user_id):
                 lines.append("Role: Admin (all commands available)")
             else:
                 lines.append("Role: User")
@@ -678,14 +692,14 @@ def get_command_registry() -> CommandRegistry:
     return _global_registry
 
 
-def build_command_access_policy(config: Any) -> CommandAccessPolicy:
+def build_command_access_policy(config: Any, platform: str = "") -> CommandAccessPolicy:
     """Build a :class:`CommandAccessPolicy` from a bot config.
 
     Shared by all adapters (Telegram, Slack, Discord) so per-command
     authorization is expressed consistently across channels. Reads the optional
-    ``admin_users`` and ``user_allowed_commands`` attributes (comma-separated
-    strings) from ``config``; when neither is set the policy is permissive,
-    preserving legacy behaviour.
+    ``admin_users`` and ``user_allowed_commands`` settings (a list or a
+    comma-separated string) from ``config`` or its ``metadata``; when neither is
+    set the policy is permissive, preserving legacy behaviour.
 
     Args:
         config: Bot configuration object.
@@ -693,23 +707,20 @@ def build_command_access_policy(config: Any) -> CommandAccessPolicy:
     Returns:
         A configured CommandAccessPolicy.
     """
-    admin_users: Set[str] = set()
-    admin_raw = getattr(config, "admin_users", None)
-    if admin_raw:
-        admin_users = {u.strip() for u in str(admin_raw).split(",") if u.strip()}
+    from ._channel_access import access_setting, admin_ids, split_ids, warn_unmatched_ids
 
+    warn_unmatched_ids(config, platform)
     user_allowed_commands: Optional[Set[str]] = None
-    allowed_raw = getattr(config, "user_allowed_commands", None)
+    allowed_raw = access_setting(config, "user_allowed_commands")
     if allowed_raw is not None:
         # An explicitly empty string is a deliberate "allow no extra commands"
         # allow-list (still configured), distinct from None (unset/permissive).
-        user_allowed_commands = {
-            c.strip() for c in str(allowed_raw).split(",") if c.strip()
-        }
+        user_allowed_commands = set(split_ids(allowed_raw))
 
     return CommandAccessPolicy(
-        admin_users=admin_users,
+        admin_users=admin_ids(config, platform),
         user_allowed_commands=user_allowed_commands,
+        platform=platform,
     )
 
 
@@ -774,7 +785,7 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str) -> str:
+def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -783,9 +794,10 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     Args:
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
-        
+        chat_id: Chat the command came from; a run there is cancelled first
+
     Returns:
-        Response message indicating success or failure
+        Response message: success, failure, or that other replicas were asked to stop
     """
     # Handle SessionRunControl (newer approach)
     if hasattr(session_manager, 'stop'):
@@ -810,12 +822,20 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     
     # Handle BotSessionManager (legacy approach)
     elif hasattr(session_manager, 'cancel_run'):
-        was_cancelled = session_manager.cancel_run(user_id, "user_stop_command")
+        was_cancelled = session_manager.cancel_run(
+            user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
+        )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
-        else:
-            return "ℹ️ No active task to cancel."
-    
+        # With a shared turn lock the run may be on another gateway replica.
+        request_remote_stop = getattr(session_manager, "request_remote_stop", None)
+        if request_remote_stop is not None and request_remote_stop(user_id, chat_id):
+            return (
+                "⏳ No task runs on this gateway replica. "
+                "A stop request was sent to the others."
+            )
+        return "ℹ️ No active task to cancel."
+
     else:
         return "❌ Stop command not available (run control not enabled)"
 
@@ -1134,23 +1154,46 @@ def check_code_skew(session_manager) -> Optional[str]:
     return None
 
 
+def _storage_key_for(session_manager, user_id: str) -> str:
+    """The key *user_id*'s session is stored under, or the user id itself."""
+    try:
+        return session_manager._storage_key(user_id)
+    except Exception:
+        return user_id
+
+
 def handle_model_command(
     session_manager,
     user_id: str,
     model_name: Optional[str] = None,
     agent: Optional["Agent"] = None,
+    *,
+    trusted_operator: bool = False,
 ) -> str:
     """Handle /model command for runtime model switching.
-    
+
+    Accepts ``/model <name> [--provider <p>] [--base-url <url>] [--once]``. The
+    switch is stored as a typed override and applied by ``chat()`` to every
+    following turn, or only to the next one with ``--once``. When the provider
+    or endpoint changes the session's client is rebuilt from the agent's own
+    credentials (Issue #7486).
+
     Args:
         session_manager: BotSessionManager instance
         user_id: User ID
-        model_name: Optional model name to switch to
+        model_name: Optional model name (plus optional flags) to switch to
         agent: Current agent instance
-        
+
     Returns:
         Response message
     """
+    from ._model_override import (
+        ModelOverride,
+        ModelSwitchError,
+        _parse_model_args,
+        coerce_override,
+    )
+
     # Pre-flight code-skew guard: if the gateway's code changed on disk since
     # it booted, refuse the switch with a clear "restart required" message
     # instead of risking a cryptic ImportError from a first-use lazy import.
@@ -1161,32 +1204,114 @@ def handle_model_command(
 
     # Resolve the storage key so the override is keyed identically to how
     # chat() looks it up (handles cross-platform identity resolution).
-    storage_key = user_id
-    if hasattr(session_manager, '_storage_key'):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
-    if not model_name:
+    # Adapters forward the raw remainder of the command, so parse the flags
+    # here rather than in each channel.
+    try:
+        model, provider, base_url, once = _parse_model_args(model_name)
+    except ModelSwitchError as exc:
+        return f"⚠️ {exc}"
+
+    getter = getattr(session_manager, 'get_model_override', None)
+    setter = getattr(session_manager, 'set_model_override', None)
+
+    if model is None:
         # Show current model — prefer the per-user override if one is set,
         # otherwise fall back to the agent's configured model.
-        overrides = getattr(session_manager, '_model_overrides', {})
-        current = overrides.get(storage_key)
-        if not current and agent and hasattr(agent, 'llm'):
-            current = agent.llm if isinstance(agent.llm, str) else "default"
-        if not current:
-            return "No model configured. Use /model <name> to set one."
-        return f"Current model: {current}\nUse /model <name> to switch (e.g., /model gpt-4o)"
+        if callable(getter):
+            current = getter(user_id)
+        else:
+            current = getattr(session_manager, '_model_overrides', {}).get(storage_key)
+        current = coerce_override(current) if current is not None else None
+        source = "this conversation (/model)"
+        shown_provider = current.provider if current is not None else None
+        if current is None and agent is not None:
+            # Another user's running turn may have swapped ``agent.llm``, so
+            # read the configured settings when the manager keeps them.
+            view = getattr(session_manager, '_configured_agent_view', None)
+            configured = getattr(view(agent) if callable(view) else agent, 'llm', None)
+            if isinstance(configured, str) and configured:
+                current = ModelOverride(model=configured)
+                source = "agent configuration"
+                shown_provider = current.provider_id
+        next_only = getattr(session_manager, '_model_override_once', {}).get(storage_key)
+        next_line = [f"Next message only: {next_only.model}"] if next_only else []
+        if current is None:
+            return "\n".join([
+                "No model configured. Use /model <name> to set one "
+                "(e.g., /model gpt-6-luna or /model llama3 --base-url "
+                "http://127.0.0.1:11434/v1).",
+                *next_line,
+            ])
+        lines = [f"Current model: {current.model}"]
+        if shown_provider:
+            lines.append(f"Provider: {shown_provider}")
+        if current.base_url:
+            lines.append(f"Endpoint: {current.display_base_url}")
+        lines.append(f"Source: {source}")
+        lines.extend(next_line)
+        lines.append(
+            "Use /model <name> [--provider <p>] [--base-url <url>] [--once] to "
+            "switch (e.g., /model gpt-6-luna; --once: next message only)"
+        )
+        return "\n".join(lines)
+
+    if once and not callable(setter):
+        return "⚠️ --once is not available here."
+
+    try:
+        # Endpoint changes are allowed for local/managed endpoints; only a
+        # trusted operator's approval lets the configured provider credential
+        # follow a different endpoint (see _model_override._may_use_agent_credentials).
+        override = ModelOverride(
+            model=model,
+            provider=provider,
+            base_url=base_url,
+            allow_existing_credentials=bool(trusted_operator),
+        )
+    except ModelSwitchError as exc:
+        return f"⚠️ {exc}"
 
     # Store the override per user. chat() applies it inside the per-agent lock
     # and restores the original afterwards, so the shared Agent instance is
     # never mutated for other concurrent users.
-    if not hasattr(session_manager, '_model_overrides'):
-        session_manager._model_overrides = {}
-    session_manager._model_overrides[storage_key] = model_name
+    if callable(setter):
+        try:
+            # Pass ``once`` only when asked, so older setters keep working.
+            extra = {"once": True} if once else {}
+            _override, persisted = setter(user_id, override, agent=agent, **extra)
+        except ModelSwitchError as exc:
+            return f"⚠️ {exc}"
+    else:
+        # Minimal duck-typed session managers (tests, embedders) keep the
+        # historical in-memory dict; there is nothing durable to write through.
+        if not hasattr(session_manager, '_model_overrides'):
+            session_manager._model_overrides = {}
+        session_manager._model_overrides[storage_key] = override
+        persisted = False
 
-    return f"✅ Model switched to {model_name} for this conversation."
+    if once:
+        lines = [
+            f"✅ Your next message uses {model}. After that, the previous model "
+            "is used again."
+        ]
+    else:
+        lines = [f"✅ Model switched to {model} for this conversation."]
+    if override.provider:
+        lines.append(f"Provider: {override.provider}")
+    if override.base_url:
+        lines.append(f"Endpoint: {override.display_base_url}")
+    if once:
+        return "\n".join(lines)
+    if persisted:
+        lines.append("This switch is saved and will survive a gateway restart.")
+    else:
+        lines.append(
+            "This switch is kept in memory only: it was not saved, and a "
+            "previously saved switch may return after a restart."
+        )
+    return "\n".join(lines)
 
 
 def handle_usage_command(
@@ -1272,23 +1397,9 @@ def handle_compress_command(
             return "ℹ️ Conversation too short to compress (need at least 10 messages)."
         
         # Import optimizer
-        try:
-            from praisonaiagents.context.optimizer import SummarizeOptimizer
-            from praisonaiagents.context.tokens import estimate_messages_tokens
-        except ImportError:
-            # Fallback to simple truncation
-            original_len = len(history)
-            # Keep system messages and last 5 exchanges
-            system_msgs = [m for m in history if m.get("role") == "system"]
-            other_msgs = [m for m in history if m.get("role") != "system"]
-            compressed = system_msgs + other_msgs[-10:]  # Keep last 5 exchanges (10 messages)
-            
-            session_manager._histories[storage_key] = compressed
-            removed = original_len - len(compressed)
-            
-            return f"✅ Compressed conversation: removed {removed} older messages."
-        
-        # Use SummarizeOptimizer if available
+        from praisonaiagents.context.optimizer import SummarizeOptimizer
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
         original_tokens = estimate_messages_tokens(history)
         optimizer = SummarizeOptimizer(preserve_recent=10)
         
@@ -1336,12 +1447,7 @@ def handle_recap_command(
     Returns:
         A short recap block, or guidance when there is nothing to recap.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1475,6 +1581,7 @@ def handle_tasks_command(
     user_id: str,
     args: Optional[str] = None,
     runner: Optional[Any] = None,
+    job_manager: Optional[Any] = None,
 ) -> str:
     """Handle /tasks to inspect background tasks from inside a chat session.
 
@@ -1492,6 +1599,9 @@ def handle_tasks_command(
         user_id: The requesting user's identifier (owner scope).
         args: Optional argument string (an id, or ``cancel <id>``).
         runner: Optional ``BackgroundRunner`` (defaults to the shared one).
+        job_manager: Optional ``BackgroundJobManager`` holding background
+            subagents (defaults to the shared one). Jobs are owned through
+            ``origin["user_id"]``, captured when they were spawned.
 
     Returns:
         A compact, chat-friendly text response.
@@ -1503,6 +1613,28 @@ def handle_tasks_command(
             runner = get_background_runner()
         except Exception as e:  # noqa: BLE001
             return f"❌ Background tasks unavailable: {e}"
+
+    if job_manager is None:
+        try:
+            from praisonaiagents.background.job_manager import get_job_manager
+
+            job_manager = get_job_manager()
+        except Exception:  # noqa: BLE001
+            job_manager = None
+
+    def _mine(info: Any) -> bool:
+        # Same fail-closed rule as ``_owned``: jobs without an owner are hidden.
+        owner = (info.origin or {}).get("user_id")
+        return bool(owner) and str(owner) == str(user_id)
+
+    def _owned_job(job_id: str) -> Optional[Any]:
+        if job_manager is None:
+            return None
+        try:
+            info = job_manager.get_job_info(job_id)
+        except Exception:  # noqa: BLE001
+            return None
+        return info if _mine(info) else None
 
     def _owned(task: Dict[str, Any]) -> bool:
         # Fail closed: a task is only visible/actionable to the requesting user
@@ -1525,7 +1657,11 @@ def handle_tasks_command(
         except Exception:  # noqa: BLE001
             task = None
         if task is None or not _owned(task.to_dict()):
-            return f"❌ Task not found: {task_id}"
+            if _owned_job(task_id) is None:
+                return f"❌ Task not found: {task_id}"
+            if not job_manager.cancel_job(task_id):
+                return f"❌ Could not cancel task {task_id} (already finished?)."
+            return f"✅ Cancelled task {task_id}."
         try:
             # Cancel through the runner so the underlying future is actually
             # stopped (not just the record marked cancelled). cancel_task_sync
@@ -1549,7 +1685,21 @@ def handle_tasks_command(
         except Exception:  # noqa: BLE001
             task = None
         if task is None or not _owned(task.to_dict()):
-            return f"❌ Task not found: {arg}"
+            info = _owned_job(arg)
+            if info is None:
+                return f"❌ Task not found: {arg}"
+            lines = [
+                f"🧩 Task {info.job_id} — {info.origin.get('task') or 'subagent'}",
+                f"Status: {info.status.value}",
+            ]
+            if info.error:
+                lines.append(f"Error: {str(info.error)[:200]}")
+            elif info.result is not None:
+                result = info.result
+                if isinstance(result, dict):
+                    result = result.get("output") or result.get("error")
+                lines.append(f"Result: {str(result)[:200]}")
+            return "\n".join(lines)
         t = task.to_dict()
         lines = [
             f"🧩 Task {t.get('id')} — {t.get('name') or 'unnamed'}",
@@ -1566,8 +1716,19 @@ def handle_tasks_command(
         tasks = [t for t in runner.list_tasks() if _owned(t)]
     except Exception as e:  # noqa: BLE001
         return f"❌ Could not list tasks: {e}"
+    try:
+        jobs = sorted(
+            (
+                j for j in (job_manager.list_jobs().values() if job_manager else ())
+                if _mine(j)
+            ),
+            key=lambda j: j.created_at,
+            reverse=True,
+        )
+    except Exception:  # noqa: BLE001
+        jobs = []
 
-    if not tasks:
+    if not tasks and not jobs:
         return "💤 No background tasks."
 
     lines = ["🧩 Background tasks:"]
@@ -1577,6 +1738,9 @@ def handle_tasks_command(
             f"• {t.get('id')} {t.get('name') or 'unnamed'} — "
             f"{t.get('status')} ({progress})"
         )
+    for j in jobs[: max(0, 20 - len(tasks))]:
+        name = str(j.origin.get("task") or "subagent")[:60]
+        lines.append(f"• {j.job_id} {name} — {j.status.value}")
     lines.append("\nUse /tasks <id> for detail or /tasks cancel <id>.")
     return "\n".join(lines)
 
@@ -1632,12 +1796,7 @@ def handle_sessions_command(
     # Scope every lookup to the requesting user's storage key so one user can
     # never enumerate another user's sessions (the in-memory `_histories` map
     # is a *shared* dict keyed by per-user storage key).
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     keys: List[str] = []
     list_fn = getattr(session_manager, "list_sessions", None)
@@ -1732,12 +1891,7 @@ def get_last_user_message(
     Returns:
         The previous user message text, or ``None`` if there is nothing to retry.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1803,12 +1957,7 @@ def handle_reasoning_command(
     Returns:
         Response message reflecting the new visibility state.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if store is None:
@@ -1848,12 +1997,7 @@ def is_reasoning_visible(session_manager, user_id: str) -> bool:
     Returns:
         ``True`` if reasoning output should be shown, else ``False``.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if not isinstance(store, dict):

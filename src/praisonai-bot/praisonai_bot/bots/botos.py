@@ -41,7 +41,8 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from functools import partial
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -50,9 +51,12 @@ from praisonaiagents.bots.protocols import HealthReason, HealthResult, evaluate_
 from ..gateway.supervisor import ChannelSupervisor
 from ..gateway.health_monitor import ChannelHealthMonitor, HealthMonitorConfig
 from .bot import Bot
-from .delivery import DeliveryRouter, SessionSource
+from .delivery import (
+    DeliveryRouter, SessionSource, _redact_outbound_text, detect_chat_type,
+)
 
 logger = logging.getLogger(__name__)
+_ScheduleFollowup = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,49 @@ def _coerce_drain_timeout(value: Optional[Any]) -> Optional[float]:
     return timeout
 
 
+# Issue #6210: keys ``BotOS.from_config`` actually reads. Anything else in a
+# BotOS YAML used to be dropped silently.
+_BOTOS_TOP_KEYS = frozenset({
+    "name", "agent", "platforms", "health", "supervision", "gateway",
+    "drain_timeout", "max_concurrent_runs", "queue_depth", "overflow_policy",
+    "max_concurrent_runs_per_scope", "max_rss_mb", "reliability",
+    "per_user_per_minute",
+})
+_BOTOS_GATEWAY_KEYS = frozenset({
+    "drain_timeout", "max_concurrent_runs", "queue_depth", "overflow_policy",
+    "max_concurrent_runs_per_scope", "max_rss_mb", "reliability",
+    "per_user_per_minute",
+})
+# Sections that only the gateway runtime (``praisonai gateway start``) honours.
+_GATEWAY_ONLY_KEYS = frozenset({
+    "channels", "agents", "routing", "schedules", "rooms", "hooks",
+    "access_groups", "mcp_servers", "identity",
+})
+
+
+def _check_botos_config_shape(raw: Dict[str, Any], path: str) -> None:
+    """Fail loudly on gateway-only YAML and warn on keys BotOS will not read."""
+    gateway_only = sorted(k for k in raw if k in _GATEWAY_ONLY_KEYS)
+    if gateway_only:
+        raise ValueError(
+            f"{path} is a gateway config (sections: {', '.join(gateway_only)}) "
+            "which BotOS.from_config() cannot honour. Run it the same way as "
+            "`praisonai gateway start --config`: "
+            "asyncio.run(WebSocketGateway().start_with_config(path)) "
+            "(from praisonai_bot import WebSocketGateway)."
+        )
+    ignored = [str(k) for k in raw if k not in _BOTOS_TOP_KEYS]
+    gateway_cfg = raw.get("gateway")
+    if isinstance(gateway_cfg, dict):
+        ignored += [f"gateway.{k}" for k in gateway_cfg if k not in _BOTOS_GATEWAY_KEYS]
+    if ignored:
+        logger.warning(
+            "BotOS.from_config(%s): ignoring unsupported keys %s "
+            "(use WebSocketGateway().start_with_config() for full gateway configs)",
+            path, ", ".join(sorted(ignored)),
+        )
+
+
 class BotOS:
     """Multi-platform bot orchestrator.
 
@@ -150,6 +197,7 @@ class BotOS:
         admission_policy: Optional[Any] = None,
         max_rss_mb: float = 0.0,
         reliability: Optional[str] = None,
+        per_user_per_minute: int = 0,
         turn_lock: Optional[Any] = None,
         redis_config: Optional[Any] = None,
         degraded_registry: Optional[Any] = None,
@@ -202,6 +250,7 @@ class BotOS:
         self._idle_policy = idle_policy
         self._last_inbound_ts: float = time.time()
         self._running_turns: int = 0
+        self._running_schedules: int = 0
         self._is_dormant: bool = False
         # Issue #2454: opt-in gateway-wide inbound admission control. Default
         # off — when ``max_concurrent_runs <= 0`` and no ``admission_policy`` is
@@ -224,6 +273,8 @@ class BotOS:
             max_concurrent_runs_per_scope=max_concurrent_runs_per_scope,
             policy=admission_policy,
             resource_policy=build_memory_pressure_policy(max_rss_mb),
+            # Issue #6215: per-user inbound request budget (0 = unlimited).
+            per_user_per_minute=per_user_per_minute,
         )
         self._on_quiesce = None  # optional callable(): host-suspend driver
         # W1: shared identity resolver applied to every managed bot —
@@ -292,11 +343,14 @@ class BotOS:
 
     # ── Bot management ──────────────────────────────────────────────
 
-    def add_bot(self, bot: Bot) -> None:
+    def add_bot(self, bot: Bot, *, account: Optional[str] = None) -> None:
         """Register a Bot for orchestration.
 
         Args:
             bot: A Bot instance.
+            account: Optional account/channel label so multiple bots on the
+                same platform (e.g. ``work-bot``, ``personal-bot``) stay
+                independently addressable as ``<platform>/<account>`` (#7863).
         """
         # W1: propagate the BotOS-level resolver to bots that don't
         # already have one, so cross-platform unification works whether
@@ -306,15 +360,60 @@ class BotOS:
             and getattr(bot, "_identity_resolver", None) is None
         ):
             bot._identity_resolver = self._identity_resolver
-        self._bots[bot.platform] = bot
+        is_wrapper = isinstance(bot, Bot)
+        acct = (
+            account
+            or getattr(bot, "_routing_account", None)
+            or (getattr(bot, "_account", None) if is_wrapper else None)
+            or (getattr(bot, "account", None) if is_wrapper else None)
+        )
+        plat = str(bot.platform).lower()
+        if acct:
+            acct_str = str(acct).strip()
+            bot._routing_account = acct_str
+            if is_wrapper:
+                bot._account = acct_str
+            session = self._find_session_manager(bot)
+            if session is not None and hasattr(session, "_account"):
+                session._account = acct_str
+            self._bots[f"{plat}/{acct_str.lower()}"] = bot
+        else:
+            self._bots[plat] = bot
 
     def list_bots(self) -> List[str]:
-        """List platform names of all registered bots."""
+        """List platform (or platform/account) keys of all registered bots."""
         return list(self._bots.keys())
 
-    def get_bot(self, platform: str) -> Optional[Bot]:
-        """Get a registered bot by platform name."""
-        return self._bots.get(platform.lower())
+    def get_bot(
+        self, platform: str, *, account: Optional[str] = None
+    ) -> Optional[Bot]:
+        """Get a registered bot by platform and optional account name (#7863)."""
+        if "/" in platform and account is None:
+            plat, acct = platform.split("/", 1)
+            return self.get_bot(plat.strip(), account=acct.strip() or None)
+        plat = platform.lower()
+        if account:
+            acct_low = account.strip().lower()
+            bot = self._bots.get(f"{plat}/{acct_low}")
+            if bot is not None:
+                return bot
+            cand = self._bots.get(acct_low)
+            if cand is not None and str(getattr(cand, "platform", "")).lower() == plat:
+                return cand
+            return None
+        # The unnamed registration is the platform's default, so ``telegram:<chat>``
+        # keeps reaching it after a named account is added. Named accounts alone
+        # resolve only when there is exactly one.
+        direct = self._bots.get(plat)
+        if direct is not None:
+            return direct
+        matches = [
+            b for key, b in self._bots.items()
+            if key.startswith(f"{plat}/")
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
 
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.
@@ -353,6 +452,9 @@ class BotOS:
             return
 
         self._is_running = True
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()  # a due job may run before the first bot is up
         logger.info(f"BotOS starting {len(self._bots)} bot(s): {', '.join(self._bots.keys())}")
 
         # Fire GATEWAY_START lifecycle hook (no-op when no hooks registered)
@@ -382,6 +484,9 @@ class BotOS:
         # adapters. Closes the cross-platform concurrent-turn hole exposed by the
         # identity resolver. No-op without a resolver (single-adapter behaviour).
         self._wire_turn_locks()
+
+        # Issue #7730: expose ``handoff()`` as a ``/handoff <target>`` chat command.
+        self._wire_handoff_command()
 
         # Start health monitoring if enabled
         if self._enable_supervision and self._supervisor:
@@ -486,16 +591,14 @@ class BotOS:
         recorded activity (``self._running_turns`` / ``self._last_inbound_ts``)
         is merged in, so adapters that do call the hooks still win and any
         adapter that exposes neither degrades to the construction-time value.
+        Scheduled runs contribute to the total while they are executing.
         """
-        running = self._running_turns
+        running = self._running_turns + self._running_schedules
         last_ts = self._last_inbound_ts
         now_wall = time.time()
         now_mono = time.monotonic()
         for bot in self._bots.values():
-            session = getattr(bot, "_session", None)
-            if session is None:
-                adapter = getattr(bot, "_adapter", None)
-                session = getattr(adapter, "_session", None)
+            session = self._find_session_manager(bot)
             if session is None:
                 continue
             active_runs = getattr(session, "_active_runs", None)
@@ -683,7 +786,22 @@ class BotOS:
             atomic_claim,
         )
 
+        pending: set[asyncio.Task] = set()
+        try:
+            await self._poll_due_schedules(runner, owner_id, atomic_claim, pending)
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _poll_due_schedules(
+        self, runner, owner_id: str, atomic_claim: bool, pending: set[asyncio.Task],
+    ) -> None:
         while True:
+            if getattr(self, "_is_draining", False):
+                await asyncio.sleep(30)
+                continue
             try:
                 # Skip if the UI scheduler is already running (avoids double-fire)
                 ui_running = False
@@ -701,6 +819,11 @@ class BotOS:
                 # skip silently). Falls back to non-atomic get_due_jobs.
                 due = runner.claim_due_jobs(owner_id, lease_seconds=300)
                 for job in due:
+                    # Atomic claims already consumed the slot. Finish that
+                    # admitted work within the drain budget.
+                    if not atomic_claim and getattr(self, "_is_draining", False):
+                        break
+                    followups: List[_ScheduleFollowup] = []
                     import time as _time
                     _start = _time.time()
                     _status = "succeeded"
@@ -708,53 +831,62 @@ class BotOS:
                     _error = None
                     _exc: Optional[Exception] = None
                     _delivered = False
+                    # Count the run as an in-flight turn so a graceful drain
+                    # waits for it instead of cancelling it (#7126).
+                    self._running_schedules = getattr(self, "_running_schedules", 0) + 1
                     try:
-                        _result, _delivered = await self._execute_schedule_job(job)
+                        _result, _delivered = await self._execute_schedule_job(
+                            job, followups=followups
+                        )
                     except Exception as e:
                         _status = "failed"
                         _error = str(e)
                         _exc = e
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
-                        # Release the lease so it does not linger until expiry.
+                        self._running_schedules -= 1
+                    _duration = _time.time() - _start
+                    try:
+                        # Apply quota changes as part of the recorded outcome.
+                        self._apply_schedule_quota_hold(
+                            job, succeeded=_status == "succeeded", error=_exc,
+                        )
+                        runner.mark_run(
+                            job,
+                            status=_status,
+                            result=_result,
+                            error=_error,
+                            duration=_duration,
+                            delivered=_delivered,
+                        )
+                    finally:
+                        # Cancelled execution skips here so the store can
+                        # recover the abandoned reservation after expiry.
                         if atomic_claim:
                             try:
-                                runner.complete_run(job.id, owner_id)
-                                # complete_run clears the lease on disk; also
-                                # clear it in-memory so the mark_run ->
-                                # store.update(job) below does not re-write the
-                                # stale lease and block crash-recovery for
-                                # sub-lease-interval jobs.
-                                job._lease_until = 0.0
-                                job._lease_owner = None
+                                complete = getattr(runner, "complete_claim", None)
+                                if callable(complete):
+                                    complete(job, owner_id)
+                                else:
+                                    runner.complete_run(job.id, owner_id)
                             except Exception as e:
                                 logger.warning(
                                     f"BotOS: failed to release lease for job "
                                     f"{job.name}: {e}"
                                 )
-                    _duration = _time.time() - _start
-                    # Provider-quota hold: park a job past a 429/quota reset
-                    # window so this loop stops re-firing and re-failing every
-                    # tick against a benched provider — the same core decision
-                    # the gateway executor applies (issue #5386). A success
-                    # clears any prior park (the window reopened); the hold is
-                    # written by the mark_run below.
-                    self._apply_schedule_quota_hold(
-                        job, succeeded=_status == "succeeded", error=_exc,
-                    )
-                    runner.mark_run(
-                        job,
-                        status=_status,
-                        result=_result,
-                        error=_error,
-                        duration=_duration,
-                        delivered=_delivered,
-                    )
+                    # Keep the append pending without holding the run's lease
+                    # or waiting for unrelated jobs in the same tick.
+                    for followup in followups:
+                        task = asyncio.create_task(followup())
+                        pending.add(task)
+                        task.add_done_callback(pending.discard)
             except Exception as e:
                 logger.debug(f"BotOS: schedule tick error: {e}")
             await asyncio.sleep(30)
 
-    async def _execute_schedule_job(self, job) -> tuple:
+    async def _execute_schedule_job(
+        self, job, *, followups: Optional[List[_ScheduleFollowup]] = None,
+    ) -> tuple:
         """Execute a single due schedule job.
 
         Returns:
@@ -804,38 +936,97 @@ class BotOS:
         # Run the agent (restore any run-scoped model pin afterwards so it never
         # leaks into another, attended turn on the same shared agent instance).
         try:
-            result = await asyncio.to_thread(agent.chat, job.message)
+            from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
+
+            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {})
         finally:
             if _restore_pin is not None:
                 _restore_pin()
         result_str = str(result) if result else None
 
-        # Deliver using the new delivery router
         delivered = False
         delivery = job.delivery
-        if delivery:
-            # Build origin context if available
+        if delivery and result_str:
+            target = (getattr(delivery, "deliver", None) or "").strip()
             origin = None
-            if delivery.channel and delivery.channel_id:
-                origin = SessionSource(
-                    platform=delivery.channel,
-                    channel_id=delivery.channel_id
-                )
-            
-            # Determine target - use explicit target if set, otherwise "origin"
-            target = getattr(delivery, 'target', None)
-            if not target and origin:
-                target = "origin"
-            
-            if target and result_str:
+            principal = None
+            if not target or target == "origin":
+                # Legacy jobs store a direct destination in the delivery fields.
+                source = getattr(job, "origin", None) if target else None
+                if source and source.channel and source.channel_id:
+                    principal = getattr(job, "principal", None)
+                else:
+                    source = delivery
+                if source.channel and source.channel_id:
+                    src_plat, src_parsed_acct = (
+                        source.channel.split("/", 1)
+                        if "/" in source.channel
+                        else (source.channel, None)
+                    )
+                    origin = SessionSource(
+                        platform=src_plat.strip(),
+                        channel_id=source.channel_id,
+                        user_id=getattr(source, "user_id", None),
+                        thread_id=getattr(source, "thread_id", None) or None,
+                        account=getattr(source, "account", None) or (src_parsed_acct.strip() if src_parsed_acct else None),
+                    )
+                    target = "origin"
+
+            if target == "origin" and origin and getattr(delivery, "continuable", True):
+                continuations = [] if followups is None else followups
+
+                def remember_delivery(bot, destination, text):
+                    continuations.append(partial(
+                        BotOS._seed_continuable_schedule_session,
+                        bot, destination, text, prompt=job.message, principal=principal,
+                    ))
+
                 delivered = await self._delivery_router.deliver(
-                    target=target,
-                    text=result_str,
-                    origin=origin
+                    target=target, text=result_str, origin=origin, _on_delivered=remember_delivery,
                 )
+                if followups is None:
+                    for continuation in continuations:
+                        await continuation()
+            elif target:
+                delivered = await self._deliver_job_text(target, result_str, origin)
+            if target and not delivered:
+                logger.warning("BotOS: schedule job '%s' delivery failed", job.name)
 
         logger.info(f"BotOS: executed schedule job '{job.name}'")
         return (result_str, delivered)
+
+    @staticmethod
+    async def _seed_continuable_schedule_session(
+        bot: Bot, destination: SessionSource, result: str, *,
+        prompt: str, principal: Optional[str] = None,
+    ) -> None:
+        try:
+            session = BotOS._find_session_manager(bot)
+            if session is None:
+                return
+            platform, channel_id = destination.platform, destination.channel_id
+            chat_type = detect_chat_type(platform, channel_id)
+            is_shared = session._scope_for(chat_type) == "per_chat"
+            user_id = destination.user_id
+            known_recipient = chat_type == "direct" and (
+                platform in {"telegram", "whatsapp"}
+                or (platform == "slack" and channel_id.startswith("U"))
+            )
+            adapter = getattr(bot, "adapter", None) or bot
+            config = getattr(adapter, "config", None) or getattr(bot, "_config", None)
+            if user_id or is_shared or known_recipient:
+                key = session._storage_key(
+                    user_id or channel_id, account=getattr(config, "account", "") or "",
+                    chat_id=channel_id, thread_id=destination.thread_id or "", chat_type=chat_type,
+                )
+            elif principal:
+                # The scheduler stores the originating turn's canonical session identity.
+                key = principal
+            else:
+                return  # A channel ID cannot identify the sender of a per-user reply.
+            await session._append_delivered_exchange(key, _redact_outbound_text(prompt, bot), result)
+        except Exception:
+            logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
 
     @staticmethod
     def _apply_schedule_quota_hold(
@@ -999,6 +1190,7 @@ class BotOS:
                     platform=platform,
                     channel_id=chat_id,
                     thread_id=origin.get("thread_id") or None,
+                    account=origin.get("account") or None,
                 )
 
             delivered = self._run_coroutine_sync(
@@ -1115,6 +1307,9 @@ class BotOS:
                 session = self._find_session_manager(bot)
                 if session is not None and hasattr(session, "_delivery_router"):
                     session._delivery_router = self._delivery_router
+                acct = getattr(bot, "_routing_account", None)
+                if acct and session is not None and hasattr(session, "_account"):
+                    session._account = acct
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug(
                     "Failed to wire outbound messenger for %s: %s", platform, e
@@ -1389,6 +1584,95 @@ class BotOS:
             status="ok",
         )
 
+    def _wire_handoff_command(self) -> None:
+        """Register ``/handoff <target>`` on every managed bot (Issue #7730).
+
+        A handler the user already registered under ``handoff`` is kept.
+        """
+        for platform, bot in self._bots.items():
+            pending = getattr(bot, "_pending_command_handlers", None) or {}
+            adapter = getattr(bot, "_adapter", None)
+            existing = getattr(adapter, "_command_handlers", None) or {}
+            if "handoff" in pending or "handoff" in existing:
+                continue
+            on_command = getattr(bot, "on_command", None)
+            if callable(on_command):
+                on_command("handoff")(partial(self._handle_handoff_command, platform))
+
+    async def _handle_handoff_command(self, platform: str, message: Any) -> None:
+        """Move the sender's conversation to the target named after ``/handoff``.
+
+        Replies in the origin chat with where the conversation continued, or
+        why it could not move (the :class:`ThreadRef` status). Returns ``None``
+        so adapters that send a handler's return value don't reply twice.
+        """
+        text = (getattr(message, "text", "") or "").strip()
+        if text.startswith("/"):
+            # "/handoff telegram"; Slack slash commands pass only "telegram".
+            parts = text.split(maxsplit=1)
+            target = parts[1].strip() if len(parts) > 1 else ""
+        else:
+            target = text
+        sender = getattr(message, "sender", None)
+        channel = getattr(message, "channel", None)
+        user_id = str(getattr(sender, "user_id", "") or "")
+        channel_id = str(getattr(channel, "channel_id", "") or "")
+        thread_id = getattr(message, "thread_id", None)
+        origin_plat, origin_acct = (
+            platform.split("/", 1) if "/" in platform else (platform, None)
+        )
+        origin = SessionSource(
+            platform=origin_plat,
+            channel_id=channel_id,
+            user_id=user_id or None,
+            thread_id=thread_id,
+            message_id=getattr(message, "message_id", None),
+            account=origin_acct or None,
+        )
+        bot = self.get_bot(platform)
+        # Check the privileged-command policy here as well as at dispatch.
+        adapter = getattr(bot, "_adapter", None) or getattr(bot, "adapter", None)
+        policy = getattr(adapter, "_command_policy", None)
+        if policy is None:
+            # No policy on the adapter: build one from its config.
+            from ._commands import build_command_access_policy
+
+            policy = build_command_access_policy(
+                getattr(adapter, "config", None), platform
+            )
+        if not policy.is_configured:
+            # The built-in handler copies a conversation elsewhere, so it is
+            # off until the operator names who may run it. Only this handler
+            # is gated: a user's own /handoff handler keeps working.
+            reply = "/handoff is off. Set admin_users in the bot config to enable it."
+        elif not policy.can_run(user_id, "handoff"):
+            reply = "You are not permitted to run /handoff."
+        elif not target:
+            reply = "Usage: /handoff <platform | platform:channel | alias>"
+        else:
+            session = self._find_session_manager(bot) if bot else None
+            session_key = user_id
+            if session is not None and hasattr(session, "_storage_key"):
+                session_key = session._storage_key(
+                    user_id,
+                    chat_id=channel_id,
+                    thread_id=thread_id or "",
+                    chat_type=getattr(channel, "channel_type", "") or "",
+                )
+            ref = await self.handoff(
+                session_key, target, announce=False, origin=origin
+            )
+            reply = (
+                f"Continued on {ref.target}."
+                if ref.ok
+                else f"Couldn't hand off to {target}: {ref.status}."
+            )
+        try:
+            await self._delivery_router.deliver("origin", reply, origin)
+        except Exception as e:  # pragma: no cover — defensive
+            logger.warning("handoff reply delivery failed: %s", e)
+        return None
+
     def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
         """Read a session's transcript from whichever bot owns *session_key*.
 
@@ -1452,6 +1736,13 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        # Each bot turns new messages away and sends the replies of its last turns.
+        sessions = [self._find_session_manager(bot) for bot in self._bots.values()]
+        replies = asyncio.gather(
+            *[s.drain(timeout) for s in sessions if callable(getattr(s, "drain", None))],
+            return_exceptions=True,
+        )
+
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
         policy = DrainTimeoutPolicy(drain_timeout_seconds=timeout)
@@ -1469,6 +1760,8 @@ class BotOS:
                 seconds_elapsed=time.monotonic() - start,
             )
 
+        await replies
+
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)
         if callable(flush):
@@ -1483,8 +1776,10 @@ class BotOS:
         abandoned = max(0, running)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned: %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
                 abandoned,
+                abandoned - self._running_schedules,
+                self._running_schedules,
                 decision.reason,
             )
         else:
@@ -1589,7 +1884,7 @@ class BotOS:
             agent:
               name: assistant
               instructions: Be helpful
-              llm: gpt-4o-mini
+              llm: gpt-6-luna
             platforms:
               telegram:
                 token: ${TELEGRAM_BOT_TOKEN}
@@ -1600,25 +1895,39 @@ class BotOS:
               startup_grace: 60
               max_restarts_per_hour: 10
 
+        This is the lightweight BotOS dialect. A full ``gateway.yaml`` (with
+        ``channels:``/``agents:``/``routing:``/``schedules:`` …) is *not*
+        accepted here — it raises ``ValueError`` instead of being silently
+        degraded. Run such a file exactly like ``praisonai gateway start``::
+
+            from praisonai_bot import WebSocketGateway
+            asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))
+
         Args:
             path: Path to YAML config file.
 
         Returns:
             Configured BotOS instance.
+
+        Raises:
+            ValueError: If the file uses gateway-only sections.
         """
         import os
         import re
 
-        try:
-            import yaml
-        except ImportError:
-            raise ImportError("PyYAML required: pip install pyyaml")
+        from ._config_compose import load_composed_yaml
 
-        with open(path, "r") as f:
-            raw = yaml.safe_load(f)
+        try:
+            raw = load_composed_yaml(path)
+        except ImportError as exc:
+            if exc.name != "yaml":
+                raise
+            raise ImportError("PyYAML required: pip install pyyaml") from exc
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid BotOS config: {path}")
+
+        _check_botos_config_shape(raw, path)
 
         def _resolve_env(val):
             if isinstance(val, str):
@@ -1627,7 +1936,30 @@ class BotOS:
                     lambda m: os.environ.get(m.group(1), m.group(0)),
                     val,
                 )
+            if isinstance(val, list):
+                return [_resolve_env(item) for item in val]
             return val
+
+        def _resolve_platform_value(plat_name, key, val):
+            # Whole-value ``${VAR}`` and ``{source, id}`` refs go through the
+            # core SecretRef contract, matching the gateway loader (#6809).
+            from praisonaiagents.secrets import is_secret_ref, resolve_secret
+
+            whole_env = isinstance(val, str) and re.fullmatch(r"\$\{[^{}]+\}", val)
+            if not (whole_env or is_secret_ref(val)):
+                return _resolve_env(val)
+            result = resolve_secret(val)
+            if result.available and result.value:
+                return result.value
+            # Same partial-credential isolation as the gateway (#3159): skip
+            # this credential instead of handing the literal ref to the SDK.
+            logger.warning(
+                "BotOS: skipping platform '%s' because %s could not be resolved (%s)",
+                plat_name,
+                key,
+                result.detail or result.status,
+            )
+            return None
 
         # Build agent from config
         agent = None
@@ -1731,10 +2063,24 @@ class BotOS:
         for plat_name, plat_cfg in platforms_cfg.items():
             if not isinstance(plat_cfg, dict):
                 plat_cfg = {}
-            # Resolve env vars in values
-            resolved = {k: _resolve_env(v) for k, v in plat_cfg.items()}
-            token = resolved.pop("token", None)
-            bots.append(Bot(plat_name, agent=agent, token=token, **resolved))
+            if plat_cfg.get("enabled") is False:
+                continue
+            # Resolve references only in credential fields. Other settings
+            # retain ordinary interpolation and their original value shapes.
+            resolved = {}
+            for key, value in plat_cfg.items():
+                if key in (
+                    "token", "app_token", "verify_token", "app_secret", "signing_secret",
+                ) and value is not None:
+                    value = _resolve_platform_value(plat_name, key, value)
+                    if value is None:
+                        break
+                else:
+                    value = _resolve_env(value)
+                resolved[key] = value
+            else:
+                token = resolved.pop("token", None)
+                bots.append(Bot(plat_name, agent=agent, token=token, **resolved))
 
         # Parse health configuration
         health_cfg = raw.get("health")
@@ -1788,6 +2134,11 @@ class BotOS:
         # ``reliability`` or ``gateway.reliability``; the preset composes drain
         # + admission while any explicit field above still overrides it.
         reliability = raw.get("reliability", gateway_cfg.get("reliability"))
+        # Issue #6215: per-user inbound request budget. Default 0 = unlimited.
+        # Validated (not truncated) by ``build_rate_limit_policy``.
+        per_user_per_minute = raw.get(
+            "per_user_per_minute", gateway_cfg.get("per_user_per_minute", 0)
+        )
 
         return cls(
             bots=bots,
@@ -1800,6 +2151,7 @@ class BotOS:
             max_concurrent_runs_per_scope=max_concurrent_runs_per_scope,
             max_rss_mb=max_rss_mb,
             reliability=reliability,
+            per_user_per_minute=per_user_per_minute,
         )
 
     async def probe_all(self, timeout: float = 15.0) -> Dict[str, Any]:

@@ -5,6 +5,7 @@ Provides HTTP endpoints for job management.
 """
 
 import asyncio
+import json
 import logging
 from typing import Optional
 from datetime import datetime, timezone
@@ -271,7 +272,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         
         Events:
         - status: Job status updates
-        - progress: Progress percentage updates
+        - progress: Percentage, step text and step count updates
         - result: Final result (when complete)
         - error: Error message (when failed)
         """
@@ -282,7 +283,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         async def event_generator():
             """Generate SSE events for job progress."""
             last_status = None
-            last_progress = -1
+            last_progress = None
             
             # Register for progress updates
             progress_queue = asyncio.Queue()
@@ -308,30 +309,31 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
                         last_status = current_job.status
                         yield {
                             "event": "status",
-                            "data": f'{{"status": "{current_job.status.value}", "job_id": "{job_id}"}}'
+                            "data": json.dumps({"status": current_job.status.value, "job_id": job_id}),
                         }
                     
                     # Send progress update if changed
-                    if current_job.progress_percentage != last_progress:
-                        last_progress = current_job.progress_percentage
-                        yield {
-                            "event": "progress",
-                            "data": f'{{"percentage": {current_job.progress_percentage}, "step": "{current_job.progress_step or ""}"}}'
-                        }
+                    progress = {
+                        "percentage": current_job.progress_percentage,
+                        "step": current_job.progress_step or "",
+                        "steps_completed": current_job.steps_completed,
+                        "steps_total": current_job.steps_total,
+                    }
+                    if progress != last_progress:
+                        last_progress = progress
+                        yield {"event": "progress", "data": json.dumps(progress)}
                     
                     # Check if complete
                     if current_job.is_terminal:
                         if current_job.status == JobStatus.SUCCEEDED:
-                            result_str = str(current_job.result).replace('"', '\\"')[:1000]
                             yield {
                                 "event": "result",
-                                "data": f'{{"result": "{result_str}"}}'
+                                "data": json.dumps({"result": str(current_job.result)[:1000]}),
                             }
                         elif current_job.status == JobStatus.FAILED:
-                            error_str = (current_job.error or "Unknown error").replace('"', '\\"')
                             yield {
                                 "event": "error",
-                                "data": f'{{"error": "{error_str}"}}'
+                                "data": json.dumps({"error": current_job.error or "Unknown error"}),
                             }
                         elif current_job.status == JobStatus.CANCELLED:
                             yield {

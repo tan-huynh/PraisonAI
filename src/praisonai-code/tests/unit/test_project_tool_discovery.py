@@ -310,6 +310,36 @@ class TestCustomAgentToolWiring:
         # Auto-discovered project callable appended.
         assert any(callable(t) and getattr(t, "__name__", "") == "greet" for t in tools)
 
+    @pytest.mark.parametrize("tools", [None, "add", ".praisonai/tools/add.py"])
+    def test_tool_file_that_is_loaded_twice_gives_one_tool_and_no_warning(self, project, monkeypatch, caplog, tools):
+        """``run --agent X`` loads the file to find X and again to discover the tools."""
+        monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
+        monkeypatch.setenv("OPENAI_API_KEY", "test")
+        (project / "add.py").write_text(DECORATED_TOOL)
+        (project.parent / "agents").mkdir()
+        (project.parent / "agents" / "x.md").write_text("---\nname: x\ntools:\n  - add\n---\nYou help.\n")
+
+        import praisonaiagents
+        import praisonaiagents.tools.registry as registry_mod
+        from praisonai_code.cli.commands import run as run_mod
+        from praisonai_code.cli.features.custom_definitions import load_agent_from_name
+
+        monkeypatch.setattr(registry_mod, "_global_registry", registry_mod.ToolRegistry())
+        started = []
+
+        class _QuietAgent(praisonaiagents.Agent):
+            def start(self, *args, **kwargs):
+                started.append(self)
+                return "done"
+
+        monkeypatch.setattr(praisonaiagents, "Agent", _QuietAgent)
+        monkeypatch.setattr(run_mod, "_record_session_usage", lambda *a, **k: None)
+
+        run_mod._run_custom_agent(load_agent_from_name("x"), "hi", tools=tools, no_save=True)
+
+        assert [t.name for t in started[0].tools if getattr(t, "name", "") == "add"] == ["add"]
+        assert "more than one tool" not in caplog.text
+
     def test_run_custom_agent_no_discovery_without_optin(self, project, monkeypatch):
         monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
         (project / "greet.py").write_text(GREET_TOOL)
@@ -465,3 +495,72 @@ class TestResolveAllFromYamlDiscovery:
             lambda: tmp_path,
         )
         assert self._resolver().resolve_all_from_yaml({}) == {}
+
+
+class TestYamlToolKeysShared:
+    """Building and validating walk the same tool-bearing YAML keys (#5753)."""
+
+    CONFIG = {
+        "agents": {
+            "researcher": {
+                "tools": ["agent_tool"],
+                "tasks": {"t1": {"tools": [" task_tool "]}},
+            }
+        }
+    }
+
+    def test_validate_reports_task_level_tools(self, tmp_path, monkeypatch):
+        from praisonai_code.tool_resolver import ToolResolver
+
+        monkeypatch.chdir(tmp_path)
+        resolver = ToolResolver()
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
+        assert resolver.validate_yaml_tools(self.CONFIG) == ["task_tool"]
+
+    def test_build_resolves_agent_and_task_tools(self, tmp_path, monkeypatch):
+        from praisonai_code.tool_resolver import ToolResolver
+
+        monkeypatch.chdir(tmp_path)
+        resolver = ToolResolver()
+        requested = []
+        def resolve(name):
+            requested.append(name)
+            return len
+
+        monkeypatch.setattr(resolver, "resolve", resolve)
+        resolver.resolve_all_from_yaml(self.CONFIG)
+        assert sorted(requested) == ["agent_tool", "task_tool"]
+
+    def test_missing_yaml_tool_warns_once_after_trying_spellings(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from praisonai_code.tool_resolver import ToolResolver
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+        resolver = ToolResolver(sources=[])
+        config = {"agents": {"example": {"tools": ["missing-tool"]}}}
+
+        assert resolver.resolve_all_from_yaml(config) == {}
+        assert [
+            record.getMessage() for record in caplog.records
+            if record.name == "praisonai_code.tool_resolver"
+        ] == ["Tool 'missing-tool' not found"]
+        assert resolver.validate_yaml_tools(config) == ["missing-tool"]
+
+    def test_validate_accepts_task_only_local_tool(self, tmp_path, monkeypatch):
+        """A task tool the build supplies from local sources is not 'missing'."""
+        from praisonai_code.tool_resolver import ToolResolver
+
+        monkeypatch.chdir(tmp_path)
+        resolver = ToolResolver()
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
+        monkeypatch.setattr(
+            resolver, "_discover_praisonai_dir_tools", lambda: {"task_tool": len}
+        )
+        assert resolver.validate_yaml_tools(self.CONFIG) == []

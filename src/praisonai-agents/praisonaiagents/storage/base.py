@@ -112,7 +112,7 @@ class FileLock:
                     try:
                         self.lock_path.unlink()
                     except Exception:
-                        pass
+                        logger.debug("Could not remove stale lock %s", self.lock_path, exc_info=True)
                     continue
                 time.sleep(0.01)
 
@@ -125,11 +125,11 @@ class FileLock:
         if self._fd is not None:
             try:
                 os.close(self._fd)
-            except Exception:
+            except OSError:
                 pass
         try:
             self.lock_path.unlink()
-        except Exception:
+        except OSError:
             pass
         return False
 
@@ -191,6 +191,7 @@ class BaseJSONStore:
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {}
         self._backend = backend
+        self._read_failed = False
         
         if backend is None:
             # File-based storage (default)
@@ -218,7 +219,7 @@ class BaseJSONStore:
         """
         return {}
     
-    def _load(self) -> None:
+    def _load(self, *, strict: bool = False) -> None:
         """Load data from storage file or backend."""
         if self._backend is not None:
             loaded = self._backend.load(self._storage_key)
@@ -236,9 +237,19 @@ class BaseJSONStore:
             else:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
                     self._data = json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+            self._read_failed = False
+        except (UnicodeDecodeError, json.JSONDecodeError, IOError) as e:
+            self._read_failed = not isinstance(e, FileNotFoundError)
+            if strict and not isinstance(e, FileNotFoundError):
+                raise
             logger.warning(f"Failed to load {self.storage_path}: {e}")
             self._data = self._default_data()
+
+    def _load_strict(self) -> Dict[str, Any]:
+        """Load for runtime mutations; preserve failed-read errors and cache."""
+        with self._lock:
+            self._load(strict=True)
+            return self._data.copy()
     
     def _save(self) -> None:
         """Save data to storage file or backend with atomic write."""
@@ -250,6 +261,13 @@ class BaseJSONStore:
                 raise
             return
         
+        # Defaults from a failed read must not replace their unreadable source.
+        # A successful reload or explicit reset/deletion permits writes again.
+        if self._read_failed:
+            if self.storage_path.exists():
+                raise OSError(f"Refusing to overwrite unreadable record: {self.storage_path}")
+            self._read_failed = False
+
         try:
             dir_path = self.storage_path.parent
             dir_path.mkdir(parents=True, exist_ok=True)
@@ -278,7 +296,7 @@ class BaseJSONStore:
             try:
                 if 'temp_path' in locals():
                     os.remove(temp_path)
-            except Exception:
+            except OSError:
                 pass
             raise
     
@@ -312,9 +330,18 @@ class BaseJSONStore:
     
     def clear(self) -> None:
         """Clear all stored data."""
+        self._reset(self._default_data())
+
+    def _reset(self, data: Dict[str, Any]) -> None:
+        """Atomically replace data for an explicit clear, restoring guards on failure."""
         with self._lock:
-            self._data = self._default_data()
-            self._save()
+            previous_data, previous_failed = self._data, self._read_failed
+            self._data, self._read_failed = data, False
+            try:
+                self._save()
+            except BaseException:
+                self._data, self._read_failed = previous_data, previous_failed
+                raise
     
     def delete(self) -> bool:
         """
@@ -334,6 +361,7 @@ class BaseJSONStore:
                 if self.storage_path.exists():
                     self.storage_path.unlink()
                     self._data = self._default_data()
+                    self._read_failed = False
                     return True
                 return False
             except Exception as e:
@@ -380,13 +408,13 @@ def list_json_sessions(
                             elif "items" in data:
                                 info.item_count = len(data["items"])
                     except Exception:
-                        pass
+                        logger.debug("Could not count items in %s", file_path, exc_info=True)
                 elif suffix == ".jsonl":
                     try:
                         with open(file_path, "r", encoding="utf-8") as f:
                             info.item_count = sum(1 for _ in f)
                     except Exception:
-                        pass
+                        logger.debug("Could not count lines in %s", file_path, exc_info=True)
                 
                 sessions.append(info)
             except Exception as e:
@@ -435,7 +463,7 @@ def cleanup_old_sessions(
                 session.path.unlink()
                 deleted += 1
             except Exception:
-                pass
+                logger.debug("Could not delete old session %s", session.path, exc_info=True)
     
     # Check total size and delete oldest if needed
     remaining = [s for s in sessions if s.path.exists()]
@@ -450,7 +478,7 @@ def cleanup_old_sessions(
                 total_size_mb -= session.size_bytes / (1024 * 1024)
                 deleted += 1
             except Exception:
-                pass
+                logger.debug("Could not delete session %s to free space", session.path, exc_info=True)
     
     return deleted
 
@@ -484,6 +512,7 @@ class AsyncBaseJSONStore:
         self.storage_path = Path(storage_path)
         self._backend = backend
         self._data: Dict[str, Any] = {}
+        self._read_failed = False
         self._async_lock: Optional[Any] = None  # Lazy init asyncio.Lock
         self._async_lock_init: threading.Lock = threading.Lock()  # Thread-safe initialization
         
@@ -524,7 +553,12 @@ class AsyncBaseJSONStore:
                     async with aiofiles.open(self.storage_path, "r", encoding="utf-8") as f:
                         content = await f.read()
                         self._data = json.loads(content)
-                except (FileNotFoundError, json.JSONDecodeError):
+                    self._read_failed = False
+                except FileNotFoundError:
+                    self._read_failed = False
+                    self._data = self._default_data()
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._read_failed = True
                     self._data = self._default_data()
             
             return self._data.copy()
@@ -541,6 +575,10 @@ class AsyncBaseJSONStore:
                 else:
                     self._backend.save(self._storage_key, self._data)
             else:
+                if self._read_failed:
+                    if self.storage_path.exists():
+                        raise OSError(f"Refusing to overwrite unreadable record: {self.storage_path}")
+                    self._read_failed = False
                 # File-based async write. Serialise to a string FIRST, write it
                 # to a temp file, then os.replace it into place so a crash/kill
                 # mid-write cannot truncate the previous good file (writing
@@ -591,6 +629,7 @@ class AsyncBaseJSONStore:
             if self.storage_path.exists():
                 self.storage_path.unlink()
                 self._data = self._default_data()
+                self._read_failed = False
                 return True
             return False
 

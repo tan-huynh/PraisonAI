@@ -27,13 +27,16 @@ Usage:
     tool = claude.as_tool()
 """
 
+import contextlib
 import inspect
 import json
+import logging
 import os
 from typing import AsyncIterator, Dict, Any, Optional, List
 
 from .base import BaseCLIIntegration
 
+logger = logging.getLogger(__name__)
 
 # Check if Claude Code SDK is available
 CLAUDE_SDK_AVAILABLE = False
@@ -96,6 +99,11 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         self.system_prompt = system_prompt
         self.allowed_tools = allowed_tools
         self.disallowed_tools = disallowed_tools
+        if use_sdk and not CLAUDE_SDK_AVAILABLE:
+            logger.warning(
+                "use_sdk=True but claude-agent-sdk is not installed; falling back to "
+                "the 'claude' CLI subprocess. Install with: pip install claude-agent-sdk"
+            )
         self.use_sdk = use_sdk and CLAUDE_SDK_AVAILABLE
         self.model = model
         
@@ -275,6 +283,11 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         if self.allowed_tools:
             sdk_options.allowed_tools = self.allowed_tools
         
+        # Mirror the CLI's --disallowedTools so the SDK path enforces the
+        # same restriction instead of silently dropping it.
+        if self.disallowed_tools:
+            sdk_options.disallowed_tools = self.disallowed_tools
+
         if self.skip_permissions:
             sdk_options.permission_mode = 'acceptEdits'
         
@@ -304,13 +317,9 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         options.pop("output_format", None)
         cmd = self._build_command(prompt, output_format="stream-json", **options)
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def reset_session(self):
         """Reset the session state (deprecated - use continue_session=False in calls)."""

@@ -4,6 +4,7 @@ PraisonAI CLI Typer Application.
 Main Typer app that registers all command groups and handles global options.
 """
 
+import copy
 import importlib
 from enum import Enum
 from typing import Optional, Dict, Tuple, List
@@ -162,6 +163,8 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "validate": ("praisonai.cli.commands.validate", "app", "Validate YAML configuration files"),
     "acp": (".commands.acp", "app", "Agent Client Protocol server"),
     "mcp": ("praisonai_mcp.cli.commands.mcp", "app", "MCP server management"),
+    "connectors": ("praisonai_mcp.cli.commands.connectors", "app", "Connect remote MCP services (GitHub, Linear, Notion...)"),
+    "connect": ("praisonai_mcp.cli.commands.connect", "app", "Connect editors and agents (Cursor, Claude, Codex...) to PraisonAI"),
     "serve": (".commands.serve", "app", "API server management"),
     "daemon": (".commands.daemon", "app", "Warm local runtime (keeps MCP/provider clients hot)"),
     "attach": (".commands.attach", "app", "Attach to a live session on the warm runtime"),
@@ -197,6 +200,9 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "todo": (".commands.todo", "app", "Todo/task management"),
     "docs": ("praisonai.cli.commands.docs", "app", "Documentation management"),
     "commit": (".commands.commit", "app", "AI-assisted git commits"),
+    "ship": (".commands.ship", "app", "Commit, push and open a draft PR (never merges)"),
+    "steward": (".commands.steward", "app", "Watch a PR and fix checks, conflicts and comments (never merges)"),
+    "approvals": (".commands.approvals", "app", "Check a PR against .praisonai/approvals.yml"),
     "publish": (".commands.publish", "app", "Package publishing"),
     "hooks": (".commands.hooks", "app", "Hook management"),
     "rules": (".commands.rules", "app", "Rules management"),
@@ -214,24 +220,26 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "audit": ("praisonai.cli.commands.audit", "audit", "Compliance auditing"),
     "managed": ("praisonai.cli.commands.managed", "app", "Managed Agents (Anthropic cloud-hosted backend)"),
     "models": (".commands.models", "app", "List and describe available models"),
+    "decisions": (".commands.decisions", "app", "System One / Jev typed decision models"),
     "backends": (".commands.backends", "app", "List registered CLI backends"),
 
     # Resident commands — see ``_*_RESIDENT_COMMANDS`` below. Their implementation
     # lives in a sibling package, so the entry carries that package's absolute
     # module path (the dispatcher imports exactly what is written here). The
-    # entry itself is what advertises the command in ``--help``; the resident
-    # sets only decide whether it is shown/served when that package is missing.
+    # entry itself is what advertises the command in ``--help``; when that
+    # package is missing the command is listed with an install hint instead.
     "bot": ("praisonai_bot.cli.commands.bot", "app", "Messaging bots with full agent capabilities"),
     "gateway": ("praisonai_bot.cli.commands.gateway", "app", "Multi-bot WebSocket gateway server"),
     "pairing": ("praisonai_bot.cli.commands.pairing", "app", "Manage bot user pairing"),
     "identity": ("praisonai_bot.cli.commands.identity", "app", "Manage cross-platform user identity links"),
     "kanban": ("praisonai_bot.cli.commands.kanban", "app", "Kanban task management"),
-    "claw": ("praisonai_bot.cli.commands.claw", "app", "PraisonAI Dashboard (full UI)"),
+    "claw": ("praisonai_bot.cli.commands.claw", "app", "Deprecated: use 'praisonai dashboard'"),
     "mint_link": ("praisonai_bot.cli.commands.mint_link", "app", "Generate gateway magic links"),
-    "dashboard": ("praisonai.cli.commands.dashboard", "app", "Unified Dashboard (Flow + Claw + UI)"),
+    "dashboard": ("praisonai.cli.commands.dashboard", "app", "PraisonAI Dashboard: chat, agents, memory, knowledge, cron and more"),
 
     "browser": ("praisonai_browser.cli.commands.browser", "app", "Browser automation (extension bridge, CDP, Playwright)"),
     "browser-tool": (".commands.browser_tool", "app", "praisonai-tools browser automation (snapshot/click/navigate)"),
+    "computer": ("praisonai.cli.commands.computer", "app", "Real-time desktop visual guidance and computer-use agent"),
     "plugins": (".commands.plugins", "app", "Plugin management and inspection"),
     "sandbox": (".commands.sandbox", "app", "Sandbox container management"),
     "flow": ("praisonai.cli.commands.flow", "app", "Visual workflow builder (Langflow)"),
@@ -240,6 +248,18 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "port": (".commands.port", "app", "Manage port usage and resolve conflicts"),
     "up": (".commands.up", "app", "Start unified PraisonAI stack (Langfuse + Langflow)"),
 }
+
+# Commands that never build an agent skip loading the permission rules, which may
+# fetch a managed config. ``run`` loads them itself, with its flags on top.
+_SKIP_PERMISSION_RULES = frozenset({
+    "auth", "backends", "completion", "config", "models", "paths", "port",
+    "run", "traces", "uninstall", "upgrade", "usage", "version",
+})
+
+# Commands that call a model and read the ``.env`` of the working directory before
+# they look for a key (``None``: plain ``praisonai``). Commands left out read it
+# themselves (``run``, after its own flags) or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
+_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval"})
 
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
@@ -286,6 +306,7 @@ _WRAPPER_RESIDENT_COMMANDS = frozenset({
     "context",
     "recipe",
     "validate",
+    "computer",
 })
 
 # C10: Training commands implemented in ``praisonai_train.cli.commands.*``.
@@ -310,6 +331,8 @@ _BROWSER_RESIDENT_COMMANDS = frozenset({
 # C12: MCP server commands implemented in ``praisonai_mcp.cli.commands.*``.
 _MCP_RESIDENT_COMMANDS = frozenset({
     "mcp",
+    "connectors",
+    "connect",
 })
 
 # Backward-compatible alias (C7.1 name).
@@ -330,48 +353,110 @@ from praisonai_code._mcp_bridge import mcp_package_available
 from praisonai_code._deploy_bridge import deploy_package_available
 
 
+# Resident command set -> (availability probe in this module, package to install).
+# Probes are looked up by name at call time so tests can monkeypatch them here.
+_RESIDENT_OWNERS = (
+    (_WRAPPER_RESIDENT_COMMANDS, "wrapper_available", "praisonai"),
+    (_BOT_RESIDENT_COMMANDS, "bot_package_available", "praisonai-bot"),
+    (_TRAIN_RESIDENT_COMMANDS, "train_package_available", "praisonai-train"),
+    (_BROWSER_RESIDENT_COMMANDS, "browser_package_available", "praisonai-browser"),
+    (_MCP_RESIDENT_COMMANDS, "mcp_package_available", "praisonai-mcp"),
+    (_DEPLOY_RESIDENT_COMMANDS, "deploy_package_available", "praisonai-deploy"),
+)
+
+
+def _missing_package(name: str) -> Optional[str]:
+    """Package to install for resident command ``name``, or ``None`` if it is available."""
+    for names, probe, package in _RESIDENT_OWNERS:
+        if name in names and not globals()[probe]():
+            return package
+    return None
+
+
+def _install_hint_command(name: str, package: str, description: str = "") -> click.Command:
+    """A stand-in for a command whose package is not installed: one line, exit 1."""
+
+    def _hint() -> None:
+        typer.echo(f"`praisonai {name}` needs {package}: pip install {package}", err=True)
+        raise SystemExit(1)
+
+    hint = f"(needs: pip install {package})"
+    help_text = f"{description}  {hint}" if description else hint
+    return click.Command(
+        name,
+        callback=_hint,
+        help=help_text,
+        short_help=help_text,  # keep the hint in plain-click help, which truncates
+        add_help_option=False,
+        context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+    )
+
+
+# ``ctx.meta`` key set while the group prints its own command table.
+_LISTING_KEY = f"{__name__}.listing"
+
+
+def _to_click_command(ctx: Optional[click.Context], sub_app) -> click.Command:
+    """Turn a loaded ``sub_app`` into the click command to run or list.
+
+    Building every subcommand's options is about a fifth of ``praisonai --help``,
+    and the table shows none of them. So while listing, a group is built by Typer
+    from the same app without its children: the name, help and flags still come
+    from the command itself. An app Typer collapses to its only command has to be
+    built in full, as that command's help is what the table shows.
+    """
+    if isinstance(sub_app, click.Command):
+        return sub_app
+    if (
+        ctx is not None
+        and ctx.meta.get(_LISTING_KEY)
+        and isinstance(sub_app, typer.Typer)  # ``computer`` is a proxy object
+    ):
+        try:
+            from typer.main import get_group
+
+            if sub_app.registered_callback or len(sub_app.registered_commands) > 1:
+                childless = copy.copy(sub_app)
+                childless.registered_commands = []
+                childless.registered_groups = []
+                return get_group(childless)
+        except Exception:
+            pass  # only a shortcut: if Typer's internals change, build in full
+    return typer_get_command(sub_app)
+
+
 class LazyCommandGroup(TyperGroup):
     """Click Group that lazily loads subcommands from registry."""
     
+    def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Print the help, loading commands only as far as the table needs."""
+        ctx.meta[_LISTING_KEY] = True
+        try:
+            super().format_help(ctx, formatter)
+        finally:
+            del ctx.meta[_LISTING_KEY]
+
     def list_commands(self, ctx: click.Context) -> List[str]:
         """Return list of available commands without importing them."""
         # Start with commands from parent (already registered commands)
         commands = set(super().list_commands(ctx))
         
-        # Add lazy-loaded commands. Wrapper-only commands are advertised only when
-        # the ``praisonai`` wrapper is installed, so a standalone ``praisonai-code``
-        # install does not surface commands it cannot resolve.
-        wrapper_ok = wrapper_available()
-        bot_ok = bot_package_available()
-        train_ok = train_package_available()
-        browser_ok = browser_package_available()
-        mcp_ok = mcp_package_available()
-        deploy_ok = deploy_package_available()
-        commands.update(
-            name for name in _LAZY_COMMANDS
-            if (wrapper_ok or name not in _WRAPPER_RESIDENT_COMMANDS)
-            and (bot_ok or name not in _BOT_RESIDENT_COMMANDS)
-            and (train_ok or name not in _TRAIN_RESIDENT_COMMANDS)
-            and (browser_ok or name not in _BROWSER_RESIDENT_COMMANDS)
-            and (mcp_ok or name not in _MCP_RESIDENT_COMMANDS)
-            and (deploy_ok or name not in _DEPLOY_RESIDENT_COMMANDS)
-        )
-        if deploy_ok:
-            commands.update(_DEPLOY_RESIDENT_COMMANDS)
+        # Advertise the full command set on every install footprint. A resident
+        # command whose package is missing resolves to an install-hint stub in
+        # ``get_command`` (metadata only, no import), so it shows in ``--help``
+        # with a ``pip install`` hint instead of vanishing.
+        commands.update(_LAZY_COMMANDS)
+        commands.update(_DEPLOY_RESIDENT_COMMANDS)
         commands.update(_SPECIAL_COMMANDS.keys())
-        
+
         # Add retrieval commands (these are registered via register_commands)
         commands.update(["index", "query", "search"])
-        
-        # ``app`` and ``standardise``/``standardize`` are wrapper-resident (C8.2):
-        # their real implementations live in ``praisonai.cli.commands.*`` and are
-        # only resolvable via the bridge when the wrapper is installed. Advertise
-        # them only when the wrapper is available so a standalone ``praisonai-code``
-        # install does not surface a command that ``get_command`` returns ``None``
-        # for.
-        if wrapper_ok:
+        commands.update(["standardise", "standardize"])
+
+        # ``app`` is wrapper-resident (C8.2); keep it advertised only with the
+        # wrapper, since its standalone fallback is a different command.
+        if wrapper_available():
             commands.add("app")
-            commands.update(["standardise", "standardize"])
         
         return sorted(list(commands))
     
@@ -403,15 +488,23 @@ class LazyCommandGroup(TyperGroup):
         if existing is not None:
             return existing
 
+        # Resident command whose package is not installed: serve a one-line
+        # install hint (listed in ``--help``, exit 1 when invoked) and never
+        # attempt the import.
+        if name in _LAZY_COMMANDS or name in _DEPLOY_RESIDENT_COMMANDS or name in ("standardise", "standardize"):
+            owner = "standardise" if name == "standardize" else name
+            package = _missing_package(owner)
+            if package is not None:
+                description = _LAZY_COMMANDS[name][2] if name in _LAZY_COMMANDS else ""
+                if name in _DEPLOY_RESIDENT_COMMANDS:
+                    description = "Deploy agents"
+                return _install_hint_command(name, package, description)
+
         if name in _DEPLOY_RESIDENT_COMMANDS:
-            if not deploy_package_available():
-                return None
             try:
                 module = importlib.import_module(f"praisonai_deploy.cli.commands.{name}")
                 sub_app = getattr(module, "app")
-                if isinstance(sub_app, click.Command):
-                    return sub_app
-                return typer_get_command(sub_app)
+                return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
@@ -419,19 +512,6 @@ class LazyCommandGroup(TyperGroup):
         # Check regular lazy commands
         if name in _LAZY_COMMANDS:
             module_path, attr_name, _ = _LAZY_COMMANDS[name]
-            # Resident commands are implemented in a sibling package. Hide them
-            # (return ``None``, matching ``list_commands``) when that package is
-            # not installed, so a standalone install never tries the import.
-            if name in _BOT_RESIDENT_COMMANDS and not bot_package_available():
-                return None
-            if name in _TRAIN_RESIDENT_COMMANDS and not train_package_available():
-                return None
-            if name in _BROWSER_RESIDENT_COMMANDS and not browser_package_available():
-                return None
-            if name in _MCP_RESIDENT_COMMANDS and not mcp_package_available():
-                return None
-            if name in _WRAPPER_RESIDENT_COMMANDS and not wrapper_available():
-                return None
             try:
                 # The table is the single source of truth for where a command
                 # lives: resident entries carry an absolute path (``__package__``
@@ -440,9 +520,7 @@ class LazyCommandGroup(TyperGroup):
                 # this same way so a dangling path fails in CI, not at first use.
                 module = importlib.import_module(module_path, __package__)
                 sub_app = getattr(module, attr_name)
-                if isinstance(sub_app, click.Command):
-                    return sub_app
-                return typer_get_command(sub_app)
+                return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
@@ -455,17 +533,13 @@ class LazyCommandGroup(TyperGroup):
                 create_func = getattr(module, func_name)
                 sub_app = create_func()
                 if sub_app:
-                    if isinstance(sub_app, click.Command):
-                        return sub_app
-                    return typer_get_command(sub_app)
+                    return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
         
         # Handle standardise/standardize — impl in wrapper (C8.2)
         if name in ["standardise", "standardize"]:
-            if not wrapper_available():
-                return None
             return self._get_standardise_command()
         
         # Handle app command — impl in wrapper when installed (C8.2)
@@ -474,9 +548,7 @@ class LazyCommandGroup(TyperGroup):
                 try:
                     module = importlib.import_module("praisonai.cli.commands.app")
                     sub_app = getattr(module, "app")
-                    if isinstance(sub_app, click.Command):
-                        return sub_app
-                    return typer_get_command(sub_app)
+                    return _to_click_command(ctx, sub_app)
                 except (ImportError, AttributeError):
                     pass
             return self._get_app_command()
@@ -604,7 +676,7 @@ class LazyCommandGroup(TyperGroup):
         @app_group.command(name="app", context_settings={"allow_interspersed_args": False})
         def app_cmd(
             port: int = typer.Option(8000, "--port", "-p", help="Port to listen on"),
-            host: str = typer.Option("0.0.0.0", "--host", "-h", help="Host to bind to"),
+            host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to (non-loopback needs an API key)"),
             config: str = typer.Option(None, "--config", "-c", help="Path to config file (YAML)"),
             reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload for development"),
             debug: bool = typer.Option(False, "--debug", "-d", help="Enable debug mode"),
@@ -625,7 +697,7 @@ class LazyCommandGroup(TyperGroup):
                 from praisonaiagents import AgentOSConfig
             except ImportError as e:
                 console.print(f"[red]Error importing AgentOS: {e}[/red]")
-                console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
                 raise typer.Abort()
             
             # Load agents from config file if provided
@@ -660,7 +732,7 @@ class LazyCommandGroup(TyperGroup):
                 agent_app.serve()
             except ImportError as e:
                 console.print(f"[red]Missing dependency: {e}[/red]")
-                console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
                 raise typer.Abort()
             except Exception as e:
                 console.print(f"[red]Error starting server: {e}[/red]")
@@ -677,7 +749,8 @@ class LazyCommandGroup(TyperGroup):
         import yaml
         
         try:
-            with open(config_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(config_path) as f:
                 config_data = yaml.safe_load(f)
         except Exception as e:
             console.print(f"[red]Error loading config: {e}[/red]")
@@ -696,6 +769,7 @@ class LazyCommandGroup(TyperGroup):
         if agents_config:
             try:
                 from praisonaiagents import Agent
+                from .features._approval_bridge import attach_file_permissions
                 
                 for agent_data in agents_config:
                     if isinstance(agent_data, dict):
@@ -705,6 +779,7 @@ class LazyCommandGroup(TyperGroup):
                             instructions=agent_data.get('instructions', agent_data.get('goal', '')),
                             llm=agent_data.get('llm'),
                         )
+                        attach_file_permissions(agent, agent_data, config_data)
                         agents.append(agent)
                         console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
             except Exception as e:
@@ -847,6 +922,15 @@ def main_callback(
                 "Choose one of: langfuse, langextract."
             )
     
+    # Config ``permissions`` hold for every agent this command builds.
+    if ctx.invoked_subcommand not in _SKIP_PERMISSION_RULES:
+        from .features._approval_bridge import apply_user_permissions
+        apply_user_permissions(ctx=ctx)
+
+    if ctx.invoked_subcommand in _PROJECT_ENV_COMMANDS:
+        from .legacy.env_security import load_env_after_rules
+        load_env_after_rules()
+
     # Determine output mode
     if state.quiet:
         mode = OutputMode.QUIET
@@ -908,7 +992,6 @@ def main_callback(
         # (exporting OPENAI_BASE_URL) is what enables the keyless local path.
         import sys
         from praisonai_code.llm.credentials import ensure_configured_or_onboard
-        from praisonai_code._wrapper_bridge import wrapper_available
 
         # Validate the continuity flags up-front (parity with `run`) so an
         # invalid combination fails closed before any onboarding/model work
@@ -926,15 +1009,14 @@ def main_callback(
             )
             raise typer.Exit(1)
 
-        # The bare invocation only launches the wrapper-resident interactive
-        # TUI. On a bare `pip install praisonai-code` the wrapper is absent and
-        # the TUI path fails fast with its own install hint. Running the
-        # credential gate first would preempt that hint with a raw "No API key
-        # configured" exit, so only gate onboarding when the TUI can actually
-        # start and let it surface the actionable install hint otherwise.
+        # The interactive TUI is resident in praisonai-code, so the gate runs on
+        # the lean install too — no `praisonai` wrapper required (Issue #6271).
         _headless = (not sys.stdin.isatty()) or quiet
-        if wrapper_available():
-            ensure_configured_or_onboard(model=None, interactive=not _headless)
+        # Keep the gate's result: on the keyless local-first path it is the
+        # detected local model and must win over a remembered cloud default.
+        gated_model = ensure_configured_or_onboard(
+            model=None, interactive=not _headless
+        )
 
         from .interactive.async_tui import AsyncTUI, AsyncTUIConfig
 
@@ -1004,9 +1086,19 @@ def main_callback(
                         restored_model = None
             except typer.Exit:
                 raise
-            except Exception:
-                # Continuity is opt-in and best-effort; never block launch.
+            except Exception as exc:
+                # Continuity is best-effort and never blocks launch, but a
+                # requested resume that fails must not silently drop the
+                # user's context (Issue #6284).
+                sid = session or resume_id
+                target = f"session {sid}" if sid else "the last session"
+                typer.echo(
+                    f"Warning: could not resume {target} ({exc}). "
+                    "Starting a new session.",
+                    err=True,
+                )
                 resume_id = None
+                restored_model = None
 
         # Route the bare-TUI launch through the shared resolver so a user with
         # only, say, ANTHROPIC_API_KEY set is defaulted to an appropriate model
@@ -1019,7 +1111,7 @@ def main_callback(
             resolved_model = _DEFAULT_MODEL
 
         tui_config = AsyncTUIConfig(
-            model=restored_model or resolved_model,
+            model=restored_model or gated_model or resolved_model,
             show_logo=True,
             show_status_bar=state.output_format != OutputFormat.json,
             session_id=resume_id,

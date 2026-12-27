@@ -12,10 +12,14 @@ import logging
 import random
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
+_outbox_managed_send = ContextVar("outbox_managed_send", default=False)
+# A send from the outbox does not sit out a longer platform wait: the outbox can.
+_MAX_OUTBOX_WAIT = 120.0
 
 
 @dataclass
@@ -239,6 +243,13 @@ def is_recoverable_error(err: BaseException, platform: str = "") -> bool:
     
     # Platform-specific checks
     if platform == "telegram":
+        try:
+            from telegram.error import NetworkError
+        except ImportError:
+            pass  # Telegram remains an optional dependency for other adapters.
+        else:
+            if isinstance(err, NetworkError):
+                return True
         for pattern in _TELEGRAM_RECOVERABLE:
             if pattern in msg:
                 return True
@@ -549,6 +560,10 @@ class ConnectionMonitor:
         }
 
 
+# A placeholder is obsolete as soon as the final message is delivered.
+_sending_preview = ContextVar("sending_preview", default=False)
+
+
 async def deliver_with_retry(
     send_func,
     *,
@@ -568,7 +583,9 @@ async def deliver_with_retry(
         policy: Backoff configuration (defaults to BackoffPolicy())
         is_recoverable: Function to check if error is transient (defaults to is_recoverable_error)
         platform: Platform name for error classification
-        parked_store: Optional outbound DLQ for failed sends
+        parked_store: Optional outbound DLQ. It holds the reply from before the
+            first attempt until the platform took it; a store without
+            ``begin_outbound`` gets it only after the last failure
         reply_data: Optional metadata about the reply for DLQ storage
         
     Returns:
@@ -577,55 +594,60 @@ async def deliver_with_retry(
     Raises:
         The original exception if non-recoverable or max attempts exceeded
     """
+    if _sending_preview.get():
+        parked_store = None
     if policy is None:
         policy = BackoffPolicy(max_attempts=3)  # Default to 3 attempts for outbound
     
     if is_recoverable is None:
         is_recoverable = lambda e: is_recoverable_error(e, platform)
     
-    last_error = None
+    if _outbox_managed_send.get():
+        parked_store = None
+    if reply_data is None:
+        parked_store = None
     attempt = 0
-    
+    row_id: Optional[int] = None  # the stored reply; -1: a resend, whose caller keeps the row
+
+    # Asked of the type, because a mock has every attribute.
+    if hasattr(type(parked_store), "begin_outbound"):
+        try:
+            row_id = await parked_store.begin_outbound(platform=platform, **reply_data)
+        except Exception as dlq_exc:
+            logger.error(f"[{platform}] Failed to store outbound message before its send: {dlq_exc}")
+
+    async def park(error: BaseException) -> None:
+        if parked_store is None or row_id == -1:
+            return
+        reason = f"{type(error).__name__}: {error}"
+        try:
+            if row_id is None:
+                await parked_store.enqueue_outbound(platform=platform, error=reason, **reply_data)
+            else:
+                await parked_store.release_outbound(row_id, reason)
+            logger.info(f"[{platform}] Parked failed outbound message for later replay")
+        except Exception as dlq_exc:
+            logger.error(f"Failed to park outbound message: {dlq_exc}")
+
     # Handle unlimited retries when max_attempts is 0
     while True:
         attempt += 1
         try:
-            return await send_func()
+            result = await send_func()
+        except asyncio.CancelledError:
+            if row_id is not None:  # the platform may or may not have the reply
+                await park(asyncio.CancelledError("stopped during the send"))
+            raise
         except Exception as e:
-            last_error = e
-            
-            # Check if error is recoverable
-            if not is_recoverable(e):
-                # Non-recoverable, park and raise
-                if parked_store is not None and reply_data is not None:
-                    try:
-                        await parked_store.enqueue_outbound(
-                            platform=platform,
-                            error=f"{type(e).__name__}: {e}",
-                            **reply_data
-                        )
-                        logger.info(f"[{platform}] Parked failed outbound message for later replay")
-                    except Exception as dlq_exc:
-                        logger.error(f"Failed to park outbound message: {dlq_exc}")
-                raise
-            
-            # Check if we've exceeded max attempts (if limited)
-            if policy.max_attempts > 0 and attempt >= policy.max_attempts:
-                # Park the message for later replay if DLQ is configured
-                if parked_store is not None and reply_data is not None:
-                    try:
-                        await parked_store.enqueue_outbound(
-                            platform=platform,
-                            error=f"{type(e).__name__}: {e}",
-                            **reply_data
-                        )
-                        logger.info(f"[{platform}] Parked failed outbound message for later replay")
-                    except Exception as dlq_exc:
-                        logger.error(f"Failed to park outbound message: {dlq_exc}")
+            # Not worth a retry, or no attempts left: keep it for later replay.
+            if not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
+                await park(e)
                 raise
             
             # Honour a server-mandated wait if present, else generic backoff.
             mandated = server_retry_after(e)
+            if mandated is not None and mandated > _MAX_OUTBOX_WAIT and _outbox_managed_send.get():
+                raise  # the outbox keeps the message and the wait, and frees this task
             delay = mandated if mandated is not None else compute_backoff(policy, attempt)
             attempts_display = f"{attempt}/{policy.max_attempts}" if policy.max_attempts > 0 else f"{attempt}/∞"
             hint = " (server Retry-After)" if mandated is not None else ""
@@ -634,60 +656,28 @@ async def deliver_with_retry(
                 f"{e}; retrying in {delay:.1f}s{hint}"
             )
             
-            await asyncio.sleep(delay)
+            try:
+                if row_id is not None and row_id != -1:
+                    try:  # so that nobody else sends the reply during the wait
+                        await parked_store.extend_outbound(row_id, delay)
+                    except Exception as dlq_exc:
+                        logger.warning(f"[{platform}] Could not extend the stored outbound message: {dlq_exc}")
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                await park(e)  # the bot stops before the retry
+                raise
+        else:
+            if row_id is not None and row_id != -1:
+                try:
+                    await parked_store.finish_outbound(row_id)
+                except Exception as dlq_exc:
+                    logger.error(f"[{platform}] Failed to remove sent message from the store: {dlq_exc}")
+            return result
 
 
-# Error classes that dead-letter immediately regardless of age. Kept in sync
-# with praisonaiagents.gateway.PERMANENT_ERROR_CLASSES so the local fallback
-# below matches core semantics when core predates the shared policy.
-_PERMANENT_ERROR_CLASSES = ("credential", "permanent_target")
+def __getattr__(name: str) -> Any:
+    if name == "LocalDeadLetterPolicy":
+        from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
-
-@dataclass(frozen=True)
-class _LocalDeadLetterDecision:
-    """Local mirror of ``praisonaiagents.gateway.DeadLetterDecision``.
-
-    Exposes the same ``dead_letter`` / ``reason`` attributes so queue callers
-    read the result identically whether the policy came from core or from the
-    local fallback below.
-    """
-
-    dead_letter: bool
-    reason: str = ""
-
-
-@dataclass(frozen=True)
-class LocalDeadLetterPolicy:
-    """Dependency-free attempt-and-age dead-letter policy (Issue #3519).
-
-    A structural stand-in for
-    :class:`praisonaiagents.gateway.AttemptAndAgeDeadLetterPolicy`, used by the
-    durable queues when the installed core predates that symbol (the bot's
-    dependency floor ``praisonaiagents>=1.6.152`` admits releases older than the
-    policy). Without this, the queues would silently revert to attempt-only
-    dead-lettering and re-introduce the transient message loss this fix
-    prevents. An entry is dead-lettered only when it is BOTH attempt-exhausted
-    AND at least ``min_age_seconds`` old; a known-permanent ``error_class``
-    short-circuits immediately. ``min_age_seconds=0`` restores legacy
-    attempt-only behaviour.
-    """
-
-    max_attempts: int = 5
-    min_age_seconds: float = 6 * 3600
-
-    def should_dead_letter(
-        self,
-        *,
-        attempts: int,
-        first_seen_epoch: float,
-        now_epoch: float,
-        error_class: str = "",
-    ) -> _LocalDeadLetterDecision:
-        if error_class in _PERMANENT_ERROR_CLASSES:
-            return _LocalDeadLetterDecision(dead_letter=True, reason="permanent_error")
-        exhausted = attempts >= self.max_attempts
-        age = now_epoch - first_seen_epoch if first_seen_epoch else 0.0
-        old_enough = age >= self.min_age_seconds
-        if exhausted and old_enough:
-            return _LocalDeadLetterDecision(dead_letter=True, reason="attempts_and_age")
-        return _LocalDeadLetterDecision(dead_letter=False, reason="retry")
+        return AttemptAndAgeDeadLetterPolicy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

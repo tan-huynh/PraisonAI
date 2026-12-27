@@ -138,6 +138,13 @@ class Resolution:
     # anonymous ``"gateway"`` attribution.
     resolver: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        # Wire adapters can parse external verdicts before constructing a decision.
+        self.approved = self.approved is True
+        self.allow_always = self.approved and self.allow_always is True
+        self.scope_to_agent = self.scope_to_agent is not False
+        self.scope_to_args = self.scope_to_args is not False
+
 
 # ── Durable, scoped allow-list store ─────────────────────────────────
 
@@ -382,12 +389,16 @@ class PermissionAllowlist:
         path: Optional[Union[str, Path]] = None,
     ) -> None:
         self._lock = threading.Lock()
-        # In-memory mirror of grant keys (agent_id, tool_name, arg_signature)
-        self._allowed: Set[tuple] = set()
+        # In-memory mirror: (agent_id, tool_name, arg_signature) -> created_at.
+        # Stamped so the grant TTL holds on the hot path for the whole process
+        # lifetime, not only when the durable store is re-read on restart.
+        self._allowed: Dict[tuple, float] = {}
         self._store: Optional[ScopedAllowlistStore] = None
+        self._ttl_seconds = _DEFAULT_GRANT_TTL_SECONDS
         if durable:
             try:
                 self._store = store or ScopedAllowlistStore(path=path)
+                self._ttl_seconds = self._store.ttl_seconds
                 self._rehydrate()
             except Exception:
                 # Fail-closed on the persistence path: if the store cannot be
@@ -409,12 +420,20 @@ class PermissionAllowlist:
                 grant["tool_name"],
                 grant.get("arg_signature") or "",
             )
-            self._allowed.add(key)
+            self._allowed[key] = float(grant.get("created_at") or time.time())
         if self._allowed:
             logger.info(
                 "Rehydrated %d durable allow-list grant(s) from %s",
                 len(self._allowed), self._store.path,
             )
+
+    def _evict_expired_locked(self) -> None:
+        """Drop grants older than the TTL from the in-memory mirror."""
+        if self._ttl_seconds <= 0:
+            return
+        cutoff = time.time() - self._ttl_seconds
+        for key in [k for k, ts in self._allowed.items() if ts <= cutoff]:
+            del self._allowed[key]
 
     # ── Scoped API ───────────────────────────────────────────────────
     def add_scoped(
@@ -428,7 +447,7 @@ class PermissionAllowlist:
         """Add a scoped grant, persisting it when durable."""
         key = (agent_id, tool_name, arg_signature or "")
         with self._lock:
-            self._allowed.add(key)
+            self._allowed[key] = time.time()
         if self._store is not None:
             try:
                 self._store.add(
@@ -457,11 +476,17 @@ class PermissionAllowlist:
         (empty signature) covers any arguments.
         """
         sig = arg_signature or ""
+        cutoff = time.time() - self._ttl_seconds if self._ttl_seconds > 0 else None
         with self._lock:
+            # Only the candidate keys are checked (O(1)); expired ones are
+            # evicted lazily. Full sweeps happen in list()/list_scoped().
             for a in (agent_id, ANY_AGENT):
-                if (a, tool_name, "") in self._allowed:
-                    return True
-                if sig and (a, tool_name, sig) in self._allowed:
+                for key in ((a, tool_name, ""), (a, tool_name, sig) if sig else None):
+                    if key is None or key not in self._allowed:
+                        continue
+                    if cutoff is not None and self._allowed[key] <= cutoff:
+                        del self._allowed[key]
+                        continue
                     return True
         return False
 
@@ -478,12 +503,11 @@ class PermissionAllowlist:
             if arg_signature is None:
                 for key in list(self._allowed):
                     if key[0] == agent_id and key[1] == tool_name:
-                        self._allowed.discard(key)
+                        del self._allowed[key]
                         removed = True
             else:
                 key = (agent_id, tool_name, arg_signature)
-                if key in self._allowed:
-                    self._allowed.discard(key)
+                if self._allowed.pop(key, None) is not None:
                     removed = True
         if self._store is not None:
             try:
@@ -508,6 +532,7 @@ class PermissionAllowlist:
             except Exception:
                 logger.exception("Failed to list persisted grants; using memory")
         with self._lock:
+            self._evict_expired_locked()
             items = [
                 {
                     "agent_id": a,
@@ -530,7 +555,7 @@ class PermissionAllowlist:
         with self._lock:
             for key in list(self._allowed):
                 if key[1] == tool_name:
-                    self._allowed.discard(key)
+                    del self._allowed[key]
                     removed = True
         if self._store is not None:
             try:
@@ -551,6 +576,7 @@ class PermissionAllowlist:
         grants are exposed via :meth:`list_scoped` / the ``grants`` view.
         """
         with self._lock:
+            self._evict_expired_locked()
             return sorted(
                 {key[1] for key in self._allowed if key[0] == ANY_AGENT}
             )
@@ -676,6 +702,13 @@ class ExecApprovalManager:
 
     # ── Registration ──────────────────────────────────────────────────
 
+    def _is_always_allowed(self, tool_name: str, arguments: Dict[str, Any], agent_name: str) -> bool:
+        return self.allowlist.allows(
+            agent_id=agent_name or ANY_AGENT,
+            tool_name=tool_name,
+            arg_signature=make_arg_signature(arguments),
+        )
+
     async def register(
         self,
         tool_name: str,
@@ -704,11 +737,7 @@ class ExecApprovalManager:
         """
         # Fast path: already permanently allowed (scoped to this agent, its
         # argument signature, or a legacy global grant).
-        agent_id = agent_name or ANY_AGENT
-        arg_sig = make_arg_signature(arguments)
-        if self.allowlist.allows(
-            agent_id=agent_id, tool_name=tool_name, arg_signature=arg_sig,
-        ):
+        if self._is_always_allowed(tool_name, arguments, agent_name):
             loop = asyncio.get_running_loop()
             future: asyncio.Future = loop.create_future()
             future.set_result(Resolution(approved=True, reason="allow-always"))
@@ -778,7 +807,7 @@ class ExecApprovalManager:
             try:
                 from praisonaiagents.approval import ApprovalRequest
 
-                await self._store.persist(
+                save = loop.create_task(self._store.persist(
                     request_id,
                     ApprovalRequest(
                         tool_name=tool_name,
@@ -791,7 +820,24 @@ class ExecApprovalManager:
                         ),
                     ),
                     expires_at=time.time() + self._ttl,
-                )
+                ))
+                await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # The caller never got the request id, so nobody else can settle
+                # this request. Let the write land first, then deny it.
+                self._bg_tasks.add(save)
+                save.add_done_callback(self._on_bg_task_done)
+                try:
+                    await self.flush()
+                finally:
+                    self.resolve(
+                        request_id,
+                        Resolution(approved=False, reason="cancelled",
+                                   resolver="gateway:cancel"),
+                        system=True,
+                    )
+                await self.flush()
+                raise
             except Exception:
                 logger.exception(
                     "Failed to persist approval %s to durable store", request_id
@@ -805,11 +851,21 @@ class ExecApprovalManager:
 
     # ── Resolution ────────────────────────────────────────────────────
 
-    def resolve(self, request_id: str, resolution: Resolution) -> bool:
+    def resolve(
+        self,
+        request_id: str,
+        resolution: Resolution,
+        *,
+        system: bool = False,
+    ) -> bool:
         """Resolve a pending request.  Returns ``True`` if found.
 
         This is intentionally synchronous so it can be called from any
         thread (e.g. a Starlette request handler).
+
+        ``system`` marks an internal terminal decision (timeout/cancellation)
+        that must not be blocked by per-request reviewer custody: the turn is
+        gone, so the durable row must be settled rather than left pending.
         """
         with self._lock:
             req = self._pending.pop(request_id, None)
@@ -821,8 +877,13 @@ class ExecApprovalManager:
         # reviewers, only one of them may resolve it. Re-insert the request on
         # rejection so an authorised reviewer can still resolve it later (the
         # atomic pop above preserves first-answer-wins between authorised
-        # reviewers).
-        if req.authorized_reviewers and resolution.resolver not in req.authorized_reviewers:
+        # reviewers). Internal terminal decisions (timeout/cancel) bypass this
+        # because no human is answering and the row must not be left pending.
+        if (
+            not system
+            and req.authorized_reviewers
+            and resolution.resolver not in req.authorized_reviewers
+        ):
             with self._lock:
                 self._pending.setdefault(request_id, req)
             logger.warning(
@@ -861,7 +922,7 @@ class ExecApprovalManager:
 
         approver = resolution.resolver or "gateway"
 
-        if resolution.allow_always:
+        if resolution.allow_always is True and resolution.approved is True:
             # Scope the grant safely-by-default: to the requesting agent unless
             # the resolver explicitly widened it, and optionally to its
             # argument signature. ``ANY_AGENT`` (a global grant) is only used
@@ -961,6 +1022,17 @@ class ExecApprovalManager:
             logger.exception(
                 "Failed to persist resolution for %s to durable store", request_id
             )
+
+    async def flush(self, timeout: float = 5.0) -> None:
+        """Wait for the store writes started on this event loop.
+
+        A sync agent asks for approval on a loop that closes as soon as the
+        answer is in, which would drop a write that has not started yet.
+        """
+        loop = asyncio.get_running_loop()
+        writes = [t for t in list(self._bg_tasks) if t.get_loop() is loop]
+        if writes:
+            await asyncio.wait(writes, timeout=timeout)
 
     def _on_bg_task_done(self, task: "asyncio.Task") -> None:
         """Drop the task ref and surface any error from the durable write."""
@@ -1064,8 +1136,14 @@ class ExecApprovalManager:
 
     # ── Query API ─────────────────────────────────────────────────────
 
-    def list_pending(self) -> List[Dict[str, Any]]:
-        """List all pending requests as JSON-serialisable dicts."""
+    def list_pending(self, visible_to: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List pending requests as JSON-serialisable dicts.
+
+        ``visible_to`` scopes the listing to one operator identity: a request
+        bound to ``authorized_reviewers`` is only listed for those reviewers,
+        so an operator never sees another team's tool name/arguments. Unbound
+        requests stay visible to everyone. ``None`` lists everything.
+        """
         with self._lock:
             self._prune()
             return [
@@ -1079,6 +1157,9 @@ class ExecApprovalManager:
                     "age_seconds": round(time.time() - r.created_at, 1),
                 }
                 for r in self._pending.values()
+                if visible_to is None
+                or not r.authorized_reviewers
+                or visible_to in r.authorized_reviewers
             ]
 
     def get_pending(self, request_id: str) -> Optional[PendingRequest]:

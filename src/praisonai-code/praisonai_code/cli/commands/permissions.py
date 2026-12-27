@@ -10,8 +10,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-import click
+import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from praisonaiagents.permissions import (
@@ -24,16 +25,20 @@ from praisonaiagents.permissions import (
 console = Console()
 
 
-@click.group()
-def permissions():
-    """Manage tool execution permissions and approval rules."""
-    pass
+# A Typer app, not a plain click group: Typer 0.26+ ships its own copy of
+# click and does not recognise the exit and error signals of the real one.
+permissions = typer.Typer(
+    help="Manage tool execution permissions and approval rules.",
+    no_args_is_help=True,
+    add_completion=False,
+)
 
 
 def get_project_permissions_dir() -> str:
-    """Get the project-scoped permissions directory."""
-    project_dir = os.getcwd()
-    return os.path.join(project_dir, ".praisonai", "permissions")
+    """Get this project's permissions directory (in the user store)."""
+    from praisonai_code.cli.approval_backend import user_permissions_dir
+
+    return user_permissions_dir(os.getcwd())
 
 
 @permissions.command(name="list")
@@ -80,11 +85,12 @@ def list_rules():
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=100, help="Rule priority (higher = checked first)")
-def allow(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def allow(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(100, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add an ALLOW rule for the specified pattern.
     
     Examples:
@@ -109,11 +115,12 @@ def allow(pattern: str, agent: Optional[str], description: Optional[str], priori
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=100, help="Rule priority (higher = checked first)")
-def deny(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def deny(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(100, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add a DENY rule for the specified pattern.
     
     Examples:
@@ -138,11 +145,12 @@ def deny(pattern: str, agent: Optional[str], description: Optional[str], priorit
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=50, help="Rule priority (higher = checked first)")
-def ask(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def ask(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(50, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add an ASK rule for the specified pattern.
     
     Examples:
@@ -165,9 +173,87 @@ def ask(pattern: str, agent: Optional[str], description: Optional[str], priority
     console.print(f"[yellow]✓ Added ASK rule for pattern: {pattern}[/yellow]")
 
 
+@permissions.command(name="test")
+def test_target(
+    target: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Evaluate as a specific agent"),
+    as_json: bool = typer.Option(False, "--json", help="Output the decision as JSON"),
+):
+    """Show the effective decision for a tool call, without running it.
+
+    TARGET is "<tool>:<argument>", the same form the live approval uses.
+    It is checked against this project's rules with PermissionManager.check().
+    Order: persistent approvals, then rules (highest priority first),
+    otherwise the default is ask. Shell commands are split into their
+    sub-commands, and a deny on any part wins.
+
+    Source is one of: rule, approval, sub-operations (every part of a
+    compound shell command allowed), default, or safety-gate (built-in
+    checks such as secret-file reads or unparseable shell).
+
+    Examples:
+        praisonai permissions test "bash:rm -rf build"
+        praisonai permissions test "read:.env" --json
+    """
+    tool, sep, arg = target.partition(":")
+    tool = tool.strip()
+    # Trim the space after a shell prefix only; file arguments are kept
+    # exactly as the live backend would see them.
+    if sep and f"{tool}:" in PermissionManager._SHELL_PREFIXES:
+        arg = arg.lstrip()
+    target = f"{tool}{sep}{arg}" if sep else target.strip()
+
+    storage_dir = get_project_permissions_dir()
+    if os.path.isdir(storage_dir):
+        result = PermissionManager(storage_dir=storage_dir).check(target, agent_name=agent)
+    else:
+        # No project store yet: evaluate against an empty one without
+        # creating .praisonai/ (PermissionManager makes its storage dir).
+        import tempfile
+        with tempfile.TemporaryDirectory() as empty_dir:
+            result = PermissionManager(storage_dir=empty_dir).check(target, agent_name=agent)
+
+    rule = result.rule
+    if rule is not None:
+        source = "rule"
+    elif result.approved is not None:
+        source = "approval"
+    elif result.action == PermissionAction.ALLOW:
+        # Compound shell command whose sub-operations were all allowed.
+        source = "sub-operations"
+    elif "No matching rule" in result.reason:
+        source = "default"
+    else:
+        # Built-in gate: unparseable/expanding shell, secret read, etc.
+        source = "safety-gate"
+
+    if as_json:
+        print(json.dumps({
+            "target": target,
+            "decision": result.action.value,
+            "source": source,
+            "rule_id": rule.id if rule else None,
+            "pattern": rule.pattern if rule else None,
+            "agent": agent,
+            "reason": result.reason,
+        }, indent=2))
+        return
+
+    color = {
+        PermissionAction.ALLOW: "green",
+        PermissionAction.DENY: "red",
+        PermissionAction.ASK: "yellow",
+    }.get(result.action, "white")
+    console.print(f"Target:   {escape(target)}")
+    console.print(f"Decision: [{color}]{result.action.value}[/{color}]")
+    console.print(f"Source:   {source}")
+    if rule is not None:
+        console.print(f"Rule:     {rule.id[:8]} ({escape(rule.pattern)}, priority {rule.priority})")
+    console.print(f"Reason:   {escape(result.reason)}")
+
+
 @permissions.command()
-@click.argument("rule_id")
-def remove(rule_id: str):
+def remove(rule_id: str = typer.Argument(...)):
     """Remove a permission rule by ID (use 'list' to see IDs)."""
     permissions_dir = get_project_permissions_dir()
     manager = PermissionManager(storage_dir=permissions_dir)
@@ -197,9 +283,13 @@ def remove(rule_id: str):
 
 
 @permissions.command()
-@click.confirmation_option(prompt="Are you sure you want to reset all permission rules?")
-def reset():
+def reset(
+    yes: bool = typer.Option(False, "--yes", help="Confirm the action without prompting."),
+):
     """Reset all permission rules (requires confirmation)."""
+    if not yes:
+        typer.confirm("Are you sure you want to reset all permission rules?", abort=True)
+
     permissions_dir = get_project_permissions_dir()
     
     rules_file = os.path.join(permissions_dir, "rules.json")
@@ -242,8 +332,7 @@ def export():
 
 
 @permissions.command()
-@click.argument("file", type=click.Path(exists=True))
-def import_rules(file: str):
+def import_rules(file: Path = typer.Argument(..., exists=True, path_type=str)):
     """Import permission rules from JSON file."""
     permissions_dir = get_project_permissions_dir()
     manager = PermissionManager(storage_dir=permissions_dir)

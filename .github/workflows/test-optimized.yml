@@ -3,18 +3,25 @@ name: Optimized Test Suite
 on: 
   push:
     branches: [ main, develop ]
-    paths:
-      - 'src/**'
+    paths: &watched
+      - 'src/praisonai/**'
+      - 'src/praisonai-agents/**'
+      - 'src/praisonai-code/**'
+      - 'src/praisonai-bot/**'
+      - 'src/praisonai-train/**'
+      - 'src/praisonai-browser/**'
+      - 'src/praisonai-mcp/**'
+      - 'src/praisonai-sandbox/**'
+      - 'src/praisonai-deploy/**'
+      - 'scripts/check_c*_imports.sh'
+      - 'scripts/audit_hybrid_modules.py'
       - 'pyproject.toml'
       - '.github/workflows/test-optimized.yml'
+      - '.github/actions/install-monorepo-packages/**'
   pull_request:
     branches: [ main, develop ]
-    paths:
-      - 'src/**'
-      - 'pyproject.toml'
-      - '.github/workflows/test-optimized.yml'
+    paths: *watched
   schedule:
-    # Nightly extended tests at 3 AM UTC
     - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
@@ -29,6 +36,10 @@ on:
           - extended
           - nightly
 
+concurrency:
+  group: optimized-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   PYTHONPATH: ${{ github.workspace }}/src/praisonai-agents
   # Test gating environment variables
@@ -38,11 +49,12 @@ env:
 jobs:
   # ============================================
   # SMOKE TESTS - Fast unit tests, no network
-  # Target: <= 2 minutes
+  # Each package is also checked in an environment of its own, holding only
+  # that package and its dependencies.
   # ============================================
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
       with:
@@ -52,21 +64,16 @@ jobs:
       with:
         python-version: '3.11'
     
-    - name: Cache pip packages
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-smoke-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-smoke-
-          ${{ runner.os }}-pip-
+    - name: Install UV
+      run: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     
     - name: Install minimal dependencies
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout prompt_toolkit
+      run: uv pip install --system pytest pytest-asyncio pytest-timeout prompt_toolkit
     - uses: ./.github/actions/install-monorepo-packages
       with:
+        use-uv: "true"
         agents-extras: ".[all]"
         wrapper-extras: ".[chat,code]"
     
@@ -74,7 +81,7 @@ jobs:
       env:
         PRAISONAI_TEST_TIER: smoke
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
       shell: bash
       run: |
         set -euo pipefail
@@ -88,21 +95,27 @@ jobs:
           tests/unit/test_c13_sandbox_backward_compat.py \
           tests/unit/test_c14_deploy_backward_compat.py \
           -q --tb=line --timeout=30 --maxfail=5
-        python -m pytest tests/unit/cli/ \
+        # Core Tests runs the full CLI suite. Exercise startup and command
+        # routing here with the smaller wrapper install used by smoke.
+        python -m pytest \
+          tests/unit/cli/test_main_dispatcher.py::TestVersionShortCircuit \
+          tests/unit/cli/test_main_dispatcher.py::TestCommandRegistryNoDrift \
+          tests/unit/cli/test_main_dispatcher_unknown_command.py \
+          tests/unit/cli/test_main_utf8_stdio.py \
+          tests/unit/cli/test_typer_cli.py::TestTyperApp \
           ../praisonai-bot/tests/unit/cli/test_onboard_command.py \
           ../praisonai-bot/tests/unit/cli/test_onboard_non_interactive.py \
           -m "not slow and not network" \
           -q --tb=line \
           --timeout=30 \
           --ignore=tests/fixtures \
-          --ignore=tests/unit/cli/test_message_queue.py \
           --maxfail=5
 
     - name: Run praisonai-agents subscription-auth smoke tests
       env:
         PRAISONAI_TEST_TIER: smoke
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
         OPENAI_API_KEY: 'test-key'
       shell: bash
       run: |
@@ -116,8 +129,11 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-code-standalone
-        /tmp/praisonai-code-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-code
+        # --no-sources: tool.uv.sources names a non-editable praisonaiagents, which
+        # clashes with the editable one here. Same in the standalone steps below.
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-code-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-code-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-code
         /tmp/praisonai-code-standalone/bin/python -c "
         import praisonai_code
         from praisonai_code.cli.configuration.resolver import ConfigResolver
@@ -147,7 +163,8 @@ jobs:
         done
         echo "C7 hot-path import gate ok"
         bash "$GITHUB_WORKSPACE/scripts/check_c7_imports.sh"
-        # Standalone actions run (no wrapper); default run/chat require praisonai
+        # Standalone actions run (no wrapper); default run renders in-process
+        # since #5644; chat/TUI too since #6271
         set +e
         RUN_OUT=$(timeout 90 /tmp/praisonai-code-standalone/bin/praisonai-code run --output actions "Say hello in one word" 2>&1)
         RUN_CODE=$?
@@ -162,26 +179,39 @@ jobs:
         DEFAULT_RUN=$(timeout 15 /tmp/praisonai-code-standalone/bin/praisonai-code run "hi" 2>&1)
         set -e
         echo "$DEFAULT_RUN" | tail -10
-        if ! echo "$DEFAULT_RUN" | grep -qi 'install praisonai'; then
-          echo "FAIL: default run should prompt for praisonai wrapper install"
+        if echo "$DEFAULT_RUN" | grep -q "requires the praisonai wrapper"; then
+          echo "FAIL: standalone default run still gates on the wrapper (issue #5644)"
           exit 1
         fi
-        echo "default run wrapper gate ok"
+        if echo "$DEFAULT_RUN" | grep -q "No module named 'praisonai'"; then
+          echo "FAIL: standalone default run hit a wrapper import error"
+          exit 1
+        fi
+        if ! echo "$DEFAULT_RUN" | grep -qi 'praisonai setup'; then
+          echo "FAIL: standalone default run should reach the in-process credential gate"
+          exit 1
+        fi
+        echo "standalone default run in-process ok"
         set +e
         CHAT_RUN=$(timeout 10 /tmp/praisonai-code-standalone/bin/praisonai-code chat 2>&1)
         set -e
         echo "$CHAT_RUN" | tail -10
-        if ! echo "$CHAT_RUN" | grep -qi 'install praisonai'; then
-          echo "FAIL: chat should prompt for praisonai wrapper install"
+        if echo "$CHAT_RUN" | grep -qE "No module named .praisonai'|install praisonai(\[|[[:space:]]|$)"; then
+          echo "FAIL: standalone chat still gates on the praisonai wrapper (issue #6271)"
           exit 1
         fi
-        echo "chat wrapper gate ok"
+        if ! echo "$CHAT_RUN" | grep -qi 'praisonai setup'; then
+          echo "FAIL: standalone chat should reach the in-process credential gate"
+          exit 1
+        fi
+        echo "standalone chat in-process ok"
 
     - name: Standalone praisonai-bot smoke (C9)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-bot-standalone
-        /tmp/praisonai-bot-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-bot
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-bot-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-bot-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-bot
         /tmp/praisonai-bot-standalone/bin/python -c "
         from praisonai_bot._version import __version__ as pkg_version
         import praisonai_bot
@@ -208,8 +238,9 @@ jobs:
     - name: Standalone praisonai-train smoke (C10)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-train-standalone
-        /tmp/praisonai-train-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-train
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-train-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-train-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-train
         /tmp/praisonai-train-standalone/bin/python -c "
         import sys
         from praisonai_train._version import __version__ as pkg_version
@@ -227,13 +258,14 @@ jobs:
         import praisonai_train.cli.commands.train as train_cmd
         print('train command module imports ok', train_cmd.app)
         "
-        bash "$GITHUB_WORKSPACE/scripts/check_c10_train_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" train
 
     - name: Standalone praisonai-browser smoke (C11)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-browser-standalone
-        /tmp/praisonai-browser-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-browser
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-browser-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-browser-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-browser
         /tmp/praisonai-browser-standalone/bin/python -c "
         import sys
         from praisonai_browser._version import __version__ as pkg_version
@@ -246,14 +278,16 @@ jobs:
         print('browser standalone ok', praisonai_browser.__version__, server_cls.__name__)
         "
         /tmp/praisonai-browser-standalone/bin/praisonai-browser --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c11_browser_imports.sh"
-        python -m pytest src/praisonai-browser/tests/browser/test_protocol_compliance.py -q -m "not network"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" browser
+        python -m pytest src/praisonai-browser/tests -q -m "not network"
 
+    # Core Tests runs the MCP server, sandbox, and deployment suites.
     - name: Standalone praisonai-mcp smoke (C12)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-mcp-standalone
-        /tmp/praisonai-mcp-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-mcp
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-mcp-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-mcp-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-mcp
         /tmp/praisonai-mcp-standalone/bin/python -c "
         import sys
         from praisonai_mcp._version import __version__ as pkg_version
@@ -264,14 +298,14 @@ jobs:
         print('mcp standalone ok', praisonai_mcp.__version__)
         "
         /tmp/praisonai-mcp-standalone/bin/praisonai-mcp --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c12_mcp_imports.sh"
-        python -m pytest src/praisonai-mcp/tests/mcp_server -q -m "not network"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" mcp
 
     - name: Standalone praisonai-sandbox smoke (C13)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-sandbox-standalone
-        /tmp/praisonai-sandbox-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-sandbox
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-sandbox-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-sandbox-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-sandbox
         /tmp/praisonai-sandbox-standalone/bin/python -c "
         from praisonai_sandbox._version import __version__ as pkg_version
         import praisonai_sandbox
@@ -281,14 +315,14 @@ jobs:
         print('sandbox standalone ok', praisonai_sandbox.__version__)
         "
         /tmp/praisonai-sandbox-standalone/bin/praisonai-sandbox --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c13_sandbox_imports.sh"
-        python -m pytest src/praisonai-sandbox/tests -q -m "not network"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" sandbox
 
     - name: Standalone praisonai-deploy smoke (C14)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-deploy-standalone
-        /tmp/praisonai-deploy-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-deploy
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-deploy-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-deploy-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-deploy
         /tmp/praisonai-deploy-standalone/bin/python -c "
         from praisonai_deploy._version import __version__ as pkg_version
         import praisonai_deploy
@@ -297,24 +331,19 @@ jobs:
         print('deploy standalone ok', praisonai_deploy.__version__)
         "
         /tmp/praisonai-deploy-standalone/bin/praisonai-deploy --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c14_deploy_imports.sh"
-        python -m pytest src/praisonai-deploy/tests -q -m "not network"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" deploy
 
     - name: Audit hybrid module imports (C8 full stack)
-      run: |
-        set -euo pipefail
-        pip install -q -e src/praisonai-agents -e src/praisonai-code -e src/praisonai-bot -e src/praisonai-train -e src/praisonai-browser -e src/praisonai-mcp -e src/praisonai-sandbox -e src/praisonai-deploy -e src/praisonai
-        python scripts/audit_hybrid_modules.py
+      run: python scripts/audit_hybrid_modules.py
     
     - name: Smoke Test Summary
       if: always()
       run: echo "✅ Smoke tests completed"
 
-  # ============================================
-  # MAIN TESTS - Unit + safe integration
-  # Target: <= 5 minutes
-  # ============================================
+  # Core Tests runs the wrapper units in PRs. Publish coverage from branch,
+  # scheduled and manual runs.
   main:
+    if: github.event_name != 'pull_request' && github.event.inputs.tier != 'smoke'
     needs: smoke
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -331,29 +360,28 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     
-    - name: Cache pip packages
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-main-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-main-
-          ${{ runner.os }}-pip-
+    - name: Install UV
+      run: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     
     - name: Install dependencies
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout pytest-cov pytest-xdist
+      run: uv pip install --system pytest pytest-asyncio pytest-timeout pytest-cov pytest-xdist
     - uses: ./.github/actions/install-monorepo-packages
       with:
+        use-uv: "true"
         agents-extras: ".[all]"
         wrapper-extras: ".[crewai,autogen,ui,chat]"
+    - name: Install the TypeScript parser for parity fixtures
+      run: |
+        npm install --prefix "$RUNNER_TEMP/parity-ts" --no-audit --no-fund typescript@5.7.3
+        echo "PARITY_TS_NODE_MODULES=$RUNNER_TEMP/parity-ts/node_modules" >> "$GITHUB_ENV"
     
     - name: Run Main Tests
       env:
         PRAISONAI_TEST_TIER: main
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
         OPENAI_API_KEY: 'test-key'
         ANTHROPIC_API_KEY: 'test-key'
         GOOGLE_API_KEY: 'test-key'
@@ -368,7 +396,6 @@ jobs:
           --ignore=tests/fixtures \
           --ignore=tests/e2e \
           --ignore=tests/live \
-          --ignore=tests/unit/jobs \
           --ignore=tests/unit/test_langflow_components.py \
           --cov=praisonai \
           --cov-report=xml \
@@ -388,21 +415,32 @@ jobs:
   # OPENAI LIVE TESTS - Real OpenAI API calls
   # Only runs if OPENAI_API_KEY secret is set
   # Safe for forks (skips gracefully if no key)
+  # Billed: nightly, manual dispatch, and PRs labelled `run-live` only.
+  # Running on every PR push (about 60 runs a day) emptied the key's credit.
+  # To run on a PR: add the label, then push a commit (a re-run keeps the old
+  # label list), or dispatch this workflow on the PR branch.
   # ============================================
   openai-live:
     needs: smoke
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.tier != 'smoke') ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'run-live'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
-    # This job always runs but steps are conditional on secret availability
+    # Unconfigured repositories skip the live steps.
     
     steps:
     - name: Check if OpenAI key is available
       id: check-key
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: |
-        if [ -n "${{ secrets.OPENAI_API_KEY }}" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+        if [ -n "$OPENAI_API_KEY" ]; then
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ OPENAI_API_KEY not set - skipping live tests"
         fi
     
@@ -445,15 +483,16 @@ jobs:
         PRAISONAI_LIVE_TESTS: '1'
         PRAISONAI_TEST_PROVIDERS: 'openai'
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        OPENAI_MODEL_NAME: ${{ secrets.OPENAI_MODEL_NAME || 'gpt-4o-mini' }}
+        # Pinned like the other jobs: the OPENAI_MODEL_NAME secret names a model
+        # this key's project cannot use (403 model_not_found).
+        OPENAI_MODEL_NAME: gpt-6-luna
       run: |
         cd src/praisonai
         python -m pytest tests/ \
           -m "provider_openai or real" \
           -v --tb=short \
           --timeout=120 \
-          --ignore=tests/fixtures \
-          || echo "Some OpenAI tests failed"
+          --ignore=tests/fixtures
     
     - name: Skip notice
       if: steps.check-key.outputs.has_key == 'false'
@@ -471,11 +510,13 @@ jobs:
     steps:
     - name: Check if Anthropic key is available
       id: check-key
+      env:
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       run: |
-        if [ -n "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+        if [ -n "$ANTHROPIC_API_KEY" ]; then
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ ANTHROPIC_API_KEY not set - skipping tests"
         fi
     
@@ -533,9 +574,9 @@ jobs:
         GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       run: |
         if [ -n "$GOOGLE_API_KEY" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ GOOGLE_API_KEY not set - skipping tests"
         fi
     
@@ -593,9 +634,9 @@ jobs:
         GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       run: |
         if [ -n "$GROQ_API_KEY" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ GROQ_API_KEY not set - skipping tests"
         fi
     
@@ -652,9 +693,9 @@ jobs:
         XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
       run: |
         if [ -n "$XAI_API_KEY" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ XAI_API_KEY not set - skipping tests"
         fi
     
@@ -711,9 +752,9 @@ jobs:
         COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
       run: |
         if [ -n "$COHERE_API_KEY" ]; then
-          echo "has_key=true" >> $GITHUB_OUTPUT
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
-          echo "has_key=false" >> $GITHUB_OUTPUT
+          echo "has_key=false" >> "$GITHUB_OUTPUT"
           echo "⚠️ COHERE_API_KEY not set - skipping tests"
         fi
     
@@ -958,22 +999,19 @@ jobs:
   # TEST SUMMARY
   # ============================================
   test-summary:
-    needs: [smoke, main, extended-ollama]
+    needs: [smoke, main, openai-live, extended-anthropic, extended-google, extended-groq, extended-xai, extended-cohere, extended-ollama, legacy-unit]
     if: always()
     runs-on: ubuntu-latest
     
     steps:
     - name: Test Summary
       run: |
-        echo "# 📊 Test Suite Summary" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
-        echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
-        echo "| Smoke | ${{ needs.smoke.result }} |" >> $GITHUB_STEP_SUMMARY
-        echo "| Main | ${{ needs.main.result }} |" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "## Test Tiers" >> $GITHUB_STEP_SUMMARY
-        echo "- **smoke**: Fast unit tests, no network (≤2 min)" >> $GITHUB_STEP_SUMMARY
-        echo "- **main**: Unit + integration, no network (≤5 min)" >> $GITHUB_STEP_SUMMARY
-        echo "- **openai-live**: OpenAI API tests (when key available)" >> $GITHUB_STEP_SUMMARY
-        echo "- **extended-***: Provider-specific tests (nightly)" >> $GITHUB_STEP_SUMMARY
+        {
+          echo "## Test jobs"
+          echo
+          echo '| Job | Status |'
+          echo '|-----|--------|'
+          jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$JOB_RESULTS"
+        } >> "$GITHUB_STEP_SUMMARY"
+      env:
+        JOB_RESULTS: ${{ toJSON(needs) }}

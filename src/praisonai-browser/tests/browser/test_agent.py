@@ -13,7 +13,7 @@ class TestBrowserAgent:
         """Test agent initialization with defaults."""
         agent = BrowserAgent()
         
-        assert agent.model == "gpt-4o-mini"
+        assert agent.model == "gpt-6-luna"
         assert agent.max_steps == 20
         assert agent.verbose is False
         assert agent._agent is None  # Lazy initialization
@@ -345,4 +345,126 @@ class TestConsentDialogHandling:
         
         # Should contain the error prominently
         assert "Element not found" in prompt or "FAILED" in prompt
+
+
+class TestGpt6LunaVisionSupport:
+    """Regression tests ensuring default gpt-6-luna retains vision support."""
+
+    def test_diagnostics_recognizes_gpt6_luna_vision(self):
+        from praisonai_browser.diagnostics import check_vision_capability, DiagnosticStatus
+
+        res = check_vision_capability("gpt-6-luna")
+        assert res.status == DiagnosticStatus.PASS
+        assert res.details["vision_capable"] is True
+
+    def test_browser_agent_sends_screenshot_with_gpt6_luna_and_max_completion_tokens(self):
+        import sys
+        import types
+
+        agent = BrowserAgent()  # default: gpt-6-luna
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"thought": "done", "action": "done", "done": true}')
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg)],
+                usage=types.SimpleNamespace(total_tokens=10),
+            )
+
+        fake_litellm = types.SimpleNamespace(completion=_fake_completion)
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
+            action = agent.process_observation({
+                "task": "Verify vision",
+                "url": "https://example.com",
+                "title": "Example",
+                "step_number": 1,
+                "elements": [],
+                "screenshot": "AAAA",
+            })
+
+        assert action["done"] is True
+        assert captured["model"] == "gpt-6-luna"
+        assert captured.get("max_completion_tokens") == 500
+        assert "max_tokens" not in captured
+        # Hidden reasoning would be paid from the 500 tokens above.
+        assert captured.get("reasoning_effort") == "none"
+        assert captured.get("allowed_openai_params") == ["reasoning_effort"]
+
+    @pytest.mark.parametrize(("model", "expected"), [
+        ("gpt-4o", {"max_tokens": 200}),
+        ("gemini/gemini-3.8-flash", {"max_tokens": 200}),
+        ("gpt-6.2-sol", {"max_completion_tokens": 200}),
+        ("openai/gpt-6-luna", {"max_completion_tokens": 200, "reasoning_effort": "none",
+                               "allowed_openai_params": ["reasoning_effort"]}),
+    ])
+    def test_action_verification_request(self, model, expected):
+        import asyncio
+        import sys
+        import types
+        from praisonai_browser.cdp_agent import CDPBrowserAgent
+
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"success": true, "confidence": 0.9}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        browser = CDPBrowserAgent(model=model, record_session=False)
+        with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_completion)}):
+            result = asyncio.run(browser._verify_action_success({"action": "click"}, "AA", "BB"))
+
+        assert result["confidence"] == 0.9
+        assert captured.pop("model") == model
+        captured.pop("messages")
+        assert captured == expected
+
+    @pytest.mark.parametrize("model", ["gpt-4-turbo-preview", "gpt-4", "azure/gpt-4-turbo-preview"])
+    def test_action_verification_is_skipped_for_a_text_only_model(self, model):
+        """No screenshot goes to a model, or a provider, the caller did not pick."""
+        import asyncio
+        import sys
+        import types
+        from unittest.mock import Mock
+        from praisonai_browser.cdp_agent import CDPBrowserAgent
+
+        completion = Mock()
+        browser = CDPBrowserAgent(model=model, record_session=False)
+        with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=completion)}):
+            result = asyncio.run(browser._verify_action_success({"action": "click"}, "AA", "BB"))
+
+        completion.assert_not_called()
+        assert result["reason"] == "Vision not supported by model"
+
+    def test_check_api_key_valid_request_fits_the_model(self):
+        import sys
+        import types
+        from praisonai_browser.diagnostics import check_api_key_valid, DiagnosticStatus
+
+        calls = []
+
+        def _fake_completion(**kwargs):
+            calls.append(kwargs)
+            msg = types.SimpleNamespace(content="ok")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        fake_litellm = types.SimpleNamespace(completion=_fake_completion)
+
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
+            res_4o = check_api_key_valid("gpt-4o")
+            res_luna = check_api_key_valid("gpt-6-luna")
+
+        assert res_4o.status == DiagnosticStatus.PASS
+        assert res_luna.status == DiagnosticStatus.PASS
+        assert calls[0]["model"] == "gpt-4o"
+        assert calls[0].get("max_tokens") == 5
+        assert "max_completion_tokens" not in calls[0]
+        assert calls[1]["model"] == "gpt-6-luna"
+        assert calls[1].get("max_completion_tokens") == 16
+        assert calls[1].get("reasoning_effort") == "none"
+        assert calls[1].get("allowed_openai_params") == ["reasoning_effort"]
+        assert "max_tokens" not in calls[1]
+
+
 

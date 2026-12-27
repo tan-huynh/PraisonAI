@@ -14,8 +14,9 @@ Design principles:
 import asyncio
 import concurrent.futures
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
+import time
 import uuid
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Protocol
@@ -23,7 +24,7 @@ from dataclasses import dataclass, field
 from ..errors import ToolExecutionError
 from ..trace.context_events import copy_context_to_callable
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _probe_on_progress(execute_tool_fn: Callable) -> bool:
@@ -82,6 +83,61 @@ class ToolCancelledError(Exception):
     """Raised when a tool call is aborted via the cancel token."""
 
 
+class ToolCapacityError(Exception):
+    """Raised when too many tool workers are already orphaned (timed out).
+
+    This is distinct from :class:`ToolTimeoutError`: the new call never ran
+    because the process is already saturated with abandoned workers, rather than
+    the tool itself exceeding its deadline. Surfacing it separately lets the
+    model and operators distinguish worker exhaustion from a genuinely slow tool.
+    """
+
+
+# Refuse new workers only once enough existing tools have missed their
+# deadlines. Calls already admitted can still miss their deadlines together.
+_TIMEOUT_POOL_MAX = 32
+_timeout_orphans: set[threading.Event] = set()
+_timeout_lock = threading.Lock()
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
+    """Run a context-preserving daemon worker until the tool deadline."""
+    orphans = _timeout_orphans
+    with _timeout_lock:
+        if len(orphans) >= _TIMEOUT_POOL_MAX:
+            raise ToolCapacityError("too many timed-out tool workers")
+
+    invoke = copy_context_to_callable(fn)
+    done = threading.Event()
+    box: Dict[str, Any] = {}
+    deadline = time.monotonic() + timeout_s
+
+    def _target() -> None:
+        try:
+            box["result"] = invoke()
+        except BaseException as error:  # noqa: BLE001 — propagated to caller
+            box["error"] = error
+        finally:
+            with _timeout_lock:
+                abandoned = done in orphans
+                orphans.discard(done)
+                box["finished"] = time.monotonic()
+                done.set()
+            if (abandoned or box["finished"] > deadline) and inspect.iscoroutine(box.get("result")):
+                box["result"].close()
+
+    threading.Thread(target=_target, daemon=True, name="tool-timeout").start()
+    done.wait(max(0, deadline - time.monotonic()))
+    with _timeout_lock:
+        if not done.is_set():
+            orphans.add(done)
+        if box.get("finished", float("inf")) > deadline:
+            raise ToolTimeoutError("tool timed out")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
 @dataclass
 class ToolProgress:
     """Incremental progress update emitted by a running tool.
@@ -117,9 +173,20 @@ class DeferredToolResult:
     Attributes:
         handle_id: Identifier for the background job (used to resolve later).
         note: Message shown to the model now, e.g. "queued job 42".
+        external: Set when an external tool deferred: its late result is marked
+            as external content too, like the note.
     """
     handle_id: str
     note: str = "started; will resolve later"
+    external: bool = False
+
+    def late_message(self, function_name: str, value: Any) -> str:
+        """The text of the follow-up message that brings the final ``value``."""
+        text = f"{value}"
+        if self.external:
+            from .trust import fence_text
+            text = fence_text(text)
+        return f"[deferred:{function_name}] {text}"
 
 
 @dataclass
@@ -149,6 +216,9 @@ class ToolResult:
     progress: List[ToolProgress] = field(default_factory=list)
     deferred: Optional[DeferredToolResult] = None
     error_kind: str = "error"
+
+    # For the chat history alone (not a field): the turn ended before this result was in.
+    _cut_short = False
 
     @property
     def is_deferred(self) -> bool:
@@ -196,19 +266,10 @@ def _resolve_value(value: Any) -> Any:
     """
     if not inspect.iscoroutine(value):
         return value
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(value)
-    # Inside a running loop: run the coroutine to completion on its own loop
-    # in a dedicated worker thread to avoid nesting event loops.
-    import concurrent.futures as _futures
-
-    def _runner() -> Any:
-        return asyncio.run(value)
-
-    with _futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_runner).result()
+    # Single shared bridge: copies contextvars and surfaces the coroutine's
+    # errors unchanged, whether or not a loop is already running on this thread.
+    from ..utils.async_bridge import run_coroutine_from_any_context
+    return run_coroutine_from_any_context(value, timeout=None)
 
 
 def _cancel_requested(cancel_token: Any) -> bool:
@@ -229,6 +290,17 @@ def _cancel_requested(cancel_token: Any) -> bool:
         except Exception:
             return False
     return False
+
+
+def _mark_cut_short(result: ToolResult, cancel_token: Any) -> ToolResult:
+    """A tool that reports an error once its turn is over was left behind or never started.
+
+    It may also be the tool's own error, so ``error_kind`` stays as it was.
+    """
+    value = result.result
+    if isinstance(value, dict) and value.get("error") and _cancel_requested(cancel_token):
+        result._cut_short = True
+    return result
 
 
 def run_single_tool_call(
@@ -266,26 +338,36 @@ def run_single_tool_call(
 
     timeout_s = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else None
     if timeout_s is None:
-        return _run_tool_body(tool_call, execute_tool_fn, on_progress)
+        return _mark_cut_short(_run_tool_body(tool_call, execute_tool_fn, on_progress), cancel_token)
 
-    # Bounded execution: run on a dedicated worker so a hung tool cannot block
-    # the turn indefinitely. Python threads cannot be force-killed, so on
-    # expiry the worker is abandoned (daemon pool) and a typed timeout result
-    # is returned to the model.
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(
-        copy_context_to_callable(_run_tool_body),
-        tool_call,
-        execute_tool_fn,
-        on_progress,
-    )
+    # Bounded execution: run on a dedicated daemon worker so a hung tool can
+    # neither block the turn indefinitely nor hold the interpreter open at exit.
+    # Python threads cannot be force-killed, so on expiry the worker is
+    # abandoned and a typed timeout result is returned to the model. A shared
+    # worker count refuses new work once too many workers have missed their
+    # deadlines, while healthy timed calls can still run concurrently.
     try:
-        result = fut.result(timeout=timeout_s)
-        pool.shutdown(wait=False)
-        return result
-    except concurrent.futures.TimeoutError:
-        # Abandon the worker without waiting; do not block the turn.
-        pool.shutdown(wait=False)
+        return _mark_cut_short(_run_with_timeout(
+            lambda: _run_tool_body(tool_call, execute_tool_fn, on_progress),
+            timeout_s,
+        ), cancel_token)
+    except ToolCapacityError as cap_err:
+        # Distinct from a timeout: the tool never ran because the process is
+        # already saturated with abandoned (hung) workers. Report it separately
+        # so the model/operator can tell exhaustion from a slow tool.
+        logger.error(
+            f"Tool '{tool_call.function_name}' refused: {cap_err}"
+        )
+        return ToolResult(
+            function_name=tool_call.function_name,
+            arguments=tool_call.arguments,
+            result={"error": "capacity", "tool": tool_call.function_name},
+            tool_call_id=tool_call.tool_call_id,
+            is_ollama=tool_call.is_ollama,
+            error=cap_err,
+            error_kind="capacity",
+        )
+    except ToolTimeoutError:
         logger.error(
             f"Tool '{tool_call.function_name}' timed out after {timeout_ms}ms"
         )
@@ -494,6 +576,8 @@ class ParallelToolCallExecutor:
                 timeout_ms=timeout_ms, cancel_token=cancel_token,
             )
         
+        from ..agent.turn_lock import awaited
+
         # Use ThreadPoolExecutor for sync tools. Per-tool timeout/cancellation
         # is enforced inside run_single_tool_call, so a hung tool resolves to a
         # typed timeout result rather than blocking collection indefinitely.
@@ -501,7 +585,7 @@ class ParallelToolCallExecutor:
             # Submit all tool calls with context propagation
             future_to_index = {
                 # Preserve contextvars (tracing/session context) across worker threads.
-                executor.submit(copy_context_to_callable(_execute_single_tool), tool_call): i
+                executor.submit(copy_context_to_callable(awaited(_execute_single_tool, batch=True)), tool_call): i
                 for i, tool_call in enumerate(tool_calls)
             }
             
@@ -713,3 +797,8 @@ def resolve_deferred(handle_id: str, value: Any) -> bool:
     resolve_deferred(info.job_id, info.result))``.
     """
     return get_deferred_resolver().resolve(handle_id, value)
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+ToolCallExecutorProtocol = ToolCallExecutor

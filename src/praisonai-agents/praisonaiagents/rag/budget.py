@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from ..context.budgeter import MODEL_LIMITS as _CANONICAL_LIMITS
+from ..context.budgeter import litellm_model_info as _litellm_model_info
+from ..context.tokens import estimate_tokens_heuristic
 
 
 # RAG-specific context windows not present in the canonical budgeter table
@@ -33,10 +35,10 @@ _RAG_EXTRA_CONTEXT_WINDOWS: Dict[str, int] = {
     "claude-sonnet-4": 200000,
 
     # Google models
-    "gemini-pro": 32768,
-    "gemini-1.0-pro": 32768,
-    "gemini-2.5-pro": 1000000,
-    "gemini-2.5-flash": 1000000,
+    "gemini-pro": 32760,
+    "gemini-1.0-pro": 32760,
+    "gemini-2.5-pro": 1048576,
+    "gemini-2.5-flash": 1048576,
 
     # Mistral models
     "mistral-large": 128000,
@@ -55,7 +57,7 @@ _RAG_EXTRA_CONTEXT_WINDOWS: Dict[str, int] = {
     "llama-4-scout": 10000000,
 
     # DeepSeek models
-    "deepseek-chat": 64000,
+    "deepseek-chat": 131072,
     "deepseek-coder": 64000,
     "deepseek-r1": 64000,
 
@@ -102,7 +104,15 @@ def get_model_context_window(model_name: Optional[str]) -> int:
     """
     if not model_name:
         return DEFAULT_CONTEXT_WINDOW
-    
+
+    # litellm's model data first (no litellm import), as the budgeter does;
+    # the static table below is only the fallback (X-03).
+    info = _litellm_model_info(model_name.strip())
+    if info:
+        limit = info.get("max_input_tokens") or info.get("max_tokens")
+        if limit:
+            return int(limit)
+
     # Normalize model name
     model_lower = model_name.lower().strip()
     
@@ -285,11 +295,28 @@ def estimate_tokens(text: str) -> int:
     Returns:
         Estimated token count
     """
-    if not text:
-        return 0
-    # Average of 4 characters per token for English
-    # This is a conservative estimate
-    return len(text) // 4 + 1
+    # Delegate to the canonical estimator so dense (CJK/non-ASCII) text is not
+    # under-counted ~5x and over-filled past the budget.
+    return estimate_tokens_heuristic(text)
+
+
+def _truncate_to_tokens(text: str, max_tokens: int, estimator=None) -> str:
+    """Return the longest prefix of ``text`` whose estimate fits ``max_tokens``.
+
+    Binary-searches on the (monotonic) estimator instead of assuming
+    ~4 chars/token, which overshoots the budget for dense (CJK) text.
+    """
+    estimator = estimator or estimate_tokens
+    if max_tokens <= 0 or not text:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimator(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
 
 
 class DefaultBudgetEnforcer:
@@ -340,9 +367,12 @@ class DefaultBudgetEnforcer:
                 # Try to fit partial chunk if there's remaining space
                 remaining = available - used_tokens
                 if remaining > 100:  # Only if meaningful space remains
-                    # Truncate text to fit
-                    chars_to_keep = remaining * 4  # Approximate
-                    truncated_text = text[:chars_to_keep]
+                    # Truncate text to fit, leaving room for the "..." suffix
+                    truncated_text = _truncate_to_tokens(
+                        text,
+                        remaining - self._token_estimator("..."),
+                        self._token_estimator,
+                    )
                     if truncated_text:
                         truncated_chunk = {
                             **chunk,

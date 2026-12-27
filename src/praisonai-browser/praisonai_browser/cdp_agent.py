@@ -15,8 +15,28 @@ import json
 import logging
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
+from urllib.parse import quote
+from uuid import uuid4
+
+from .cdp_utils import js_string
 
 logger = logging.getLogger("praisonai.browser.cdp_agent")
+
+_CDP_TIMEOUT = 30
+# GPT families that accept images. Plain gpt-4 and gpt-3.5 do not.
+_GPT_VISION_MODELS = ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "gpt-6")
+
+
+def _image_model(model: str) -> str:
+    """Return the model, or gpt-6-luna for a GPT model that cannot take images."""
+    name = model.lower()
+    if "gpt" in name and (
+        "gpt-4-turbo-preview" in name  # text only, unlike gpt-4-turbo
+        or not any(m in name for m in _GPT_VISION_MODELS)
+    ):
+        return "gpt-6-luna"
+    return model
+
 
 # Suppress verbose LiteLLM and HTTP client debug logs
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -89,6 +109,59 @@ class CDPPageState:
     overlay_info: Optional[Dict[str, Any]] = None  # Info about blocking overlays/dialogs
 
 
+class _StartupNavigation:
+    """Track the current document and its pending redirect in the selected main frame."""
+
+    def __init__(self, frame_id: str):
+        self.frame_id = frame_id
+        self._before_reply: Optional[list[tuple[str, Dict]]] = []
+        self._committed_loader: Optional[str] = None
+        self._pending_loader: Optional[str] = None
+        self._redirect_url: Optional[str] = None
+
+    def bind_request(self, loader_id: Optional[str], previous_loader: str) -> None:
+        if loader_id:
+            self._pending_loader = loader_id
+        else:
+            self._committed_loader = previous_loader
+        events, self._before_reply = self._before_reply, None
+        for method, params in events or ():
+            self.observe(method, params)
+
+    def allows(self, loader_id: str) -> bool:
+        return loader_id == self._committed_loader or loader_id == self._pending_loader
+
+    def observe(self, method: str, params: Dict) -> None:
+        frame = params["frame"] if method == "Page.frameNavigated" else params
+        if frame.get("id" if method == "Page.frameNavigated" else "frameId") != self.frame_id:
+            return
+        if self._before_reply is not None:
+            if len(self._before_reply) >= 32:
+                raise RuntimeError("Too many main-frame changes before Chrome navigation replied")
+            self._before_reply.append((method, params))
+            return
+
+        if method == "Page.frameNavigated":
+            loader_id = frame["loaderId"]
+            if loader_id == self._pending_loader:
+                self._committed_loader, self._pending_loader = loader_id, None
+            elif loader_id != self._committed_loader:
+                self._committed_loader, self._pending_loader = None, None
+            self._redirect_url = None
+        elif method == "Page.frameRequestedNavigation":
+            self._redirect_url = None
+            if (self._committed_loader and params.get("disposition") == "currentTab"
+                    and params.get("reason") in ("scriptInitiated", "metaTagRefresh", "httpHeaderRefresh")):
+                self._redirect_url = params.get("url")
+        else:
+            loader_id = params.get("loaderId")
+            if self._redirect_url and self._redirect_url == params.get("url") and loader_id:
+                self._pending_loader = loader_id
+            elif loader_id and loader_id != self._pending_loader:
+                self._pending_loader = None
+            self._redirect_url = None
+
+
 class CDPBrowserAgent:
     """Browser agent using direct CDP control (no extension required).
     
@@ -106,7 +179,7 @@ class CDPBrowserAgent:
     def __init__(
         self,
         port: int = 9222,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 15,
         verbose: bool = False,
         max_retries: int = 3,
@@ -147,6 +220,7 @@ class CDPBrowserAgent:
         self.video_fps = video_fps
         self.verify_actions = verify_actions
         self.ws = None
+        self._startup_navigation: Optional[_StartupNavigation] = None
         self._message_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
         self._session_manager = None
@@ -157,78 +231,137 @@ class CDPBrowserAgent:
         self._video_encoder = None  # FFmpegVideoEncoder instance
         self._screencast_active = False
     
-    async def _get_targets(self) -> List[Dict]:
-        """Get Chrome debugger targets."""
+    async def _get_targets(self, *, create_blank: Optional[str] = None) -> List[Dict]:
+        """List Chrome targets, or create a blank tab."""
         try:
             import aiohttp
         except ImportError:
             raise ImportError("aiohttp required: pip install aiohttp")
         
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"http://localhost:{self.port}/json") as resp:
+        endpoint = f"http://127.0.0.1:{self.port}/json"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_CDP_TIMEOUT)) as session:
+            if create_blank:
+                async with session.put(endpoint + "/new?" + quote(create_blank, safe=":"), allow_redirects=False) as resp:
+                    if resp.status != 200:
+                        raise ConnectionError("Chrome could not create a blank tab")
+                    return [await resp.json()]
+            async with session.get(endpoint, allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise ConnectionError(f"Chrome not responding on port {self.port}")
                 return await resp.json()
-    
-    async def _connect_to_page(self, url: Optional[str] = None) -> str:
-        """Connect to a page target or create new one."""
+
+    async def _connect_to_page(self, url: Optional[str] = None, target_id: Optional[str] = None) -> str:
+        """Attach without reloading a selected or sole page, or navigate a blank tab to url.
+
+        With a destination, reuse only an unambiguous about:blank target.
+        Otherwise create a new tab and use the ID returned by Chrome.
+        """
         try:
-            import websockets
-        except ImportError:
-            raise ImportError("websockets required: pip install websockets")
-        
-        targets = await self._get_targets()
-        
-        # Find an existing page target
-        # Accept even chrome:// pages like newtab since we'll navigate away
-        page = None
-        for t in targets:
-            if t.get("type") == "page":
-                url = t.get("url", "")
-                # Skip extension pages but allow newtab and other regular pages
-                if url.startswith("chrome-extension://"):
-                    continue
-                page = t
-                break
-        
-        if not page:
-            # No suitable page, need to create one via browser target
-            browser = next((t for t in targets if t.get("type") == "browser"), None)
-            if browser:
-                # Create new tab via Target.createTarget
-                async with websockets.connect(browser["webSocketDebuggerUrl"]) as ws:
-                    await ws.send(json.dumps({
-                        "id": 1,
-                        "method": "Target.createTarget",
-                        "params": {"url": url or "https://www.google.com"}
-                    }))
-                    response = json.loads(await ws.recv())
-                    target_id = response.get("result", {}).get("targetId")
-                    if target_id:
-                        targets = await self._get_targets()
-                        page = next((t for t in targets if t.get("id") == target_id), None)
-        
-        if not page:
-            raise RuntimeError("No page target available")
-        
-        # Connect to page
+            return await asyncio.wait_for(self._open_page(url, target_id), _CDP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError("Timed out waiting for the Chrome page") from exc
+
+    async def _open_page(self, url: Optional[str], target_id: Optional[str]) -> str:
         import websockets
+
+        pages = [
+            t for t in await self._get_targets()
+            if t.get("type") == "page" and not t.get("url", "").startswith("chrome-extension://")
+        ]
+        blank_url = None
+        if target_id is not None:
+            if url:
+                raise ValueError("An explicit target requires start_url=None")
+            page = next((p for p in pages if p["id"] == target_id), None)
+            if page is None:
+                raise RuntimeError("Selected Chrome tab is no longer available")
+        elif url:
+            # Only a single blank tab is safe to reuse. Never overwrite a live page.
+            blanks = [p for p in pages if p.get("url") == "about:blank"]
+            if len(blanks) == 1:
+                page = blanks[0]
+            else:
+                blank_url = f"about:blank#{uuid4().hex}"
+                page = (await self._get_targets(create_blank=blank_url))[0]
+        elif len(pages) == 1:
+            page = pages[0]
+        else:
+            raise RuntimeError("Attach requires exactly one eligible page target")
+
+        expected_url = blank_url or page["url"]
         self.ws = await websockets.connect(page["webSocketDebuggerUrl"])
-        
-        # Enable required domains
+        target = (await self._send("Target.getTargetInfo"))["targetInfo"]
+        if (target["targetId"] != page["id"] or target["type"] != "page"
+                or target["url"] != expected_url):
+            raise RuntimeError("Chrome page target changed before attachment")
+
         await self._send("Page.enable")
         await self._send("DOM.enable")
         await self._send("Runtime.enable")
-        
-        # Navigate if URL provided
-        if url:
-            await self._send("Page.navigate", {"url": url})
-            await asyncio.sleep(2)  # Wait for load
-        
-        return page.get("url", "")
-    
+        frame = await self._main_frame()
+        if not url:
+            self._initial_loader = frame["loaderId"]
+            return target["url"]
+
+        # Another controller can claim the blank tab while the domains are enabled.
+        if frame["url"] + frame.get("urlFragment", "") != expected_url:
+            raise RuntimeError("Chrome page changed before navigation")
+
+        self._startup_navigation = _StartupNavigation(frame["id"])
+        navigation = await self._send("Page.navigate", {"url": url})
+        if navigation.get("errorText") or navigation.get("isDownload"):
+            raise RuntimeError(f"Chrome navigation failed: {navigation.get('errorText') or 'download'}")
+
+        self._initial_frame_id = navigation["frameId"]
+        if self._initial_frame_id != self._startup_navigation.frame_id:
+            raise RuntimeError("Chrome navigation changed the main frame")
+        self._startup_navigation.bind_request(navigation.get("loaderId"), frame["loaderId"])
+        return await self._wait_for_document(
+            self._initial_frame_id, url, frame["loaderId"] if navigation.get("loaderId") else None,
+        )
+
+    async def _wait_for_document(self, frame_id: str, url: str, previous_loader: Optional[str] = None) -> str:
+        while True:
+            frame = await self._main_frame()
+            if frame["id"] != frame_id or frame.get("unreachableUrl"):
+                raise RuntimeError("Chrome navigation did not reach the requested page")
+            if frame["loaderId"] != previous_loader:
+                if self._startup_navigation is None or not self._startup_navigation.allows(frame["loaderId"]):
+                    raise RuntimeError("Chrome page changed during startup")
+                final_url = frame["url"] + frame.get("urlFragment", "")
+                if final_url != url and not final_url.startswith(("https://", "http://")):
+                    raise RuntimeError("Chrome redirected to a non-web destination")
+                ready = await self._send("Runtime.evaluate", {
+                    "expression": "['interactive', 'complete'].includes(document.readyState)",
+                })
+                if ready["result"].get("value") is True:
+                    # The frame may have navigated while Runtime.evaluate was in flight.
+                    confirmed = await self._main_frame()
+                    if (confirmed["id"] == frame_id and confirmed["loaderId"] == frame["loaderId"]
+                            and not confirmed.get("unreachableUrl")
+                            and confirmed["url"] + confirmed.get("urlFragment", "") == final_url):
+                        self._initial_loader = frame["loaderId"]
+                        return final_url
+            await asyncio.sleep(0.05)
+
+    async def _main_frame(self) -> Dict:
+        return (await self._send("Page.getFrameTree"))["frameTree"]["frame"]
+
+    async def _require_initial_document(self, initial_url: str, *, before: str) -> None:
+        # A reload can replace the document without changing its URL.
+        frame = await self._main_frame()
+        if (frame["loaderId"] != self._initial_loader
+                or frame["url"] + frame.get("urlFragment", "") != initial_url):
+            raise RuntimeError(f"Chrome page changed before the first {before}")
+
     async def _send(self, method: str, params: Optional[Dict] = None) -> Dict:
-        """Send CDP command and wait for response."""
+        """Bound the whole exchange, including unrelated CDP events."""
+        try:
+            return await asyncio.wait_for(self._command(method, params), _CDP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError(f"Timed out waiting for {method}") from exc
+
+    async def _command(self, method: str, params: Optional[Dict]) -> Dict:
         self._message_id += 1
         msg_id = self._message_id
         
@@ -241,6 +374,11 @@ class CDPBrowserAgent:
         # Wait for response with matching ID
         while True:
             response = json.loads(await self.ws.recv())
+            event = response.get("method")
+            if self._startup_navigation is not None and event in (
+                "Page.frameNavigated", "Page.frameRequestedNavigation", "Page.frameStartedNavigating",
+            ):
+                self._startup_navigation.observe(event, response["params"])
             if response.get("id") == msg_id:
                 if "error" in response:
                     raise RuntimeError(f"CDP error: {response['error']}")
@@ -257,16 +395,14 @@ class CDPBrowserAgent:
         - Overlay/modal detection for consent dialogs
         - Prioritized consent button extraction
         """
-        # Get URL and title
-        result = await self._send("Runtime.evaluate", {
-            "expression": "JSON.stringify({url: location.href, title: document.title})"
-        })
-        info = json.loads(result.get("result", {}).get("value", "{}"))
-        
-        # Enhanced interactive elements extraction with overlay detection
+        # Read all fields in one evaluation so a redirect cannot mix documents.
         elements_js = """
         (() => {
-            const result = { elements: [], overlay: null };
+            const result = {
+                url: location.href, title: document.title,
+                viewport: {width: window.innerWidth, height: window.innerHeight},
+                elements: [], overlay: null
+            };
             
             // Detect blocking overlay/modal (cookie consent, etc.)
             const overlaySelectors = [
@@ -455,17 +591,11 @@ class CDPBrowserAgent:
         if self.debug and overlay_info and overlay_info.get("detected"):
             logger.info(f"[DEBUG] Overlay/dialog detected: {overlay_info.get('type')} - {overlay_info.get('selector')}")
         
-        # Get viewport
-        result = await self._send("Runtime.evaluate", {
-            "expression": "JSON.stringify({width: window.innerWidth, height: window.innerHeight})"
-        })
-        viewport = json.loads(result.get("result", {}).get("value", "{}"))
-        
         return CDPPageState(
-            url=info.get("url", ""),
-            title=info.get("title", ""),
+            url=page_data.get("url", ""),
+            title=page_data.get("title", ""),
             elements=elements,
-            viewport=viewport,
+            viewport=page_data.get("viewport", {}),
             overlay_info=overlay_info
         )
     
@@ -604,10 +734,18 @@ class CDPBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
+                from ._protocol_bridge import resolve_type_value
+
+                value = resolve_type_value(action)
+                if not isinstance(value, str) or not value:
+                    return {
+                        "success": False,
+                        "error": "type action requires nonempty 'value' or 'text'",
+                    }
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
                     "expression": (
-                        f"(function(){{const el=document.querySelector('{selector}');"
+                        f"(function(){{const el=document.querySelector({js_string(selector)});"
                         f"if(!el)return false;el.focus();return true;}})()"
                     ),
                     "returnByValue": True
@@ -649,7 +787,7 @@ class CDPBrowserAgent:
                 result = await self._send("Runtime.evaluate", {
                     "expression": f"""
                         (function() {{
-                            const el = document.querySelector('{selector}');
+                            const el = document.querySelector({js_string(selector)});
                             if (!el) return null;
                             const rect = el.getBoundingClientRect();
                             return {{x: rect.x + rect.width/2, y: rect.y + rect.height/2}};
@@ -679,7 +817,7 @@ class CDPBrowserAgent:
                     # Fallback to JS click; verify the selector matched an element
                     click_result = await self._send("Runtime.evaluate", {
                         "expression": (
-                            f"(function(){{const el=document.querySelector('{selector}');"
+                            f"(function(){{const el=document.querySelector({js_string(selector)});"
                             f"if(!el)return false;el.click();return true;}})()"
                         ),
                         "returnByValue": True
@@ -704,7 +842,7 @@ class CDPBrowserAgent:
                 # Focus element and clear its value entirely; verify it matched
                 clear_result = await self._send("Runtime.evaluate", {
                     "expression": (
-                        f"(function(){{const el=document.querySelector('{selector}');"
+                        f"(function(){{const el=document.querySelector({js_string(selector)});"
                         f"if(!el)return false;el.focus();el.value='';"
                         f"el.dispatchEvent(new Event('input',{{bubbles:true}}));return true;}})()"
                     ),
@@ -721,6 +859,9 @@ class CDPBrowserAgent:
             else:
                 return {"success": False, "error": f"Unknown action: {action_type}"}
                 
+        except asyncio.TimeoutError:
+            # Chrome may have applied the input before the acknowledgement timed out.
+            raise
         except Exception as e:
             return {"success": False, "error": str(e)}
     
@@ -813,6 +954,8 @@ class CDPBrowserAgent:
                 import base64
                 image_bytes = base64.b64decode(result["data"])
                 self._video_encoder.write_frame(image_bytes)
+        except asyncio.TimeoutError:
+            raise
         except Exception as e:
             if self.debug:
                 logger.warning(f"Failed to capture frame: {e}")
@@ -824,21 +967,19 @@ class CDPBrowserAgent:
             Path to output video if successful
         """
         video_path = None
-        
         try:
             if self._screencast_active:
                 await self._send("Page.stopScreencast", {})
-                self._screencast_active = False
-                
-            if self._video_encoder:
-                video_path = self._video_encoder.finish()
-                if video_path and self.debug:
-                    logger.info(f"[DEBUG] Video saved: {video_path}")
-                self._video_encoder = None
-                
         except Exception as e:
             logger.warning(f"Error stopping screencast: {e}")
-        
+        finally:
+            self._screencast_active = False
+            encoder, self._video_encoder = self._video_encoder, None
+            if encoder:
+                try:
+                    video_path = encoder.finish()
+                except Exception as e:
+                    logger.warning(f"Error finalizing video: {e}")
         return video_path
     
     async def _capture_vision_screenshot(self, name_prefix: str = "step") -> Optional[str]:
@@ -897,11 +1038,15 @@ class CDPBrowserAgent:
             return {"success": True, "confidence": 0.5, "reason": "No screenshots for verification"}
         
         # Skip verification if LLM doesn't support vision
-        if "gpt" not in self.model.lower() or "o" not in self.model.lower():
+        model_lower = self.model.lower()
+        if _image_model(self.model) != self.model or not any(
+            m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")
+        ):
             return {"success": True, "confidence": 0.5, "reason": "Vision not supported by model"}
         
         try:
             # Use LiteLLM for verification
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             from litellm import completion
             
             action_type = action.get("action", "unknown")
@@ -921,6 +1066,7 @@ Analyze both images and determine:
 Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
+            from ._model_utils import completion_limit_kwargs
             response = completion(
                 model=self.model,
                 messages=[
@@ -939,7 +1085,7 @@ Respond in this exact JSON format:
                         ],
                     }
                 ],
-                max_tokens=200,
+                **completion_limit_kwargs(self.model, 200),
             )
             
             import json
@@ -1061,16 +1207,21 @@ Respond in this exact JSON format:
         """
         return self._latest_screencast_frame
 
-    async def run(self, goal: str, start_url: str = "https://www.google.com") -> Dict[str, Any]:
+    async def run(
+        self, goal: str, start_url: Optional[str] = "https://www.google.com",
+        *, target_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Run browser automation to achieve goal.
         
         Args:
             goal: Task to accomplish
-            start_url: Starting URL
+            start_url: Starting URL, or None to attach without reloading.
+            target_id: Chrome tab to attach to when start_url is None.
             
         Returns:
             Result dict with success status and summary
         """
+        from ._protocol_bridge import resolve_type_value
         from .agent import BrowserAgent, normalize_action
         import os
         
@@ -1099,12 +1250,10 @@ Respond in this exact JSON format:
         try:
             # Connect to Chrome
             logger.info(f"Connecting to Chrome on port {self.port}")
-            await self._connect_to_page(start_url)
+            initial_url = await self._connect_to_page(start_url, target_id)
             
-            # Create browser agent - use vision model if enabled
-            agent_model = self.model
-            if self.enable_vision and "gpt" in self.model.lower():
-                agent_model = "gpt-4o"  # Upgrade to vision-capable model
+            # Create browser agent
+            agent_model = _image_model(self.model) if self.enable_vision else self.model
             agent = BrowserAgent(model=agent_model, max_steps=self.max_steps, verbose=self.verbose)
             
             # Reset action history for this run
@@ -1132,6 +1281,14 @@ Respond in this exact JSON format:
                     await self._capture_screencast_frame()
                 # Get page state
                 state = await self._get_page_state()
+                if step == 0 and state.url != initial_url:
+                    if start_url:
+                        initial_url = await asyncio.wait_for(
+                            self._wait_for_document(self._initial_frame_id, start_url), _CDP_TIMEOUT,
+                        )
+                        state = await self._get_page_state()
+                    if state.url != initial_url:
+                        raise RuntimeError("Chrome page changed before the first observation")
                 
                 if self.verbose or self.debug:
                     logger.info(f"Step {step}: {state.url}")
@@ -1151,9 +1308,6 @@ Respond in this exact JSON format:
                 screenshot_start = _time.perf_counter()
                 if self.screenshot_dir or self.enable_vision:
                     try:
-                        result = await self._send("Runtime.evaluate", {
-                            "expression": "JSON.stringify({width: window.innerWidth, height: window.innerHeight})"
-                        })
                         screenshot_result = await self._send("Page.captureScreenshot", {"format": "png"})
                         if screenshot_result:
                             screenshot_base64 = screenshot_result.get("data", "")
@@ -1165,10 +1319,16 @@ Respond in this exact JSON format:
                                 import base64
                                 with open(screenshot_path, "wb") as f:
                                     f.write(base64.b64decode(screenshot_base64))
+                    except asyncio.TimeoutError:
+                        raise
                     except Exception as e:
                         logger.debug(f"Screenshot capture failed: {e}")
                 screenshot_duration = _time.perf_counter() - screenshot_start
                 
+                if step == 0:
+                    await self._require_initial_document(initial_url, before="observation")
+                    self._startup_navigation = None
+
                 # Build observation with action history and overlay info
                 observation = {
                     "task": goal,
@@ -1256,6 +1416,10 @@ Respond in this exact JSON format:
                 retry_count = 0
                 action_success = False
                 original_action = action.copy()
+                invalid_type = False
+                if action.get("action") == "type":
+                    value = resolve_type_value(action)
+                    invalid_type = not isinstance(value, str) or not value
                 
                 # Phase 1: Capture BEFORE screenshot for action verification (if enabled)
                 screenshot_before = None
@@ -1267,12 +1431,19 @@ Respond in this exact JSON format:
                     logger.info("[DEBUG] Skipping BEFORE screenshot (--no-verify)")
                 
                 for attempt in range(self.max_retries + 1):
+                    if step == 0:
+                        checkpoint = "action retry" if attempt else "action"
+                        await self._require_initial_document(initial_url, before=checkpoint)
                     result = await self._execute_action(action)
                     
                     if result.get("success"):
                         action_success = True
                         break
                     
+                    if invalid_type:
+                        logger.warning(f"Invalid type action: {result.get('error')}")
+                        break
+
                     # Retry with alternative strategies
                     retry_count += 1
                     self._total_retries += 1
@@ -1439,6 +1610,7 @@ Respond in this exact JSON format:
             raise
             
         finally:
+            self._startup_navigation = None
             # Stop video recording if active
             video_path = await self._stop_screencast()
             if video_path:
@@ -1472,8 +1644,8 @@ Respond in this exact JSON format:
 
 async def run_cdp_only(
     goal: str,
-    url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    url: Optional[str] = "https://www.google.com",
+    model: str = "gpt-6-luna",
     port: int = 9222,
     max_steps: int = 15,
     verbose: bool = False,
@@ -1485,12 +1657,14 @@ async def run_cdp_only(
     record_video: bool = False,
     video_fps: int = 5,
     verify_actions: bool = True,
+    *, target_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run browser agent using direct CDP (no extension required).
     
     Args:
         goal: Task to accomplish
-        url: Starting URL
+        url: Starting URL, or None to attach without reloading.
+        target_id: Chrome tab to attach to when url is None.
         model: LLM model to use
         port: Chrome debug port
         max_steps: Maximum automation steps
@@ -1527,13 +1701,13 @@ async def run_cdp_only(
         video_fps=video_fps,
         verify_actions=verify_actions,
     )
-    return await agent.run(goal, url)
+    return await agent.run(goal, url, target_id=target_id)
 
 
 async def run_hybrid(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 15,
     verbose: bool = False,
     prefer_extension: bool = True,
@@ -1630,6 +1804,7 @@ async def run_hybrid(
             model=model,
             max_steps=max_steps,
             headless=True,
+            verbose=verbose,
         )
         result = await agent.run(goal, url)
         result["engine"] = "playwright"

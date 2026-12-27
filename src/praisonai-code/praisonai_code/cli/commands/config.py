@@ -15,10 +15,48 @@ from typing import Optional
 import yaml
 import typer
 
+from ..configuration.paths import get_personal_config_path
 from ..configuration.resolver import resolve_config, get_resolver
 from ..output.console import get_output_controller
 
 app = typer.Typer(help="Configuration management")
+
+
+def _config_file_for_scope(scope: str) -> Path:
+    if scope == "user":
+        return Path.home() / ".praisonai" / "config.yaml"
+    if scope == "project":
+        return Path.cwd() / ".praisonai" / "config.yaml"
+    if scope == "personal":
+        return get_personal_config_path()
+    raise typer.BadParameter("Expected user, project or personal.", param_hint="--scope")
+
+
+def _checked_read_scope(scope: str) -> str:
+    """The ``--scope`` of a command that reads: ``all`` or one layer."""
+    scope = (scope or "all").lower()
+    valid = ("all", "user", "project", "personal")
+    if scope not in valid:
+        get_output_controller().print_error(
+            f"Unknown scope: {scope!r}. Use one of {', '.join(valid)}."
+        )
+        raise typer.Exit(2)
+    return scope
+
+
+def _read_scope(scope: str) -> tuple:
+    """The merged config for ``all``, or what one file contributes, and its sources."""
+    if scope == "all":
+        config = resolve_config()
+        return config.to_dict(), config.sources
+    resolver = get_resolver()
+    layer = {
+        "user": resolver._load_global_config,
+        "project": resolver._load_project_config,
+        "personal": resolver._load_personal_config,
+    }[scope]() or {}
+    source = layer.pop("_source", None)
+    return layer, [f"{scope}:{source}"] if source else []
 
 
 @app.command("list")
@@ -27,7 +65,7 @@ def config_list(
         "all",
         "--scope",
         "-s",
-        help="Scope to list: all, user, project",
+        help="Scope to list: all, user, project, personal",
     ),
 ):
     """List configuration values.
@@ -39,34 +77,14 @@ def config_list(
     - ``all`` (default) -- the resolved, merged configuration
     - ``user``          -- only what the global user config file contributes
     - ``project``       -- only what this project's config file contributes
+    - ``personal``      -- only what your own config file for this repository contributes
     """
     output = get_output_controller()
-
-    scope = (scope or "all").lower()
-    valid = ("all", "user", "project")
-    if scope not in valid:
-        output.print_error(
-            f"Unknown scope: {scope!r}. Use one of {', '.join(valid)}."
-        )
-        raise typer.Exit(2)
+    scope = _checked_read_scope(scope)
 
     try:
-        if scope == "all":
-            config = resolve_config()
-            config_dict = config.to_dict()
-            sources = config.sources
-            title = "PraisonAI Config"
-        else:
-            resolver = get_resolver()
-            layer = (
-                resolver._load_global_config()
-                if scope == "user"
-                else resolver._load_project_config()
-            ) or {}
-            source = layer.pop("_source", None)
-            config_dict = layer
-            sources = [f"{scope}:{source}"] if source else []
-            title = f"PraisonAI Config ({scope})"
+        config_dict, sources = _read_scope(scope)
+        title = "PraisonAI Config" if scope == "all" else f"PraisonAI Config ({scope})"
 
         if output.is_json_mode:
             output.print_json(config_dict)
@@ -102,14 +120,20 @@ def config_list(
 @app.command("get")
 def config_get(
     key: str = typer.Argument(..., help="Configuration key (dotted notation, e.g., output.format)"),
+    scope: str = typer.Option(
+        "all",
+        "--scope",
+        "-s",
+        help="Scope to read: all, user, project, personal",
+    ),
 ):
     """Get a configuration value."""
     output = get_output_controller()
-    
+    scope = _checked_read_scope(scope)
+
     try:
-        config = resolve_config()
-        config_dict = config.to_dict()
-        
+        config_dict, _ = _read_scope(scope)
+
         # Navigate to the key
         keys = key.split('.')
         value = config_dict
@@ -139,7 +163,7 @@ def config_set(
         "user",
         "--scope",
         "-s",
-        help="Scope: user or project",
+        help="Scope: user, project or personal (yours, for this repository only)",
     ),
 ):
     """Set a configuration value."""
@@ -159,14 +183,11 @@ def config_set(
             except ValueError:
                 parsed_value = value
     
-    # Determine which config file to update
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    
+    config_path = _config_file_for_scope(scope)
+    # One by one: mkdir gives its mode only to the last folder it creates.
+    for folder in reversed(config_path.parents[:3 if scope == "personal" else 1]):
+        folder.mkdir(parents=True, exist_ok=True, mode=0o755 if scope == "project" else 0o700)
+
     # Load existing config
     config = {}
     if config_path.exists():
@@ -202,7 +223,7 @@ def config_set(
     try:
         with open(config_path, 'w') as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-        config_path.chmod(0o600 if scope == "user" else 0o644)
+        config_path.chmod(0o644 if scope == "project" else 0o600)
         
         if output.is_json_mode:
             output.print_json({"key": key, "value": parsed_value, "scope": scope})
@@ -219,7 +240,7 @@ def config_reset(
         "user",
         "--scope",
         "-s",
-        help="Scope to reset: user or project",
+        help="Scope to reset: user, project or personal",
     ),
     confirm: bool = typer.Option(
         False,
@@ -229,6 +250,7 @@ def config_reset(
     ),
 ):
     """Reset configuration to defaults."""
+    config_path = _config_file_for_scope(scope)
     output = get_output_controller()
     
     if not confirm:
@@ -236,12 +258,6 @@ def config_reset(
         if not confirmed:
             output.print_info("Cancelled")
             raise typer.Exit(0)
-    
-    # Determine which config file to reset
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
     
     if config_path.exists():
         config_path.unlink()
@@ -262,16 +278,13 @@ def config_path(
         "user",
         "--scope",
         "-s",
-        help="Scope: user or project",
+        help="Scope: user, project or personal",
     ),
 ):
     """Show configuration file path."""
     output = get_output_controller()
     
-    if scope == "project":
-        path = Path.cwd() / ".praisonai" / "config.yaml"
-    else:
-        path = Path.home() / ".praisonai" / "config.yaml"
+    path = _config_file_for_scope(scope)
     
     if output.is_json_mode:
         output.print_json({"path": str(path), "exists": path.exists()})
@@ -611,7 +624,7 @@ def config_validate(
                 if output.is_json_mode:
                     output.print_json({"valid": True, "warnings": [], "sources": []})
                 else:
-                    output.print_success("✓ No project/global configuration found (defaults in use)")
+                    output.print_success("✓ No personal/project/global configuration found (defaults in use)")
                 return
             for raw in raw_configs:
                 targets.append((raw, raw.get("_source", "resolved configuration")))
@@ -681,6 +694,23 @@ def config_provenance(
         resolver = get_resolver()
         provenance = resolver.resolve_with_provenance()
 
+        # The TOML layers above are not what picks the model for a bare
+        # run/chat/code invocation; surface the model the run will actually
+        # dispatch, tagged with the step of the resolution chain that won.
+        # A configured agent.model wins over the resolver, as in `run`.
+        if key in (None, "run.model"):
+            configured = provenance.get("agent.model") or {}
+            if configured.get("value"):
+                provenance["run.model"] = dict(configured)
+            else:
+                from ..configuration.model_resolver import explain_default_model
+                model, model_source = explain_default_model()
+                provenance["run.model"] = {
+                    "value": model,
+                    "layer": "model-resolver",
+                    "source": model_source,
+                }
+
         if key:
             entry = provenance.get(key)
             if entry is None:
@@ -736,24 +766,32 @@ def config_sources():
             if value:
                 output.print(f"   • {var}={value}")
         
-        # 3. Project config
-        output.print("3. [cyan]Project config:[/cyan]")
+        # 3. Personal config
+        output.print("3. [cyan]Personal config (this repository only):[/cyan]")
+        personal_config = resolver._load_personal_config()
+        if personal_config:
+            output.print(f"   • {personal_config['_source']} ✓")
+        else:
+            output.print("   • (none found)")
+
+        # 4. Project config
+        output.print("4. [cyan]Project config:[/cyan]")
         project_config = resolver._load_project_config()
         if project_config and "_source" in project_config:
             output.print(f"   • {project_config['_source']} ✓")
         else:
             output.print("   • (none found)")
         
-        # 4. Global config
-        output.print("4. [cyan]Global config:[/cyan]")
+        # 5. Global config
+        output.print("5. [cyan]Global config:[/cyan]")
         global_config = resolver._load_global_config()
         if global_config and "_source" in global_config:
             output.print(f"   • {global_config['_source']} ✓")
         else:
             output.print(f"   • {Path.home() / '.praisonai' / 'config.yaml'} (not found)")
         
-        # 5. Built-in defaults
-        output.print("5. [cyan]Built-in defaults[/cyan]")
+        # 6. Built-in defaults
+        output.print("6. [cyan]Built-in defaults[/cyan]")
         
     except Exception as e:
         output.print_error(f"Failed to list sources: {e}")

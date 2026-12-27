@@ -2,6 +2,8 @@
 Configuration validator with fail-fast validation and aggregated error reporting.
 """
 
+import os
+
 import yaml
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -30,12 +32,14 @@ class ConfigValidator:
         """Initialize validator with optional tool resolver.
         
         Args:
-            tool_resolver: Tool resolver for validating tool references
+            tool_resolver: Tool resolver for validating tool references.
+                Defaults to the shared (scope-aware) resolver the runtime
+                generator uses, so validation and execution agree.
         """
+        if tool_resolver is None:
+            from ..tool_resolver import _get_default_resolver
+            tool_resolver = _get_default_resolver()
         self.tool_resolver = tool_resolver
-        if not self.tool_resolver:
-            # Create a default tool resolver
-            self.tool_resolver = ToolResolver()
     
     def validate_yaml_string(self, yaml_content: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from string.
@@ -76,7 +80,8 @@ class ConfigValidator:
             )
         
         try:
-            with open(path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(path) as f:
                 config_dict = yaml.safe_load(f)
         except yaml.YAMLError as e:
             return ValidationResult(
@@ -153,6 +158,9 @@ class ConfigValidator:
         unknown_warnings = self._check_unknown_fields(config, file_prefix)
         warnings.extend(unknown_warnings)
         
+        if strict:  # otherwise the rule is reported when it is loaded
+            errors.extend(self._check_permission_actions(config, file_prefix))
+
         # In strict mode, treat warnings as errors
         if strict and warnings:
             errors.extend([f"[strict mode] {w}" for w in warnings])
@@ -203,14 +211,25 @@ class ConfigValidator:
                 if task.tools:
                     tool_refs.update(task.tools)
         
-        # Validate each tool reference
+        # Older praisonai-code versions only support exact lookup.
+        resolve_tool = getattr(self.tool_resolver, "_resolve_with_name_variations", None)
+        if resolve_tool is None:
+            resolve_tool = self.tool_resolver.resolve
+
+        load_error_for = getattr(self.tool_resolver, "_load_error_for", None)
+        if not callable(load_error_for):
+            load_error_for = getattr(self.tool_resolver, "_load_errors", {}).get
+
+        hint = self._skipped_tools_py_hint()
         for tool_name in tool_refs:
             try:
-                # Try to resolve the tool
-                resolved = self.tool_resolver.resolve(tool_name)
+                resolved = resolve_tool(tool_name)
                 if resolved is None:
+                    load_error = load_error_for(tool_name)
                     # Check if it might be a valid tool that's not installed
-                    if self._is_known_optional_tool(tool_name):
+                    if load_error is not None:
+                        warnings.append(f"{file_prefix}Tool '{tool_name}' cannot be loaded: {load_error}")
+                    elif self._is_known_optional_tool(tool_name):
                         warnings.append(
                             f"{file_prefix}Tool '{tool_name}' requires additional dependencies. "
                             f"Install with: pip install 'praisonai[tools]' or the specific tool package."
@@ -218,7 +237,7 @@ class ConfigValidator:
                     else:
                         errors.append(
                             f"{file_prefix}Unknown tool '{tool_name}'. "
-                            f"Ensure it's properly installed or defined in your configuration."
+                            f"Ensure it's properly installed or defined in your configuration.{hint}"
                         )
             except Exception as e:
                 # Tool resolution failed
@@ -228,6 +247,23 @@ class ConfigValidator:
         
         return errors, warnings
     
+    def _skipped_tools_py_hint(self) -> str:
+        """Say how to have an existing ``tools.py`` loaded while local tools are off ("" otherwise)."""
+        if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() == "true":
+            return ""
+        tools_py = Path(str(getattr(self.tool_resolver, "_tools_py_path", "tools.py")))
+        try:
+            if not tools_py.is_file():
+                return ""
+            outside = Path.cwd().resolve() not in tools_py.resolve().parents
+        except OSError:  # e.g. a folder the user may not read
+            return ""
+        if outside:  # the loader refuses it whatever the variable says
+            return (f" {tools_py} was not loaded: it is outside the working directory. "
+                    "Run from its folder, or move it into the working directory.")
+        return (f" {tools_py.name} was not loaded: set PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment "
+                "(a project .env cannot set it).")
+
     def _is_known_optional_tool(self, tool_name: str) -> bool:
         """Check if a tool name is a known optional tool.
 
@@ -253,6 +289,23 @@ class ConfigValidator:
 
         return False
     
+    @staticmethod
+    def _check_permission_actions(config: Dict[str, Any], file_prefix: str = "") -> List[str]:
+        """Return an error for each permission rule whose action is not allow, deny or ask."""
+        blocks = {"permissions": config.get("permissions")}
+        for section in ("agents", "roles"):
+            for name, agent in (config.get(section) or {}).items():
+                blocks[f"{section}.{name}.permissions"] = agent.get("permissions")
+                if isinstance(agent.get("approval"), dict):
+                    blocks[f"{section}.{name}.approval.permissions"] = agent["approval"].get("permissions")
+        errors = []
+        for where, rules in blocks.items():
+            for pattern, rule in (rules.items() if isinstance(rules, dict) else ()):
+                action = rule.get("action", "ask") if isinstance(rule, dict) else rule
+                if not (isinstance(action, str) and action.lower() in ("allow", "deny", "ask")):
+                    errors.append(f"{file_prefix}{where}: '{pattern}' must be allow, deny or ask, got {action!r}")
+        return errors
+
     def _check_unknown_fields(self, config: Dict[str, Any], file_prefix: str = "") -> List[str]:
         """Check for unknown fields in configuration.
         

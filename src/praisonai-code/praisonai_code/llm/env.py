@@ -38,8 +38,10 @@ _BASE_URL_VARS = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OLLAMA_API_BASE")
 # Single source of truth for the terminal fallback model, used only when no
 # explicit model, recency, env override, or provider credential is available.
 # CLI entry points must route through resolve_default_model() rather than
-# re-declaring this literal.
-DEFAULT_FALLBACK_MODEL = "gpt-4o-mini"
+# re-declaring this literal. Kept as a zero-import constant (matching
+# praisonaiagents.llm.model_providers.DEFAULT_MODEL) so importing env.py
+# does not eagerly load praisonaiagents and violate CLI lazy-import invariants.
+DEFAULT_FALLBACK_MODEL = "gpt-6-luna"
 _DEFAULT_MODEL = DEFAULT_FALLBACK_MODEL
 _DEFAULT_BASE = "https://api.openai.com/v1"
 _DEFAULT_KEY_VAR = "OPENAI_API_KEY"
@@ -77,18 +79,25 @@ def _build_provider_defaults() -> tuple:
         return tuple(rows)
     except Exception:
         return (
-            ("OPENAI_API_KEY", "gpt-4o-mini"),
-            ("ANTHROPIC_API_KEY", "anthropic/claude-3-5-sonnet-latest"),
-            ("GEMINI_API_KEY", "gemini/gemini-1.5-flash"),
-            ("GOOGLE_API_KEY", "google/gemini-1.5-flash"),
+            ("OPENAI_API_KEY", DEFAULT_FALLBACK_MODEL),
+            ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
+            ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
+            ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
             ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
             ("COHERE_API_KEY", "cohere/command-r"),
-            ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
+            ("OPENROUTER_API_KEY", f"openrouter/openai/{DEFAULT_FALLBACK_MODEL}"),
             ("OLLAMA_HOST", "ollama/llama3.2"),
         )
 
 
 _PROVIDER_DEFAULTS = _build_provider_defaults()
+
+
+def _first_configured_provider() -> tuple[str, str] | None:
+    return next(
+        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS if os.environ.get(key_var)),
+        None,
+    )
 
 
 def _load_model_catalogue():
@@ -101,6 +110,39 @@ def _load_model_catalogue():
         return None
 
 
+def _best_available_for_key(key_var: str, representative: str) -> str:
+    """Return the best-ranked model for the provider behind ``key_var``.
+
+    Ranks the provider's catalogued models by capability (tool-use, context,
+    …) so a zero-config run lands on a *capable* default instead of the fixed,
+    often-weak representative. The ranked bare id is re-prefixed to match the
+    runtime routing of the representative (e.g. ``anthropic/<id>``). Returns the
+    original ``representative`` unchanged if ranking yields nothing or errors,
+    so behaviour degrades to today's fixed default rather than failing.
+    """
+    try:
+        from praisonai_code.llm.catalogue import (
+            ModelCatalogue,
+            provider_for_model,
+        )
+
+        provider = provider_for_model(representative)
+        if not provider:
+            return representative
+        best = ModelCatalogue().best_available(provider)
+        if not best:
+            return representative
+        # Preserve the representative's provider prefix so runtime routing is
+        # unchanged; the catalogue stores bare ids (e.g. ``gpt-4o``), while the
+        # representative may be prefixed (e.g. ``anthropic/claude-...``).
+        prefix = representative[: -len(representative.split("/", 1)[-1])]
+        if prefix and not best.startswith(prefix):
+            return prefix + best.split("/", 1)[-1]
+        return best
+    except Exception:
+        return representative
+
+
 def default_model_for_available_provider(
     *, validate: bool = False
 ) -> str:
@@ -108,23 +150,24 @@ def default_model_for_available_provider(
     Choose a default model that matches an available provider credential.
 
     Inspects the same credential environment variables that ``is_configured``
-    knows about and returns a provider-appropriate default model. When no
-    supported provider credential is present, falls back to ``_DEFAULT_MODEL``.
+    knows about and returns a provider-appropriate default model. For the first
+    provider whose credential is present, the best-ranked (most capable) model
+    is chosen over the fixed representative. When no supported provider
+    credential is present, falls back to ``_DEFAULT_MODEL``.
     """
     catalogue = _load_model_catalogue() if validate else None
 
-    for key_var, model in _PROVIDER_DEFAULTS:
-        if not os.environ.get(key_var):
-            continue
-        if catalogue is not None:
-            bare = model.split("/", 1)[-1]
-            try:
-                catalogue.validate_model(bare)
-            except Exception:
-                pass
-        return model
-
-    return _DEFAULT_MODEL
+    configured = _first_configured_provider()
+    if configured is None:
+        return _DEFAULT_MODEL
+    model = _best_available_for_key(*configured)
+    if catalogue is not None:
+        bare = model.split("/", 1)[-1]
+        try:
+            catalogue.validate_model(bare)
+        except Exception:
+            pass
+    return model
 
 
 def has_provider_credential() -> bool:
@@ -141,6 +184,18 @@ def has_provider_credential() -> bool:
             continue
         if os.environ.get(key_var):
             return True
+    # A discovered (Python-registered / entry-point) provider's conventional
+    # ``<PROVIDER>_API_KEY`` also counts as a cloud credential, so a first run
+    # configured only with a plugin provider's key is not misreported as keyless
+    # and pushed to the local/OpenAI fallback.
+    try:
+        from praisonai_code.llm.catalogue import discovered_providers
+
+        for pid in discovered_providers():
+            if os.environ.get(f"{pid.upper()}_API_KEY"):
+                return True
+    except Exception:
+        pass
     return False
 
 

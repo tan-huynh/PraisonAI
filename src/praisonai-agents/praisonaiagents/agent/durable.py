@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import json
+import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -20,6 +22,8 @@ from ..runtime.journal import (
     KIND_VERIFICATION,
     RunJournal,
 )
+
+logger = logging.getLogger(__name__)
 
 
 _active_durable_run: contextvars.ContextVar[Optional["DurableRunContext"]] = (
@@ -37,24 +41,17 @@ def _json_safe(value: Any) -> Any:
         return json.loads(json.dumps(value, default=str))
 
 
-def _tool_result_content(result: Any) -> str:
-    if result is None:
-        return "Function returned an empty output"
-    try:
-        return json.dumps(result)
-    except (TypeError, ValueError):
-        return json.dumps({"result": str(result)})
-
-
-def _accepts_idempotency_key(execute_tool_fn: Callable) -> bool:
-    """Return whether an executor accepts the optional durable key contract."""
+def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
+    """Return whether an executor accepts an idempotency key as a keyword."""
     try:
         parameters = inspect.signature(execute_tool_fn).parameters.values()
     except (TypeError, ValueError):
         return False
     return any(
-        parameter.name == "idempotency_key"
-        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        (parameter.name == "idempotency_key" and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        ))
+        or (allow_kwargs and parameter.kind == inspect.Parameter.VAR_KEYWORD)
         for parameter in parameters
     )
 
@@ -267,11 +264,12 @@ class DurableRunContext:
             if str(tool_call_id) in existing_ids:
                 continue
             messages.append(_json_safe(message))
+            from ..tools.result_encoding import serialize_tool_result
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": str(tool_call_id),
-                    "content": _tool_result_content(result.get("result")),
+                    "content": serialize_tool_result(result.get("result")),
                 }
             )
             existing_ids.add(str(tool_call_id))
@@ -350,7 +348,9 @@ class DurableRunContext:
         result: Any,
         iteration_index: Optional[int],
     ) -> Any:
-        safe_result = _json_safe(result)
+        # Journal what the model reads: a resumed run then sends the same content.
+        from ..tools.result_encoding import serialize_tool_result
+        safe_result = None if result is None else json.loads(serialize_tool_result(result))
         with self._lock:
             self.journal.append(
                 JournalEvent(
@@ -374,12 +374,16 @@ class DurableRunContext:
                     )
                 )
                 self._recorded_iterations.add(global_iteration)
-            self._results_by_tool_call_id[tool_call_id] = safe_result
+            # As the tool gave it, so the loop treats it as on any other run, unless it now reads
+            # differently from the journal: a value that can be read once, or one written as null.
+            if serialize_tool_result(result) != serialize_tool_result(safe_result):
+                result = safe_result
+            self._results_by_tool_call_id[tool_call_id] = result
             self._replay[(seq, KIND_TOOL_RESULT)] = {
                 "tool_call_id": tool_call_id,
                 "result": safe_result,
             }
-        return safe_result
+        return result
 
     def _record_terminal_failure(
         self,
@@ -420,7 +424,10 @@ class DurableRunContext:
                         JournalEvent(self.run_id, seq, KIND_VERIFICATION, payload)
                     )
                 except Exception:  # pragma: no cover - journalling is best-effort
-                    pass
+                    logger.debug(
+                        "Could not journal verification event for run %s (seq %s)",
+                        self.run_id, seq, exc_info=True,
+                    )
 
     def wrap_sync(self, execute_tool_fn: Optional[Callable]) -> Optional[Callable]:
         if execute_tool_fn is None:
@@ -574,7 +581,8 @@ def _open_durable_run(agent: Any, prompt: str) -> DurableRunContext:
             journal.close()
             raise ValueError(
                 "Resume prompt does not match the prompt recorded for durable "
-                f"run {run_id!r}"
+                f"run {run_id!r}; resume with RunJournal.run_meta(run_id).task "
+                "(resuming autonomous/goal loops by run id is not supported)"
             )
 
     journal.open_run(
@@ -602,6 +610,16 @@ async def abegin_durable_run(agent: Any, prompt: str):
 
 def end_durable_run(token) -> None:
     if token is not None:
+        _active_durable_run.reset(token)
+
+
+@contextlib.contextmanager
+def bind_durable_run(context: DurableRunContext):
+    """Make ``context`` the active run within this block."""
+    token = _active_durable_run.set(context)
+    try:
+        yield
+    finally:
         _active_durable_run.reset(token)
 
 

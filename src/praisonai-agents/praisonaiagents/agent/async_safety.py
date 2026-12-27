@@ -11,6 +11,8 @@ from typing import Any
 from contextlib import contextmanager, asynccontextmanager
 from weakref import WeakKeyDictionary
 
+from ..errors import PraisonAIError
+
 
 def run_async_in_sync_context(coro):
     """
@@ -42,6 +44,10 @@ def run_async_in_sync_context(coro):
     """
     from ..utils.async_bridge import run_coroutine_from_any_context
     return run_coroutine_from_any_context(coro, timeout=None)
+
+
+class _LockAcquireTimeout(TimeoutError, PraisonAIError):
+    """The shared mutex was still held when the acquire timed out."""
 
 
 class DualLock:
@@ -94,12 +100,17 @@ class DualLock:
         memo[id(self)] = result
         return result
     
+    def _is_owned_by_current_thread(self) -> bool:
+        with self._owner_lock:
+            return self._owner_thread == threading.get_ident() and self._owner_depth > 0
+
     @contextmanager
-    def sync(self):
+    def sync(self, *, timeout: float | None = None):
         """Acquire lock in synchronous context using the shared mutex.
 
         Re-entrant for the same thread: a nested ``sync()`` on the thread that
         already holds the mutex does not re-acquire (and cannot self-deadlock).
+        A timed acquire raises TimeoutError without entering the context.
         """
         me = threading.get_ident()
         with self._owner_lock:
@@ -107,7 +118,10 @@ class DualLock:
             if reentrant:
                 self._owner_depth += 1
         if not reentrant:
-            self._thread_lock.acquire()
+            if timeout is None:
+                self._thread_lock.acquire()
+            elif not self._thread_lock.acquire(timeout=timeout):
+                raise _LockAcquireTimeout("Timed out acquiring the shared lock")
             with self._owner_lock:
                 self._owner_thread = me
                 self._owner_depth = 1
@@ -142,6 +156,9 @@ class DualLock:
         on the acquisition, and on cancellation ensure the mutex is released
         once the worker finishes so no caller waits indefinitely.
         """
+        # Uncontended fast path: take the mutex without an executor hop.
+        if self._thread_lock.acquire(blocking=False):
+            return
         future = loop.run_in_executor(None, self._thread_lock.acquire)
         try:
             await asyncio.shield(future)
@@ -300,13 +317,26 @@ class AsyncSafeState:
             
     def __enter__(self):
         """Support for synchronous context manager protocol (backward compatibility)."""
-        self._sync_guard = self._lock.sync()
-        self._sync_guard.__enter__()
+        guard = self._lock.sync()
+        guard.__enter__()
+        # Per-thread guard stack: a single shared slot would let a concurrent
+        # thread overwrite our guard, so our __exit__ would close theirs.
+        self._sync_guards().append(guard)
         return self.value
-        
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Support for synchronous context manager protocol (backward compatibility)."""
-        return self._sync_guard.__exit__(exc_type, exc_val, exc_tb)
+        return self._sync_guards().pop().__exit__(exc_type, exc_val, exc_tb)
+
+    def _sync_guards(self) -> list:
+        """Return this thread's stack of active ``with state:`` guards."""
+        tls = self.__dict__.get("_tls")
+        if tls is None:
+            tls = self.__dict__.setdefault("_tls", threading.local())
+        stack = getattr(tls, "stack", None)
+        if stack is None:
+            stack = tls.stack = []
+        return stack
         
     async def __aenter__(self):
         """Support for asynchronous context manager protocol."""

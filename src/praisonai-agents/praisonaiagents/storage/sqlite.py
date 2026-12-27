@@ -27,8 +27,9 @@ heavy dependencies and no import-time cost — it is lazy-imported by callers.
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from praisonaiagents._logging import get_logger
 
@@ -40,6 +41,24 @@ logger = get_logger(__name__)
 # without opening a write connection, so we never live-downgrade a DB a peer
 # may hold uncheckpointed commits in.
 _WAL_FILE_FORMAT = 2
+
+_SEARCH_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of", "on",
+    "or", "the", "to", "was", "were", "what", "when", "where", "which", "who",
+    "why", "with", "you", "your",
+})
+
+
+def _keyword_like_patterns(query: str) -> list[str]:
+    """Return a phrase pattern followed by bounded, distinct keyword patterns."""
+    import re
+
+    terms = list(dict.fromkeys(
+        word for word in re.findall(r"\w+", (query or "").lower())
+        if word not in _SEARCH_STOP_WORDS
+    ))[:32]  # keep well under SQLite's bound-parameter limit
+    return [f"%{query}%"] + [f"%{term}%" for term in terms]
 
 
 def _resolve_probe_path(path: str) -> Optional[str]:
@@ -107,7 +126,7 @@ def apply_wal_with_fallback(
     try:
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
     except Exception:  # pragma: no cover - busy_timeout is universally supported
-        pass
+        logger.debug("Could not set busy_timeout on %s", path, exc_info=True)
 
     try:
         row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
@@ -116,7 +135,7 @@ def apply_wal_with_fallback(
             try:
                 conn.execute(f"PRAGMA synchronous={sync}")
             except Exception:
-                pass
+                logger.debug("Could not set synchronous=%s on %s", sync, path, exc_info=True)
             return "wal"
     except Exception as exc:
         logger.info(
@@ -147,7 +166,7 @@ def apply_wal_with_fallback(
         # filesystems; NORMAL is only durable under WAL.
         conn.execute("PRAGMA synchronous=FULL")
     except Exception:
-        pass
+        logger.debug("Could not set synchronous=FULL on %s", path, exc_info=True)
     return mode
 
 
@@ -351,7 +370,7 @@ def _repair_via_online_backup(path: str) -> bool:
                 if c is not None:
                     c.close()
             except Exception:
-                pass
+                logger.debug("Could not close connection during repair", exc_info=True)
         try:
             os.remove(snapshot)
         except OSError:
@@ -363,7 +382,7 @@ def _repair_via_online_backup(path: str) -> bool:
                 if c is not None:
                     c.close()
             except Exception:
-                pass
+                logger.debug("Could not close connection during repair", exc_info=True)
 
     # Verify the rebuilt snapshot before promoting it over the canonical file.
     verify = None
@@ -377,7 +396,7 @@ def _repair_via_online_backup(path: str) -> bool:
             if verify is not None:
                 verify.close()
         except Exception:
-            pass
+            logger.debug("Could not close verify connection during repair", exc_info=True)
     if not intact:
         try:
             os.remove(snapshot)
@@ -463,7 +482,7 @@ def _guard_integrity(path: str, *, repair: bool, backup: bool) -> None:
             if probe is not None:
                 probe.close()
         except Exception:
-            pass
+            logger.debug("Could not close integrity probe connection", exc_info=True)
 
     logger.error("SQLite database %s failed integrity check; corrupt.", path)
 
@@ -555,3 +574,44 @@ def connect(
     except Exception as exc:  # never let hardening break connection creation
         logger.debug("Journal-mode hardening skipped for %s: %s", db_path, exc)
     return conn
+
+
+def open_run_db(db_path: Optional[str], default_name: str):
+    """Open a run store's database and return ``(path, connection)``.
+
+    ``None`` means ``default_name`` in the runs folder. Unlike :func:`connect`,
+    the journal mode is left as it is where the filesystem refuses WAL.
+    """
+    import sqlite3
+
+    if db_path is None:
+        from ..paths import get_runs_dir
+
+        db_path = str(get_runs_dir() / default_name)
+    in_memory = db_path == ":memory:"
+    parent = "" if in_memory else os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    # Wait (instead of failing fast) when another process/connection holds a
+    # write lock; overlapping gateway processes share one file.
+    conn.execute("PRAGMA busy_timeout = 5000")
+    # WAL lets readers and a writer proceed concurrently and improves crash
+    # durability. Skip for in-memory DBs where it is a no-op.
+    if not in_memory:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
+    return db_path, conn
+
+
+def dump_json(value: Any) -> str:
+    """Serialise ``value`` to JSON, turning non-JSON-native values into text."""
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError):
+        return json.dumps(value, default=str)

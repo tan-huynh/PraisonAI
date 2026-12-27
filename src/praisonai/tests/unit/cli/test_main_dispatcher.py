@@ -20,6 +20,7 @@ YAML invocations. It must:
     for the first positional command.
 """
 
+import argparse
 import os
 import sys
 import tempfile
@@ -191,6 +192,8 @@ class TestLooksLikeBarePrompt(unittest.TestCase):
         # Even though the *name* is in the modern option set, their presence must
         # keep a previously-legacy prompt on legacy to avoid silent semantic
         # reinterpretation. Long forms remain unaffected (tested elsewhere).
+        # ``-f`` stays only while ``run`` has no ``--file`` (an older
+        # praisonai-code); see TestPromptFileRouting for the other case.
         with mock.patch.object(
             dispatcher,
             "_get_run_option_names",
@@ -823,6 +826,241 @@ class TestMainRouting(unittest.TestCase):
         run_legacy.assert_not_called()
 
 
+class _Parser(Exception):
+    """Carries the legacy ``ArgumentParser`` out of its builder."""
+
+
+class TestPromptFileRouting(unittest.TestCase):
+    """A bare prompt with ``--file``/``-f`` reaches ``run --file``.
+
+    On ``run`` itself ``-f`` is ``--framework``, so the dispatcher writes a bare
+    ``-f`` out as ``--file``.
+    """
+
+    VALUE_OPTS = frozenset(
+        {"--session", "-s", "--framework", "-f", "--output", "-o", "--file"}
+    )
+
+    def setUp(self):
+        self._saved_argv = sys.argv
+
+    def tearDown(self):
+        sys.argv = self._saved_argv
+
+    def _dispatch(self, argv, opts=VALUE_OPTS):
+        """Return ``(engine, argv)`` for ``praisonai <argv>``."""
+        sys.argv = ["praisonai", *argv]
+        with mock.patch.object(
+            dispatcher, "_get_typer_commands", return_value={"chat", "run"}
+        ), mock.patch.object(
+            dispatcher, "_get_run_option_names", return_value=(set(opts), set(opts))
+        ), mock.patch.object(dispatcher, "_run_typer") as run_typer, \
+             mock.patch.object(dispatcher, "_run_legacy") as run_legacy, \
+             mock.patch("builtins.print") as self.printed:
+            dispatcher.main()
+        self.assertEqual(run_typer.call_count + run_legacy.call_count, 1)
+        if run_typer.called:
+            return "modern", run_typer.call_args.args[0]
+        return "legacy", run_legacy.call_args.args[0]
+
+    def test_prompt_with_file_reaches_run(self):
+        for argv, expected in (
+            (["read this", "-f", "input.txt"], ["read this", "--file", "input.txt"]),
+            (["read this", "-f=input.txt"], ["read this", "--file=input.txt"]),
+            (["read this", "--file", "input.txt"], ["read this", "--file", "input.txt"]),
+            (["-f", "input.txt", "read", "this"], ["read this", "--file", "input.txt"]),
+            (["both", "-f", "a", "--file", "b"], ["both", "--file", "a", "--file", "b"]),
+            # A value that looks like the option is not rewritten.
+            (["read this", "--output", "-f"], ["read this", "--output", "-f"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("modern", ["run", *expected]))
+                self.printed.assert_not_called()
+
+    def test_file_alone_is_the_prompt(self):
+        for flag in ("--file", "-f"):
+            with self.subTest(flag=flag):
+                self.assertEqual(
+                    self._dispatch([flag, "input.txt"]),
+                    ("modern", ["run", "--file", "input.txt"]),
+                )
+
+    def test_legacy_only_option_keeps_the_file_on_legacy(self):
+        for argv in (
+            ["read this", "-f", "input.txt", "-s"],
+            ["read this", "-f", "input.txt", "--serve"],
+            ["--file", "input.txt", "--serve"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("legacy", argv))
+                notice = self.printed.call_args.args[0]
+                self.assertIn("legacy engine", notice)
+                self.assertNotIn("None", notice)
+
+    # With a file, these stay on legacy; every other common option goes to ``run``.
+    LEGACY_FORMS = (
+        ["--output", "jsonl"],
+        ["--output=jsonl"],
+        ["--output", "editor"],
+        ["--output=editor"],
+        ["--output", "bogus"],  # legacy refuses it, ``run`` would answer
+        ["--resume", "abc"],
+        ["--resume=abc"],
+        ["--framework", "crewai"],
+        ["--framework=crewai"],
+        ["-q"],
+        ["--quiet", "--output", "json"],
+        ["-v", "-v"],
+        ["--verbose", "-v"],
+        ["--image", "before.png,after.png"],
+        ["--image=before.png,after.png"],
+        ["-t=tools.py"],
+    )
+    RUN_FORMS = (
+        ["--output", "json"],
+        ["--output=json"],
+        ["--output", "stream"],
+        ["-v"],
+        ["--verbose"],
+        ["--image", "before.png"],
+        ["--image=before.png", "--image", "after.png"],
+        ["-t", "tools.py"],
+        ["--tools", "a,b"],
+        ["--tools=a,b"],
+        ["--toolset", "web"],
+        ["--model", "x"],
+        ["--model=x"],
+        ["--max-tokens", "5"],
+        ["--memory"],
+        ["--no-rules"],
+        ["--stream"],
+        ["--profile"],
+        ["--profile-deep"],
+        ["--approval", "auto"],
+        ["--approve-all-tools"],
+        ["--approval-timeout", "5"],
+        # A value that looks like one of the legacy forms.
+        ["--append-system-prompt", "-q"],
+        ["--model", "--output=jsonl"],
+    )
+
+    def _dispatch_real_options(self, argv):
+        with mock.patch.object(dispatcher, "_run_option_names_cache", None):
+            opts = dispatcher._get_run_option_names()
+        with mock.patch.object(dispatcher, "_get_run_option_names", return_value=opts), \
+             mock.patch.object(dispatcher, "_get_typer_commands", return_value={"run"}), \
+             mock.patch.object(dispatcher, "_run_typer") as run_typer, \
+             mock.patch.object(dispatcher, "_run_legacy") as run_legacy, \
+             mock.patch("builtins.print"):
+            sys.argv = ["praisonai", *argv]
+            dispatcher.main()
+        self.assertEqual(run_typer.call_count + run_legacy.call_count, 1)
+        return "modern" if run_typer.called else "legacy"
+
+    def test_option_that_run_cannot_serve_equally_stays_on_legacy(self):
+        for form in self.LEGACY_FORMS:
+            for argv in (
+                ["read this", "-f", "input.txt", *form],
+                [*form, "--file=input.txt", "read this"],
+                ["--file", "input.txt", *form],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertEqual(self._dispatch_real_options(argv), "legacy")
+
+    def test_legacy_never_gets_what_it_would_lose(self):
+        """It keeps only the last file, and ignores ``--dry-run``: it would call the model."""
+        for form in self.LEGACY_FORMS:
+            for more in (["-f", "second.txt"], ["--dry-run"], ["--explain"], ["--continue"]):
+                argv = ["read this", "-f", "input.txt", *form, *more]
+                with self.subTest(argv=argv):
+                    self.assertEqual(self._dispatch_real_options(argv), "modern")
+
+    def test_two_files_stop_when_only_legacy_has_an_option(self):
+        for argv in (
+            ["compare", "-f", "a.txt", "-f", "b.txt", "--serve"],
+            ["agents.yaml", "--file", "a.txt", "--file=b.txt"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as stopped:
+                self._dispatch(argv)
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("only one --file", self.printed.call_args.args[0])
+
+    def test_yaml_file_alone_reaches_run_which_refuses_it(self):
+        for form in ([], *self.LEGACY_FORMS):
+            with self.subTest(form=form):
+                self.assertEqual(self._dispatch_real_options(["-f", "agents.yaml", *form]), "modern")
+
+    def test_notice_names_the_option_that_attaches_a_file(self):
+        self._dispatch(["read this", "-f", "input.txt", "--serve"])
+        self.assertIn('praisonai run "read this" --file FILE', self.printed.call_args.args[0])
+        self._dispatch(["read this", "--serve"])
+        self.assertNotIn("--file", self.printed.call_args.args[0])
+
+    def test_option_with_the_same_meaning_reaches_run(self):
+        for form in self.RUN_FORMS:
+            argv = ["read this", "-f", "input.txt", *form]
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch_real_options(argv), "modern")
+
+    def test_those_options_still_reach_run_without_a_file(self):
+        for form in self.LEGACY_FORMS:
+            with self.subTest(form=form):
+                self.assertEqual(self._dispatch_real_options(["read this", *form]), "modern")
+
+    def test_every_common_option_was_compared(self):
+        """A new option of both parsers needs a line in one of the lists above.
+
+        Run it on both with a file. When ``run`` cannot do the same, add it to
+        ``_file_prompt_needs_legacy``.
+        """
+        from praisonai.cli.legacy.dispatch import argparse_builder
+
+        with mock.patch.object(
+            argparse.ArgumentParser, "parse_known_args", autospec=True,
+            side_effect=lambda parser, *_args: (_ for _ in ()).throw(_Parser(parser)),
+        ), self.assertRaises(_Parser) as caught:
+            argparse_builder.build_argument_parser(True)
+        legacy = set(caught.exception.args[0]._option_string_actions)
+        modern = dispatcher._get_dispatch_option_names()[0]
+        compared = {
+            token.split("=", 1)[0]
+            for form in (*self.LEGACY_FORMS, *self.RUN_FORMS)
+            for token in form
+            if token.startswith("-")
+        }
+        self.assertEqual(legacy & modern, dispatcher._COMMON_OPTS | {"-s"})
+        # ``-s`` always stays on legacy.
+        self.assertEqual((legacy & modern) - compared - {"--file", "-f", "-s"}, set())
+
+    def test_output_modes_match_run(self):
+        from praisonai_code.cli.commands import run
+
+        modes = {*run._IN_PROCESS_OUTPUT_MODES, *run._TEXT_OUTPUT_MODES} - {None}
+        self.assertEqual(dispatcher._RUN_OUTPUT_MODES, modes | {"text"})
+
+    def test_run_without_file_option_keeps_legacy(self):
+        # An older praisonai-code: ``run`` has no ``--file``.
+        older = self.VALUE_OPTS - {"--file"}
+        for argv in (["read this", "-f", "input.txt"], ["read this", "--file", "input.txt"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv, older), ("legacy", argv))
+
+    def test_yaml_target_with_file_stays_on_legacy(self):
+        for option in ("-f", "--file"):
+            argv = ["agents.yaml", option, "input.txt"]
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("legacy", argv))
+
+    def test_explicit_run_keeps_f_as_framework(self):
+        argv = ["run", "build it", "-f", "crewai"]
+        self.assertEqual(self._dispatch(argv), ("modern", argv))
+
+    def test_installed_run_has_the_file_option(self):
+        with mock.patch.object(dispatcher, "_run_option_names_cache", None):
+            _supported, value_opts = dispatcher._get_run_option_names()
+        self.assertIn("--file", value_opts)
+
+
 class TestImplementedLegacyVerbRouting(unittest.TestCase):
     """Implemented legacy verbs route to legacy, never billed as a prompt (#4327).
 
@@ -836,12 +1074,10 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
     def setUp(self):
         self._saved_argv = sys.argv
         dispatcher._typer_commands_cache = None
-        dispatcher._legacy_verbs_cache = None
 
     def tearDown(self):
         sys.argv = self._saved_argv
         dispatcher._typer_commands_cache = None
-        dispatcher._legacy_verbs_cache = None
 
     def test_is_implemented_legacy_verb(self):
         with mock.patch.object(
@@ -851,18 +1087,6 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
             self.assertFalse(dispatcher._is_implemented_legacy_verb("nope"))
             self.assertFalse(dispatcher._is_implemented_legacy_verb(""))
             self.assertFalse(dispatcher._is_implemented_legacy_verb(None))
-
-    def test_excluded_verbs_are_not_implemented(self):
-        # ``containers``/``vector-stores`` withheld pending #4322 even though
-        # they appear in the legacy oracle.
-        with mock.patch.object(
-            dispatcher,
-            "_get_legacy_verbs",
-            return_value=frozenset({"containers", "vector-stores", "thinking"}),
-        ):
-            self.assertFalse(dispatcher._is_implemented_legacy_verb("containers"))
-            self.assertFalse(dispatcher._is_implemented_legacy_verb("vector-stores"))
-            self.assertTrue(dispatcher._is_implemented_legacy_verb("thinking"))
 
     def test_legacy_verb_routes_to_legacy_not_typer_run(self):
         sys.argv = ["praisonai", "thinking", "status"]
@@ -876,21 +1100,15 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
         run_legacy.assert_called_once_with(["thinking", "status"])
         run_typer.assert_not_called()
 
-    def test_excluded_legacy_verb_is_not_forced_to_legacy(self):
-        # A withheld verb (#4322) falls through to the existing bare-prompt path
-        # rather than being force-routed to legacy.
-        sys.argv = ["praisonai", "containers", "list"]
-        with mock.patch.object(
-            dispatcher, "_get_typer_commands", return_value={"chat", "ui"}
-        ), mock.patch.object(
-            dispatcher,
-            "_get_legacy_verbs",
-            return_value=frozenset({"containers"}),
-        ), mock.patch.object(dispatcher, "_run_typer") as run_typer, \
-             mock.patch.object(dispatcher, "_run_legacy") as run_legacy:
-            dispatcher.main()
-        run_legacy.assert_not_called()
-        run_typer.assert_called_once_with(["run", "containers list"])
+    def test_every_implemented_verb_reaches_its_handler(self):
+        # Including ``containers`` and ``vector-stores``, once sent to an LLM.
+        for verb in sorted(dispatcher._get_legacy_verbs() - dispatcher._get_typer_commands()):
+            sys.argv = ["praisonai", verb, "list"]
+            with mock.patch.object(dispatcher, "_run_typer") as run_typer, \
+                 mock.patch.object(dispatcher, "_run_legacy") as run_legacy:
+                dispatcher.main()
+            run_legacy.assert_called_once_with([verb, "list"])
+            run_typer.assert_not_called()
 
     def test_get_legacy_verbs_sources_the_authoritative_oracle(self):
         verbs = dispatcher._get_legacy_verbs()
@@ -898,10 +1116,9 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
         for verb in ("thinking", "install", "persistence", "audio", "files"):
             self.assertIn(verb, verbs)
 
-    def test_get_legacy_verbs_fails_closed_on_import_error(self):
-        # If the authoritative oracle import raises, discovery must NOT return an
-        # empty set (which would let an implemented verb be billed to an LLM).
-        # It falls back to the static mirror so verbs are still recognised.
+    def test_get_legacy_verbs_does_not_depend_on_argparse_builder(self):
+        # The verb registry lives in an import-free module, so a failure to
+        # import the (heavier) argparse builder cannot drop implemented verbs.
         import builtins
 
         real_import = builtins.__import__
@@ -915,12 +1132,8 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
             verbs = dispatcher._get_legacy_verbs()
         self.assertIn("thinking", verbs)
         self.assertIn("install", verbs)
-        # Fallback must not be cached, so recovery is possible on the next call.
-        self.assertIsNone(dispatcher._legacy_verbs_cache)
 
-    def test_thinking_status_not_billed_when_discovery_fails(self):
-        # End-to-end: with discovery failing, ``praisonai thinking status`` must
-        # still route to the legacy handler, never to the modern ``run`` (LLM).
+    def test_thinking_status_not_billed_when_builder_import_fails(self):
         import builtins
 
         real_import = builtins.__import__
@@ -940,17 +1153,13 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
         run_legacy.assert_called_once_with(["thinking", "status"])
         run_typer.assert_not_called()
 
-    def test_fallback_registry_stays_in_sync_with_oracle(self):
-        # The static fail-closed mirror must remain a faithful copy of the
-        # authoritative oracle, so a newly added legacy verb cannot silently
-        # become billable during a discovery failure. Catches drift in CI.
-        from praisonai.cli.legacy.dispatch.argparse_builder import (
-            LEGACY_SPECIAL_COMMANDS,
-        )
+    def test_builder_and_dispatcher_share_one_registry(self):
+        from praisonai.cli.legacy.dispatch import _verbs, argparse_builder
 
+        self.assertIs(argparse_builder.LEGACY_SPECIAL_COMMANDS, _verbs.LEGACY_SPECIAL_COMMANDS)
         self.assertEqual(
-            dispatcher._LEGACY_VERBS_FALLBACK,
-            frozenset(LEGACY_SPECIAL_COMMANDS),
+            dispatcher._get_legacy_verbs(),
+            frozenset(_verbs.LEGACY_SPECIAL_COMMANDS),
         )
 
 
@@ -1119,6 +1328,34 @@ class TestRunTyperArgvRestoration(unittest.TestCase):
             dispatcher._run_typer(["chat"])
         self.assertEqual(sys.argv, original)
         self.assertNotEqual(sys.argv[0], "praisonai")
+
+
+class TestExitTextIsKept(unittest.TestCase):
+    """``SystemExit("text")`` must reach the user: Python prints it, exit code 1."""
+
+    def run_main(self, argv):
+        with mock.patch.object(sys, "argv", ["praisonai", *argv]), \
+             self.assertRaises(SystemExit) as cm:
+            dispatcher.main()
+        return cm.exception.code
+
+    def test_serve_agents_on_a_public_host_without_a_key_says_why(self):
+        with mock.patch.dict(os.environ), mock.patch("uvicorn.run") as run, tempfile.TemporaryDirectory() as folder:
+            os.environ.pop("PRAISONAI_SERVE_API_KEY", None)
+            path = os.path.join(folder, "agents.yaml")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write("roles:\n  helper:\n    role: Helper\n    goal: Help\n    backstory: Helps\n    tasks:\n"
+                           "      answer:\n        description: Answer\n        expected_output: An answer\n")
+            code = self.run_main(["serve", "agents", "--file", path, "--host", "0.0.0.0"])
+        run.assert_not_called()
+        self.assertIn("--api-key", str(code))
+
+    def test_legacy_command_keeps_its_exit_text(self):
+        fake = mock.MagicMock()
+        fake.main.side_effect = SystemExit("no such file")
+        with mock.patch("praisonai.cli.main.PraisonAI", return_value=fake):
+            code = self.run_main(["agents.yaml", "--serve"])
+        self.assertEqual(code, "no such file")
 
 
 class TestTyperRegistrationFailureFailsLoud(unittest.TestCase):

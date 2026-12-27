@@ -7,12 +7,14 @@ Supports runtime tool registration with context manager pattern.
 
 import ast
 import importlib
+import inspect
 import logging
 import os
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional
+from praisonai._errors import _WrapperError
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +84,7 @@ def _autoload_tools_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
-class SecurityError(Exception):
+class SecurityError(_WrapperError):
     """Raised when a security violation is detected."""
     pass
 
@@ -125,11 +127,28 @@ class ToolOverrideLoader:
     def _extract_callables(module) -> Dict[str, Callable]:
         """Extract public callable members (tools) from a loaded module.
 
-        Single owner of the "which members count as a tool" rule: skip
-        underscore-prefixed names and accept callables that are not classes.
-        Shared by ``load_from_file`` and ``load_from_module`` so the filter
-        cannot silently diverge between the two load paths.
+        Delegates to the canonical walk,
+        ``praisonai_code.tool_resolver.extract_functions_from_loaded_module``,
+        so the "which members count as a tool" rule has one owner. The
+        override path keeps its own filter as options of that walk: names
+        starting with ``_`` are skipped, and so are classes.
+
+        A ``praisonai-code`` release without the ``exclude_classes`` option
+        (0.2.4 and earlier) gets the same filter here instead, so the
+        declared ``praisonai-code>=0.2.4`` pairing keeps working.
         """
+        from praisonai._bootstrap import ensure_praisonai_code
+
+        ensure_praisonai_code()
+        from praisonai_code.tool_resolver import extract_functions_from_loaded_module
+
+        params = inspect.signature(extract_functions_from_loaded_module).parameters
+        if "exclude_classes" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return extract_functions_from_loaded_module(
+                module, skip_private=True, exclude_classes=True
+            )
         tools = {}
         for name in dir(module):
             if name.startswith("_"):
@@ -213,12 +232,15 @@ class ToolOverrideLoader:
         self._loaded_tools.update(tools)
         return tools
     
-    def load_from_directory(self, dir_path: str) -> Dict[str, Callable]:
+    def load_from_directory(
+        self, dir_path: str, *, skip_log_level: int = logging.WARNING
+    ) -> Dict[str, Callable]:
         """
         Load tools from all Python files in a directory.
         
         Args:
             dir_path: Path to directory containing tool files
+            skip_log_level: Log level for files that fail to load and are skipped
             
         Returns:
             Dict mapping tool names to callable functions
@@ -248,9 +270,11 @@ class ToolOverrideLoader:
             try:
                 file_tools = self.load_from_file(str(py_file))
                 tools.update(file_tools)
-            except Exception:
-                # Skip files that fail to load
-                pass
+            except Exception as exc:
+                logger.log(
+                    skip_log_level, "skipping tool file %s: %s", py_file, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
         
         return tools
     
@@ -401,10 +425,15 @@ def create_tool_registry_with_overrides(
         for dir_path in loader.get_default_tool_dirs():
             if dir_path.exists():
                 try:
-                    tools = loader.load_from_directory(str(dir_path))
+                    tools = loader.load_from_directory(
+                        str(dir_path), skip_log_level=logging.DEBUG,
+                    )
                     registry.update(tools)
                 except Exception:
-                    pass
+                    logger.debug(
+                        "failed to autoload default tool dir %s", dir_path,
+                        exc_info=True,
+                    )
 
     # 4. Implicit ``tools.py`` autoload is only honored when the operator
     # explicitly opts in via the ``PRAISONAI_ALLOW_TEMPLATE_TOOLS`` environment
@@ -460,12 +489,21 @@ def create_tool_registry_with_overrides(
                 source_path = Path(source).expanduser()
                 
                 if source_path.exists():
-                    # It's a local path
+                    # Template-declared code runs only with the template opt-in
+                    # (operator paths go through override_files/override_dirs).
+                    if not _autoload_tools_enabled():
+                        logger.warning(
+                            "skipping template tools_source %r: set "
+                            "PRAISONAI_ALLOW_TEMPLATE_TOOLS=true to load template code", source,
+                        )
+                        continue
                     if source_path.is_file() and source_path.suffix == ".py":
                         tools = loader.load_from_file(str(source_path))
                         registry.update(tools)
                     elif source_path.is_dir():
-                        tools = loader.load_from_directory(str(source_path))
+                        tools = loader.load_from_directory(
+                            str(source_path), skip_log_level=logging.DEBUG,
+                        )
                         registry.update(tools)
                 else:
                     # Try as a Python module path
@@ -490,8 +528,11 @@ def create_tool_registry_with_overrides(
             try:
                 tools = loader.load_from_directory(dir_path)
                 registry.update(tools)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "failed to load --tools-dir %s: %s", dir_path, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
     
     # 1. Add override files (highest priority, CLI --tools)
     if override_files:
@@ -499,8 +540,11 @@ def create_tool_registry_with_overrides(
             try:
                 tools = loader.load_from_file(file_path)
                 registry.update(tools)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "failed to load --tools %s: %s", file_path, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
     
     return registry
 
@@ -616,6 +660,7 @@ def resolve_tools(
     # memoised resolver preserves its per-instance caches and avoids
     # re-executing local tools.py once per agent.
     resolver = _get_resolver(registry, template_dir)
+    resolve_with_variations = getattr(resolver, "_resolve_with_name_variations", None)
     
     for tool in tool_names:
         if callable(tool):
@@ -623,13 +668,17 @@ def resolve_tools(
             resolved.append(tool)
         elif isinstance(tool, str):
             tool_name = tool.strip()
-            
-            # FIX from Gemini: Use instantiate=False and handle instantiation manually
-            # This prevents crashes if a class requires constructor arguments
-            fn = resolver.resolve(tool_name, instantiate=False)
-            
-            # If not found, try name variations (backward compat)
-            if fn is None:
+
+            # Instantiate below to preserve classes that require arguments.
+            if resolve_with_variations is not None:
+                fn = resolve_with_variations(tool_name)
+                if fn is None and tool_name:
+                    logger.warning("Tool %r not found", tool_name)
+            else:
+                fn = resolver.resolve(tool_name, instantiate=False)
+
+            # Older supported praisonai-code releases need the template fallback.
+            if fn is None and resolve_with_variations is None:
                 variations = [
                     tool_name.lower(),
                     tool_name.replace("-", "_"),

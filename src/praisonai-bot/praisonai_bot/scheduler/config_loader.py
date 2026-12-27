@@ -72,17 +72,49 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
     from praisonaiagents.scheduler.models import DeliveryTarget, ScheduleJob
     from praisonaiagents.scheduler.parser import parse_schedule
 
-    sched = parse_schedule(_schedule_expr(spec))
+    sched = parse_schedule(_schedule_expr(spec), tz=spec.get("tz") or None)
 
-    delivery: Optional[DeliveryTarget] = None
-    deliver = spec.get("deliver")
-    if isinstance(deliver, dict) and deliver.get("channel"):
-        delivery = DeliveryTarget(
-            channel=deliver["channel"],
-            channel_id=str(deliver.get("channel_id", "") or ""),
-            thread_id=deliver.get("thread_id"),
-            continuable=deliver.get("continuable", True),
-        )
+    def _target(key: str) -> Optional[DeliveryTarget]:
+        deliver = spec.get(key)
+        if isinstance(deliver, dict) and deliver.get("channel"):
+            return DeliveryTarget(
+                channel=deliver["channel"],
+                channel_id=str(deliver.get("channel_id", "") or ""),
+                thread_id=deliver.get("thread_id"),
+                session_id=deliver.get("session_id"),
+                continuable=deliver.get("continuable", True),
+            )
+        return None
+
+    delivery = _target("deliver")
+    failure_delivery = _target("failure_deliver")
+    # Leave the default constructor compatible with older core releases.
+    job_options = {}
+    if any(key in spec for key in ("idle_only", "idle_threshold_seconds", "session_target", "session_id")):
+        from ..bots._config_schema import ScheduleConfigSchema
+
+        # Validate after the existing loader's interval and channel-ID coercions.
+        normalized = {
+            **spec,
+            "agent": spec.get("agent") or "",
+            "prompt": spec.get("prompt") or "",
+            "deliver": delivery.to_dict() if delivery else None,
+            "failure_deliver": failure_delivery.to_dict() if failure_delivery else None,
+        }
+        if spec.get("every") is not None:
+            normalized["every"] = str(spec["every"])
+        validated = ScheduleConfigSchema(**normalized)
+        if validated.idle_only:
+            if not hasattr(ScheduleJob, "idle_only"):
+                raise ValueError("idle_only requires a newer praisonaiagents package")
+            job_options = {
+                "idle_only": True,
+                "idle_threshold_seconds": validated.idle_threshold_seconds,
+            }
+        if validated.session_id:
+            if not hasattr(ScheduleJob, "session_id"):
+                raise ValueError("session_id requires a newer praisonaiagents package")
+            job_options["session_id"] = validated.session_id
 
     return ScheduleJob(
         id=_stable_job_id(job_key),
@@ -90,9 +122,12 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         schedule=sched,
         message=spec.get("prompt", ""),
         agent_id=spec.get("agent") or None,
+        session_target=spec.get("session_target", "isolated"),
         delivery=delivery,
+        failure_delivery=failure_delivery,
         pre_run=spec.get("pre_run"),
         enabled=spec.get("enabled", True),
+        **job_options,
     )
 
 
@@ -160,6 +195,9 @@ def load_schedules_into_store(config: Dict[str, Any], store) -> int:
         except Exception as e:
             logger.warning("Skipping invalid schedule %r: %s", job_key, e)
             continue
+        # A valid declaration is still present when its storage write fails.
+        # Do not mistake a transient upsert failure for a config deletion.
+        wanted_ids.add(job.id)
         try:
             existing = store.get(job.id) if hasattr(store, "get") else None
             if existing is not None:
@@ -173,7 +211,6 @@ def load_schedules_into_store(config: Dict[str, Any], store) -> int:
                 store.update(job)
             else:
                 store.add(job)
-            wanted_ids.add(job.id)
             loaded += 1
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load schedule %r into store: %s", job_key, e)

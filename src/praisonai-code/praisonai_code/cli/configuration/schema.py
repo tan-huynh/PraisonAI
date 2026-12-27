@@ -84,7 +84,7 @@ class MCPConfig:
 @dataclass
 class ModelConfig:
     """Model configuration."""
-    default: str = "gpt-4o-mini"
+    default: str = "gpt-6-luna"
     temperature: float = 0.7
     max_tokens: int = 16000
 
@@ -99,7 +99,7 @@ class SessionConfig:
 @dataclass
 class LLMConfig:
     """LLM configuration for default model and provider settings."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     provider: Optional[str] = None
     base_url: Optional[str] = None
     temperature: float = 0.7
@@ -111,6 +111,12 @@ class RulesConfig:
     """Rules/instructions configuration."""
     auto: bool = True  # Auto-inject project instruction files
     max_chars: int = 32000  # Maximum total characters from rules
+
+
+@dataclass
+class ShipConfig:
+    """Ship/steward workflow configuration."""
+    enabled: bool = True
 
 
 @dataclass
@@ -128,6 +134,7 @@ class ConfigSchema:
     llm: LLMConfig = field(default_factory=LLMConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
     rules: RulesConfig = field(default_factory=RulesConfig)
+    ship: ShipConfig = field(default_factory=ShipConfig)
     
     # Additional settings stored as dict for flexibility
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -185,6 +192,9 @@ class ConfigSchema:
                 "auto": self.rules.auto,
                 "max_chars": self.rules.max_chars,
             },
+            "ship": {
+                "enabled": self.ship.enabled,
+            },
             **self.extra,
         }
     
@@ -227,15 +237,17 @@ class ConfigSchema:
         llm_data = data.get("llm", {})
         session_data = data.get("session", {})
         rules_data = data.get("rules", {})
+        ship_data = data.get("ship", {})
         
         # Extract known keys
-        known_keys = {"agent", "output", "traces", "mcp", "model", "llm", "session", "rules"}
+        known_keys = {"agent", "output", "traces", "mcp", "model", "llm", "session", "rules", "ship"}
         extra = {k: v for k, v in data.items() if k not in known_keys}
         
         # Parse MCP servers
         mcp_servers = {}
         for name, server_data in mcp_data.get("servers", {}).items():
-            server_type = server_data.get("type", "local")
+            server_type = server_data.get("type") or (
+                "remote" if server_data.get("url") and not server_data.get("command") else "local")
             if server_type == "remote":
                 oauth_data = server_data.get("oauth")
                 oauth_config = None
@@ -290,12 +302,12 @@ class ConfigSchema:
             ),
             mcp=MCPConfig(servers=mcp_servers),
             model=ModelConfig(
-                default=model_data.get("default", "gpt-4o-mini"),
+                default=model_data.get("default", "gpt-6-luna"),
                 temperature=model_data.get("temperature", 0.7),
                 max_tokens=model_data.get("max_tokens", 16000),
             ),
             llm=LLMConfig(
-                model=llm_data.get("model", "gpt-4o-mini"),
+                model=llm_data.get("model", "gpt-6-luna"),
                 provider=llm_data.get("provider"),
                 base_url=llm_data.get("base_url"),
                 temperature=llm_data.get("temperature", 0.7),
@@ -308,6 +320,9 @@ class ConfigSchema:
             rules=RulesConfig(
                 auto=rules_data.get("auto", True),
                 max_chars=rules_data.get("max_chars", 32000),
+            ),
+            ship=ShipConfig(
+                enabled=ship_data.get("enabled", True) if isinstance(ship_data, dict) else True,
             ),
             extra=extra,
         )

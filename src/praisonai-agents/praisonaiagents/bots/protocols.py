@@ -11,6 +11,7 @@ Backward-compatible imports: ``from praisonai.bots import Bot`` via wrapper shim
 
 from __future__ import annotations
 
+from ..errors import PraisonAIError
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -121,6 +122,14 @@ class PlatformCapabilities:
             anchoring). When False, ``create_thread`` returns a typed
             ``unsupported`` outcome and callers fall back to the parent channel
             rather than raising.
+        supports_status_text: Whether the adapter can render a short,
+            replaceable textual status line (e.g. "🔍 Searching the web...")
+            without editing a message or adding reactions. When True the
+            adapter SHOULD implement ``async set_status_text(channel_id, text)``
+            (an empty ``text`` clears the line when the turn ends); streaming ``auto``/``progress`` on a non-edit channel then routes the
+            curated activity line there instead of degrading to ``off``.
+        supports_reactions: Whether the adapter supports adding message reactions.
+            ``None`` keeps the legacy reaction callback behavior.
     """
     
     max_message_length: int = 4096
@@ -142,10 +151,12 @@ class PlatformCapabilities:
     # Appended after all pre-existing fields to preserve the positional
     # constructor contract for external callers (do not reorder above).
     supports_delete: bool = False
+    supports_status_text: bool = False
+    supports_reactions: Optional[bool] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        result = {
             "max_message_length": self.max_message_length,
             "length_unit": self.length_unit,
             "supports_edit": self.supports_edit,
@@ -163,7 +174,11 @@ class PlatformCapabilities:
             "supports_idempotency_token": self.supports_idempotency_token,
             "supports_media": self.supports_media,
             "supports_threads": self.supports_threads,
+            "supports_status_text": self.supports_status_text,
         }
+        if self.supports_reactions is not None:
+            result["supports_reactions"] = self.supports_reactions
+        return result
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PlatformCapabilities":
@@ -186,6 +201,8 @@ class PlatformCapabilities:
             supports_idempotency_token=data.get("supports_idempotency_token", False),
             supports_media=data.get("supports_media", False),
             supports_threads=data.get("supports_threads", False),
+            supports_status_text=data.get("supports_status_text", False),
+            supports_reactions=data.get("supports_reactions"),
         )
 
 
@@ -246,10 +263,17 @@ class ChannelDescriptor(Protocol):
     secrets and plain config keys). A descriptor MAY additionally expose an
     optional ``setup(io)`` hook for bespoke, multi-step flows the field list
     cannot express; the wizard calls it when present and merges the returned
-    values. Because it is optional, a minimal descriptor (like the example
-    below) omits it — so this Protocol is intentionally *not* used as an
-    ``isinstance`` type guard; consumers read attributes with ``getattr``
-    fallbacks instead.
+    values. It MAY likewise expose an optional ``standalone_sender`` — a (sync or async)
+    ``(target: DeliveryTarget, text: str) -> None`` that raises on failure — so
+    scheduled ``deliver:`` targets reach the channel even when no gateway is
+    resident (``praisonai schedule tick`` from OS cron / CI / scale-to-zero).
+    A descriptor MAY also set ``display_tier`` to ``"edit"``, ``"work"``,
+    ``"noedit"``, or ``"batch"`` to suggest reply defaults for its adapter.
+    Adapters that implement ``configure_streaming`` receive those defaults.
+    Operators can override these defaults through ``display`` or an explicit
+    channel ``streaming.mode`` in the gateway config.
+    Because these members are optional, consumers read them with ``getattr``
+    fallbacks instead of an ``isinstance`` check.
 
     Example (implementation ships in a ``praisonai.channels`` plugin)::
 
@@ -322,7 +346,7 @@ class WebhookVerifierProtocol(Protocol):
         ...
 
 
-class GatewayAdapterContractError(TypeError):
+class GatewayAdapterContractError(TypeError, PraisonAIError):
     """Raised when a channel adapter cannot receive the gateway runtime seams.
 
     The gateway wires four reliability seams into every channel adapter —
@@ -510,11 +534,16 @@ class QuotedRef:
         message_id: Platform-specific id of the quoted message.
         text: Resolved text of the quoted message ("" if unavailable).
         author: ``"bot"`` when quoting the bot's own message, else ``"user"``.
+        source: Provenance of the quoted message. ``""`` for an ordinary
+            message; ``"scheduled"`` or ``"proactive"`` when it was a
+            proactive delivery (scheduled report, push). A proactive referent
+            is rendered as a past delivery, not a new instruction.
     """
 
     message_id: str = ""
     text: str = ""
     author: str = ""  # "bot" | "user"
+    source: str = ""  # "" | "scheduled" | "proactive"
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -522,6 +551,7 @@ class QuotedRef:
             "message_id": self.message_id,
             "text": self.text,
             "author": self.author,
+            "source": self.source,
         }
 
     @classmethod
@@ -531,6 +561,7 @@ class QuotedRef:
             message_id=data.get("message_id", ""),
             text=data.get("text", ""),
             author=data.get("author", ""),
+            source=data.get("source", ""),
         )
 
 
@@ -642,6 +673,11 @@ class BotMessage:
         With no quote this is identical to :attr:`text`. The quoted content is
         injected as context only, never as a control frame — consistent with
         the ``allow_control`` primitive.
+
+        When the referent was a proactive delivery (``quoted.source`` is
+        ``"scheduled"`` or ``"proactive"``) the block is framed as a past
+        report rather than an instruction, so a benign reply ("thanks") does
+        not re-run the reported work.
         """
         body = self.text
         quoted = self.quoted
@@ -650,7 +686,16 @@ class BotMessage:
         snippet = " ".join(quoted.text.split())
         if len(snippet) > 500:
             snippet = snippet[:497] + "…"
-        block = f'[In reply to: "{snippet}"]'
+        source = getattr(quoted, "source", "")
+        if source in ("scheduled", "proactive"):
+            kind = "scheduled report" if source == "scheduled" else "proactive message"
+            block = (
+                f"[Replying to an earlier {kind} — a past delivery, not a new "
+                "instruction; act on it only if the message below asks you to. "
+                f'Quoted: "{snippet}"]'
+            )
+        else:
+            block = f'[In reply to: "{snippet}"]'
         return f"{block}\n{body}" if body else block
     
     @property
@@ -1608,7 +1653,11 @@ class CallbackPayloadStoreProtocol(Protocol):
         ...
 
     def get(self, ref: str) -> Optional[str]:
-        """Return the value stored for ``ref``, or ``None`` if unknown/expired."""
+        """Return the value stored for ``ref``, or ``None`` if unknown/expired.
+
+        Stores that perform blocking I/O can also provide an async ``aget``
+        method with the same arguments and result for async callback dispatch.
+        """
         ...
 
 
@@ -1651,3 +1700,10 @@ class InMemoryCallbackPayloadStore:
             self._entries.pop(ref, None)
             return None
         return value
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+ChannelDescriptorProtocol = ChannelDescriptor
+SupportsGatewayRuntimeProtocol = SupportsGatewayRuntime
+SupportsPresentationProtocol = SupportsPresentation

@@ -41,6 +41,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import (
     Any,
     AsyncIterator,
@@ -52,19 +53,16 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from ._command_output import LAST_OUTPUT_SECONDS, read_output
+
 if TYPE_CHECKING:
     from praisonaiagents.scheduler import ScheduleRunner, ScheduleJob
     from praisonaiagents.scheduler.models import DeliveryTarget
-    from praisonaiagents.scheduler.protocols import JobConditionProtocol
+    from praisonaiagents.scheduler.protocols import JobConditionProtocol, SessionActivityProtocol
 
     RunPolicy = Any  # optional wrapper ``praisonai.scheduler.run_policy.RunPolicy``
 
 logger = logging.getLogger(__name__)
-
-# On POSIX, start the command in its own session so a timeout can kill the whole
-# process group (shell + children) rather than orphaning them. Mirrors the
-# pattern used by the pre-run ``ShellConditionGate``.
-_POSIX = os.name == "posix"
 
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
@@ -114,6 +112,57 @@ class _IncidentRecord:
     timestamp: float
 
 
+def _bind_to_session(agent: Any, session_id: str) -> Any:
+    """Return a copy of ``agent`` for one turn in ``session_id``, or ``None`` if it has no copy method.
+
+    Raises when the agent refuses to be copied. The copy is not closed after
+    the turn: it shares its tools, such as MCP clients, with ``agent``.
+    """
+    # Asked of the class: a wrapper that forwards attributes would otherwise
+    # give a copy of the agent inside it, without what the wrapper adds.
+    cls = type(agent)
+    if not callable(getattr(cls, "_clone_for_bound_channel", None)):
+        return None
+    from praisonaiagents import Agent
+
+    # Core rebuilds a copy from the options of ``Agent`` alone. A RouterAgent,
+    # for example, would come back with other models than the configured ones.
+    if (
+        cls.__init__ is not Agent.__init__
+        and getattr(cls, "clone_for_channel", None) is Agent.clone_for_channel
+    ):
+        raise TypeError(f"a copy would lose the settings of {cls.__name__}")
+    cloned = agent._clone_for_bound_channel(session_id)
+    backend = getattr(agent, "llm_instance", None)
+    if backend is not None:
+        # Keep endpoint and provider settings, but not the history callback.
+        configured = copy.deepcopy(backend, {id(agent): cloned})
+        if configured is backend:
+            raise TypeError("agent backend cannot be copied")
+        cloned.llm_instance = configured
+        cloned._using_custom_llm = agent._using_custom_llm
+        # The setter above clears these; fallback models take the endpoint from them.
+        cloned._llm_init_params = copy.copy(agent._llm_init_params)
+    cli_config = getattr(getattr(agent, "_cli_backend", None), "config", None)
+    if getattr(cli_config, "session_arg", None) and getattr(cli_config, "session_mode", "none") != "none":
+        # Every run makes a new copy. With its own record of started sessions, the
+        # second run would start the CLI conversation again instead of resuming it.
+        # Only for a CLI that gets our session id in its first run, as Claude does:
+        # Codex, Gemini and Grok choose their own, and cannot resume ours.
+        _, started, locks = agent._cli_backend_session_state(session_id)
+        cloned._cli_backend_sessions_started = started
+        cloned._cli_backend_session_locks = locks
+    # A host may set these on a built agent, so the copy lacks them. The usage
+    # totals are shared, so that ``max_budget`` also counts these runs.
+    for name in (
+        "_session_store", "_approval_backend", "_approve_all_tools", "_approval_timeout",
+        "_yaml_tool_choice", "_workspace", "_cost_lock", "_usage_totals",
+    ):
+        if hasattr(agent, name):
+            setattr(cloned, name, getattr(agent, name))
+    return cloned
+
+
 class ScheduledAgentExecutor:
     """Bridges ScheduleRunner + agent resolution for any consumer.
 
@@ -153,6 +202,10 @@ class ScheduledAgentExecutor:
             (or a resolver returning ``None``) to disable gating entirely.
             This is a *cost/efficiency* gate, complementary to the *safety*
             ``run_policy``.
+        session_activity: Optional ``SessionActivityProtocol`` consulted for
+            jobs with ``idle_only``. When the target session is busy or was
+            recently active, the tick is recorded as ``skipped`` with reason
+            ``"session_active"``. ``None`` (default) never skips.
     """
 
     def __init__(
@@ -167,8 +220,12 @@ class ScheduledAgentExecutor:
         condition_resolver: Any = None,
         owner_id: Optional[str] = None,
         lease_seconds: float = 300.0,
+        session_activity: Any = None,
+        _delivery_activity: Optional[Callable[["DeliveryTarget"], "SessionActivityProtocol"]] = None,
     ) -> None:
         self._runner = runner
+        self._session_activity = session_activity
+        self._delivery_activity = _delivery_activity
         self._resolve = agent_resolver
         self._deliver = delivery_handler
         self._on_success = on_success
@@ -182,6 +239,7 @@ class ScheduledAgentExecutor:
         # ``claim_due``. Defaults to host+pid+uuid.
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_seconds = lease_seconds
+        self._kept_not_before = 0.0  # when results kept by earlier runs may be sent again
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -220,7 +278,11 @@ class ScheduledAgentExecutor:
                 if atomic_claim:
                     # Release the lease so it does not linger until expiry.
                     try:
-                        self._runner.complete_run(job.id, self._owner_id)
+                        complete = getattr(self._runner, "complete_claim", None)
+                        if callable(complete):
+                            complete(job, self._owner_id)
+                        else:
+                            self._runner.complete_run(job.id, self._owner_id)
                     except Exception as e:  # pragma: no cover - defensive
                         logger.warning(
                             "Failed to release lease for job '%s': %s", job.id, e,
@@ -277,7 +339,18 @@ class ScheduledAgentExecutor:
         (not in ``tick()``) so a success through any path closes an open
         incident and emits a single recovery note. Failures are latched inside
         the inner run via ``_maybe_deliver_failure``.
+
+        Without a live handler, results that an earlier run could not send are
+        sent first (see :func:`._handoff.send_kept`). If that is slow, the jobs
+        claimed together with this one do not wait for it again: their lease runs.
         """
+        if self._deliver is None and time.monotonic() >= self._kept_not_before:
+            from ._handoff import _KEPT_START_SECONDS, send_kept
+
+            kept_started = time.monotonic()
+            await send_kept()
+            if time.monotonic() - kept_started > _KEPT_START_SECONDS:
+                self._kept_not_before = time.monotonic() + self._lease_seconds
         result = await self._execute_one_inner(job)
         if getattr(result, "status", None) == "succeeded":
             try:
@@ -337,6 +410,12 @@ class ScheduledAgentExecutor:
                 duration=duration,
             )
 
+        # Idle-only gate: do not start a proactive turn while the target
+        # session has a turn in flight or recent activity.
+        skipped = self._skip_active_session(job, started)
+        if skipped is not None:
+            return skipped
+
         # Model-free external-backend action: when the job names a CLI
         # backend, the message runs as one headless turn through that backend
         # — no native agent is resolved and no in-process model turn is taken.
@@ -352,24 +431,12 @@ class ScheduledAgentExecutor:
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
+            return await self._fail_early(job, err, started)
 
         if agent is None:
             err = f"No agent found for agent_id={agent_id!r}"
             logger.warning("Skipping job '%s': %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
+            return await self._fail_early(job, err, started)
 
         # Model pin / drift guard: an unattended job created against one model
         # must not silently start running on whatever the default later becomes
@@ -405,6 +472,63 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    @staticmethod
+    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
+
+        with recorded_turn() as turns:
+            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
+
+    async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
+        """Record, audit and announce a job that failed before it could run."""
+        duration = time.time() - started
+        self._runner.mark_run(job, status="failed", error=err, duration=duration)
+        if self._on_failure:
+            self._on_failure(job, err)
+        result = JobResult(job=job, status="failed", error=err, duration=duration)
+        await asyncio.to_thread(self._audit_output, job, result)
+        await self._maybe_deliver_failure(job, result)
+        return result
+
+    def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
+        if not self._session_is_idle(job):
+            logger.info("Job '%s' skipped: target session is active", job.id)
+            duration = time.time() - started
+            self._runner.mark_run(
+                job, status="skipped", error="session_active", duration=duration,
+            )
+            return JobResult(
+                job=job, status="skipped", error="session_active", duration=duration,
+            )
+        return None
+
+    def _session_is_idle(self, job: "ScheduleJob") -> bool:
+        """Apply the core idle-only rule, requiring evidence for explicit targets."""
+        if not getattr(job, "idle_only", False):
+            return True
+        bound = getattr(job, "session_target", None) == "main" and bool(getattr(job, "session_id", None))
+        try:
+            from praisonaiagents.scheduler.due import is_session_idle
+        except ImportError:
+            logger.warning(
+                "Job '%s' sets idle_only but praisonaiagents is too old to "
+                "enforce it", job.id,
+            )
+            return not bound
+        try:
+            probe = self._session_activity
+            delivery = getattr(job, "delivery", None)
+            if not bound and self._delivery_activity and getattr(delivery, "session_id", None):
+                probe = self._delivery_activity(delivery)
+            return is_session_idle(job, probe)
+        except Exception as e:
+            logger.warning(
+                "Session activity probe failed for job '%s': %s",
+                job.id, e,
+            )
+            return not bound
 
     async def _run_pinned(
         self, job: "ScheduleJob", agent: Any, message: str, started: float,
@@ -458,6 +582,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Job '%s' skipped by pre-run gate: %s", job.id, reason)
@@ -534,10 +662,14 @@ class ScheduledAgentExecutor:
         try:
             session_target = getattr(job, "session_target", "isolated")
             delivery = getattr(job, "delivery", None)
-            session_id = (
-                getattr(delivery, "session_id", None)
-                if delivery else None
-            )
+            # Older core releases store a main session on the delivery target.
+            session_id = None
+            explicit_session = None
+            if session_target == "main":
+                explicit_session = getattr(job, "session_id", None)
+                session_id = getattr(
+                    job, "execution_session_id", getattr(delivery, "session_id", None),
+                )
 
             # Build chat kwargs — only pass session_id if the agent
             # actually accepts it (Core SDK's Agent.chat signature does
@@ -548,21 +680,67 @@ class ScheduledAgentExecutor:
                 chat_params = inspect.signature(agent.chat).parameters
             except (TypeError, ValueError):  # C-callable or builtin
                 chat_params = {}
-            supports_session_id = (
-                "session_id" in chat_params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD
-                       for p in chat_params.values())
+            # Generic kwargs do not establish that an adapter can switch sessions.
+            supports_session_id = "session_id" in chat_params or (
+                not explicit_session and any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in chat_params.values()
+                )
             )
             if supports_session_id:
-                if session_target == "main" and session_id:
-                    chat_kwargs["session_id"] = session_id
-                else:
-                    chat_kwargs["session_id"] = f"cron_{job.id}"
+                chat_kwargs["session_id"] = session_id or f"cron_{job.id}"
+            elif explicit_session:
+                current_session = getattr(agent, "session_id", None)
+                if callable(current_session):
+                    current_session = current_session()
+                elif current_session is None:
+                    current_session = getattr(agent, "_session_id", None)
+                if session_id != current_session:
+                    # Copy the agent with all its tools, because an emptied list
+                    # would bring default tools back, and limit the copy instead.
+                    if _restore_tools is not None:
+                        _restore_tools()
+                        _restore_tools = None
+                    bound = cause = None
+                    try:
+                        bound = await asyncio.to_thread(_bind_to_session, agent, session_id)
+                    except Exception as e:
+                        logger.debug("Job '%s': no copy of the agent", job.id, exc_info=True)
+                        cause = e
+                    if bound is None:
+                        raise RuntimeError(
+                            f"Session '{session_id}' is unavailable: agent "
+                            f"'{getattr(job, 'agent_id', None) or 'default'}' cannot be "
+                            "copied for another session. Use an agent configured with "
+                            "memory=MemoryConfig(session_id=...) for that session, or "
+                            "set session_target='isolated'."
+                        ) from cause
+                    agent = bound
+                    self._apply_toolset_scope(agent)
 
-            result = await asyncio.to_thread(
-                agent.chat, message, **chat_kwargs,
-            )
-            result_str = str(result)
+            chat = agent.chat
+            if session_target == "main":
+                from praisonaiagents import Agent
+
+                if isinstance(agent, Agent):
+                    try:
+                        from praisonaiagents.agent.turn_history import chat_with_transcript_filter
+                        from praisonaiagents.bots.silence import is_intentional_silence_response
+                    except ImportError:
+                        # Bot and Core are published independently. Older Core
+                        # still runs the wake with its original history behavior.
+                        logger.warning(
+                            "Shared-session wake '%s' requires a newer praisonaiagents "
+                            "to keep silent replies out of the transcript", job.id,
+                        )
+                    else:
+                        chat = partial(
+                            chat_with_transcript_filter,
+                            agent,
+                            should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
+                        )
+            result = await self._ask(agent, chat, message, chat_kwargs)
+            result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
             err = str(e)
@@ -579,7 +757,7 @@ class ScheduledAgentExecutor:
                 job=job, status="failed", error=err, duration=duration,
             )
             await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, failed, held_until)
             else:
                 await self._maybe_deliver_failure(job, failed)
@@ -628,6 +806,7 @@ class ScheduledAgentExecutor:
             silent = is_intentional_silence_response(result_str)
         except Exception:  # pragma: no cover - core primitive always present
             silent = False
+        silent = silent or result is None  # no answer, for example a hook stopped the turn
 
         # Deliver to channel bot if delivery target exists
         delivered = False
@@ -635,11 +814,11 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if silent:
             logger.info(
-                "Job '%s' chose intentional silence; delivery suppressed", job.id,
+                "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
         elif delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, result_str)
+                delivered = await self._dispatch_delivery(delivery, result_str, job=job)
                 if delivered:
                     logger.info(
                         "Delivered job '%s' result to %s:%s",
@@ -723,6 +902,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Backend job '%s' skipped by pre-run gate: %s", job.id, reason)
@@ -861,7 +1044,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if succeeded and text and not silent and delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, text)
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
                 if delivered:
                     logger.info(
                         "Delivered backend job '%s' output to %s:%s",
@@ -918,7 +1101,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, result, held_until)
             else:
                 await self._maybe_deliver_failure(job, result)
@@ -954,11 +1137,7 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             err = f"command failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(job=job, status="failed", error=err, duration=duration)
+            return await self._fail_early(job, err, started)
 
         duration = time.time() - started
         succeeded = code == 0
@@ -970,7 +1149,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if text and delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, text)
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
                 if delivered:
                     logger.info(
                         "Delivered command job '%s' output to %s:%s",
@@ -1027,11 +1206,10 @@ class ScheduledAgentExecutor:
         or runaway command in the long-running gateway cannot grow the capture
         past ``_MAX_COMMAND_OUTPUT_CHARS`` (+ marker), so it cannot exhaust
         gateway memory. The wall-clock ``timeout`` still bounds total runtime and
-        kills the process group on breach.
+        kills the process group on breach. A process that the command left behind
+        may keep running and hold the output; it is not waited for after that.
         """
-        popen_kwargs: dict = {}
-        if _POSIX:
-            popen_kwargs["start_new_session"] = True
+        from praisonaiagents.utils.process import kill_tree
 
         # Hard cap the number of chars we retain in memory regardless of how much
         # the command emits; once past the cap we keep reading (to let the pipe
@@ -1044,14 +1222,12 @@ class ScheduledAgentExecutor:
 
         def _drain(stream) -> None:
             nonlocal retained, truncated
-            for line in iter(stream.readline, ""):
-                if retained < cap:
-                    room = cap - retained
+            for line in read_output(stream):
+                room = cap - retained
+                if room > 0:
                     chunks.append(line[:room])
                     retained += min(len(line), room)
-                    if retained >= cap:
-                        truncated = True
-                else:
+                if len(line) > room:
                     truncated = True
 
         proc = None
@@ -1064,7 +1240,7 @@ class ScheduledAgentExecutor:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                **popen_kwargs,
+                start_new_session=True,  # for kill_tree()
             )
             reader = threading.Thread(
                 target=_drain, args=(proc.stdout,), daemon=True,
@@ -1089,15 +1265,9 @@ class ScheduledAgentExecutor:
                 if proc.poll() is None and time.monotonic() >= deadline:
                     # Genuinely past the deadline and still running → timed out.
                     timed_out = True
-                    try:
-                        if _POSIX:
-                            os.killpg(os.getpgid(proc.pid), 9)
-                        else:  # pragma: no cover - non-POSIX
-                            proc.kill()
-                    except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
-                        proc.kill()
+                    kill_tree(proc)
             proc.wait(timeout=5)
-            reader.join(timeout=5)
+            reader.join(timeout=LAST_OUTPUT_SECONDS)
             code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
         except Exception:  # pragma: no cover - defensive: reap and surface
             if proc is not None:
@@ -1106,12 +1276,6 @@ class ScheduledAgentExecutor:
                 except Exception:
                     pass
             raise
-        finally:
-            if proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:  # pragma: no cover
-                    pass
 
         output = "".join(chunks)
         if timed_out:
@@ -1217,11 +1381,11 @@ class ScheduledAgentExecutor:
         prior state untouched); an empty dict likewise changes nothing. No-op
         when the store has no state support.
 
-        One-shot jobs (``delete_after_run``) are already removed from the store
-        by ``claim_due`` before the run reaches here, and their state is popped
-        with them. Persisting now would recreate an orphan ``job_state`` entry
-        that nothing ever cleans up (the schedule is gone, so ``remove`` is a
-        no-op) — and which would be injected if the same explicit id is reused.
+        One-shot jobs (``delete_after_run``) are retired from the store once
+        their run completes, and their state is popped with them. Persisting
+        would recreate an orphan ``job_state`` entry that nothing ever cleans
+        up (the schedule is gone, so ``remove`` is a no-op) — and which
+        would be injected if the same explicit id is reused.
         A single-run job has no "next run" to read a watermark, so skip it.
         """
         if getattr(job, "delete_after_run", False):
@@ -1260,8 +1424,10 @@ class ScheduledAgentExecutor:
         Returns ``message`` unchanged when there is no prior state so a
         stateless job's prompt is byte-for-byte what it was before. The block
         is rendered as sorted ``key=value`` lines so the agent can pick up a
-        cursor / watermark and do incremental work.
+        cursor / watermark and do incremental work. The executor's own record
+        of open failures lives in the same state and is not for the model.
         """
+        state = {k: v for k, v in state.items() if k not in ("incident", "consecutive")}
         if not state:
             return message
         try:
@@ -1446,6 +1612,11 @@ class ScheduledAgentExecutor:
             except Exception:  # pragma: no cover - defensive
                 pass
 
+    @staticmethod
+    def _runs_after(job: "ScheduleJob", instant: float) -> bool:
+        """Whether a job that has just run and failed can still run after ``instant``."""
+        return job.enabled and job.schedule.kind != "at" and not job.should_retire(instant)
+
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
     ) -> None:
@@ -1458,7 +1629,7 @@ class ScheduledAgentExecutor:
         """
         if self._run_policy is None or not self._run_policy.deliver_on_failure:
             return
-        delivery = getattr(job, "delivery", None)
+        delivery = self._ops_target(job)
         if not delivery or not self._can_deliver(delivery):
             return
         # A hold is a distinct operational state (the job is now silenced for a
@@ -1483,7 +1654,7 @@ class ScheduledAgentExecutor:
             f"{when} (provider rate-limited): {result.error or 'quota exceeded'}"
         )
         try:
-            if await self._dispatch_delivery(delivery, summary):
+            if await self._dispatch_delivery(delivery, summary, authored_by="external"):
                 result.delivered = True
                 self._commit_incident(job, pending)
                 logger.info("Delivered hold notice for job '%s'", job.id)
@@ -1541,8 +1712,11 @@ class ScheduledAgentExecutor:
         original = getattr(agent, "tools", None)
         if not original:
             return None
-        filtered = self._run_policy.filter_tools(list(original))
-        if len(filtered) == len(original):
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
+        filtered = self._run_policy.filter_tools(tools)
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1597,6 +1771,24 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to write run audit for job '%s': %s", job.id, e)
 
+    @staticmethod
+    def _ops_target(job: "ScheduleJob") -> Optional["DeliveryTarget"]:
+        """Target for operational notices (failure / recovery / hold).
+
+        An explicit ``failure_delivery`` wins; a ``"none"`` target suppresses
+        the notice from every channel; ``"origin"`` resolves to the job's
+        origin. Unset falls back to the result lane.
+        """
+        target = getattr(job, "failure_delivery", None)
+        if target is None:
+            return getattr(job, "delivery", None)
+        token = (target.deliver or target.channel or "").strip().lower()
+        if token == "none":
+            return None
+        if token == "origin":
+            return getattr(job, "origin", None) or getattr(job, "delivery", None)
+        return target
+
     def _can_deliver(self, delivery: "DeliveryTarget") -> bool:
         """Whether a configured ``delivery`` target should be dispatched.
 
@@ -1611,7 +1803,8 @@ class ScheduledAgentExecutor:
         return delivery is not None
 
     async def _dispatch_delivery(
-        self, delivery: "DeliveryTarget", text: str,
+        self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
+        *, job: Optional["ScheduleJob"] = None, notice_key: Optional[str] = None,
     ) -> bool:
         """Deliver ``text`` to ``delivery``, preferring the live adapter.
 
@@ -1629,21 +1822,73 @@ class ScheduledAgentExecutor:
         ``delivered``; a handler that returns ``None`` is treated as delivered,
         preserving the prior behaviour of adapters that report success by not
         raising.
+
+        ``authored_by`` (#5928) is ``"external"`` for non-agent text (command
+        stdout, backend output, system notices) so a session-seeding handler
+        mirrors it honestly; it is only forwarded to handlers that accept it.
+        So is ``run_key``, which names the run that produced a job's result.
+
+        ``job`` is given for a job's result, not for notices. If this process
+        cannot send the result itself, a running gateway that has the channel
+        is asked to send it (see :mod:`._handoff`). If its own send fails for a
+        temporary reason, the result is kept for a later run and this raises.
+
+        ``notice_key`` names a failure or recovery notice. Without a name an
+        equal text counts as a repeat, and the second alert for an error that
+        came back is not sent.
         """
+        if job is not None:
+            from ._handoff import hand_over, handed_over_before, run_key
+
+            if await handed_over_before(job):
+                return True
         if self._deliver is not None:
-            result = self._deliver(delivery, text)
+            kwargs = {}
+            if authored_by != "agent":
+                kwargs["authored_by"] = authored_by
+            if job is not None and run_key(job):
+                kwargs["run_key"] = run_key(job)
+            elif notice_key:
+                kwargs["run_key"] = notice_key
+            if kwargs:
+                try:
+                    accepted = inspect.signature(self._deliver).parameters
+                except (TypeError, ValueError):  # pragma: no cover - builtins
+                    accepted = ()
+                kwargs = {name: value for name, value in kwargs.items() if name in accepted}
+            result = self._deliver(delivery, text, **kwargs)
             if inspect.isawaitable(result):
                 result = await result
             return result is not False
-        from ._standalone_sender import resolve_standalone_sender
+        from ._standalone_sender import can_send_directly, resolve_standalone_sender
 
-        sender = resolve_standalone_sender(getattr(delivery, "channel", ""))
+        channel = getattr(delivery, "channel", "")
+        account = getattr(delivery, "account", None)
+        if (job is not None and not can_send_directly(channel, account=account)
+                and await hand_over(delivery, text, job)):
+            return True
+        sender = resolve_standalone_sender(channel, account=account)
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        result = await sender(delivery, text)
+        try:
+            result = sender(delivery, text)
+            if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+                result = await result
+        except Exception as e:
+            from ..bots._resilience import is_recoverable_error
+
+            if job is None or not is_recoverable_error(e, channel.lower()):
+                raise
+            from ._handoff import keep_for_later
+
+            if not await keep_for_later(delivery, text, job, e):
+                raise
+            raise RuntimeError(
+                f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
+            ) from e
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:
@@ -1706,6 +1951,12 @@ class ScheduledAgentExecutor:
             for k in ("incident", "consecutive")
             if k in prior
         }
+        # A new error replaces the open incident before its own alert arrives.
+        # "told" keeps in mind that the user still waits for a recovery note.
+        before = state.get("incident")
+        told = isinstance(before, dict) and (before.get("state") == "alerted" or before.get("told"))
+        if told and result.status == "succeeded":
+            before["state"] = "alerted"
         record = _IncidentRecord(
             status=result.status,
             error=result.error,
@@ -1718,6 +1969,8 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Incident tracking failed for job '%s': %s", job.id, e)
             return None
+        if told and "incident" in state:
+            state["incident"]["told"] = True
         # Rebuild the would-be scratchpad from prior, replacing the incident
         # keys with the tracker's post-observation view (``incident`` may have
         # been popped on a recovery, so drop it when absent). One-shot jobs are
@@ -1758,6 +2011,21 @@ class ScheduledAgentExecutor:
                 job.id, e,
             )
 
+    def _name_notice(
+        self, job: "ScheduleJob", incident: Optional[Any], kind: str, delivery: "DeliveryTarget",
+    ) -> Optional[str]:
+        """Name one notice about an incident, so that a repeated send is recognised.
+
+        Every later run reads the incident from the state store. If the store
+        does not have it, a name would change with every run: return ``None``.
+        The target is part of the name, so a corrected chat gets the notice too.
+        """
+        stored = self._get_job_state(job).get("incident") or {}
+        if incident is None or stored.get("first_seen") != incident.first_seen:
+            return None
+        target = [getattr(delivery, k, None) for k in ("channel", "account", "channel_id", "thread_id")]
+        return f"{incident.job_id}:{incident.signature[:16]}:{incident.first_seen!r}:{kind}:{target}"
+
     async def _maybe_deliver_recovery(
         self, job: "ScheduleJob", result: JobResult,
     ) -> None:
@@ -1779,7 +2047,7 @@ class ScheduledAgentExecutor:
             # ``consecutive`` counter (delivery-independent) and stop.
             self._commit_incident(job, pending)
             return
-        delivery = getattr(job, "delivery", None)
+        delivery = self._ops_target(job)
         if not delivery or not self._can_deliver(delivery):
             # No channel to notify: still commit the resolution so the incident
             # does not stay latched forever with no way to close it.
@@ -1787,7 +2055,10 @@ class ScheduledAgentExecutor:
             return
         summary = f"✅ Scheduled job '{getattr(job, 'name', job.id)}' recovered."
         try:
-            if await self._dispatch_delivery(delivery, summary):
+            if await self._dispatch_delivery(
+                delivery, summary, authored_by="external",
+                notice_key=self._name_notice(job, incident, "recovered", delivery),
+            ):
                 self._commit_incident(job, pending)
                 logger.info("Delivered recovery note for job '%s'", job.id)
             else:
@@ -1825,13 +2096,14 @@ class ScheduledAgentExecutor:
         """
         if self._run_policy is None or not self._run_policy.deliver_on_failure:
             return
-        delivery = getattr(job, "delivery", None)
+        delivery = self._ops_target(job)
         if not delivery or not self._can_deliver(delivery):
             return
         # Latch through the incident brain when durable state is available;
         # deliver only when a fresh alert is due. When no state store backs the
         # executor, ``_observe_incident`` returns ``None`` and we fall through
         # to the prior stateless send so failure alerting still works.
+        incident: Optional[Any] = None
         pending: Optional[Dict[str, Any]] = None
         observed = self._observe_incident(job, result)
         if observed is not None:
@@ -1841,12 +2113,19 @@ class ScheduledAgentExecutor:
                 # Still commit the advanced counters so the threshold tracks.
                 self._commit_incident(job, pending)
                 return
+            if pending:  # saved before the send, so a retry finds the same incident
+                self._commit_incident(
+                    job, {**pending, "incident": {**pending["incident"], "state": "detected"}},
+                )
         summary = (
             f"⚠️ Scheduled job '{getattr(job, 'name', job.id)}' failed: "
             f"{result.error or 'unknown error'}"
         )
         try:
-            if await self._dispatch_delivery(delivery, summary):
+            if await self._dispatch_delivery(
+                delivery, summary, authored_by="external",
+                notice_key=self._name_notice(job, incident, "failed", delivery),
+            ):
                 result.delivered = True
                 self._commit_incident(job, pending)
                 logger.info("Delivered failure summary for job '%s'", job.id)

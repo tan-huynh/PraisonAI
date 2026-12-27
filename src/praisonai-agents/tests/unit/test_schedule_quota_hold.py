@@ -35,6 +35,20 @@ def test_rate_limit_with_retry_after_parks_past_window():
     assert hold == now + 3600 + 60
 
 
+def test_the_header_of_the_wrapped_provider_error_counts():
+    """A failed turn keeps an error of the core, with the provider's error as its cause."""
+    failed = RuntimeError("429 rate limit, try again in 2 seconds")
+    failed.__cause__ = _RateLimited(3600)
+    assert quota_hold_from_failure(failed, 1000.0, slack_seconds=60.0) == 1000.0 + 3600 + 60
+
+
+def test_the_headers_that_litellm_keeps_count():
+    failed, cause = RuntimeError("429 rate limit"), RuntimeError("429 rate limit")
+    cause.litellm_response_headers = {"retry-after": "3600"}
+    failed.__cause__, cause.__cause__ = cause, failed  # a loop must not hang either
+    assert quota_hold_from_failure(failed, 1000.0, slack_seconds=60.0) == 1000.0 + 3600 + 60
+
+
 def test_retry_after_parsed_from_message_string():
     now = 500.0
     hold = quota_hold_from_failure(
@@ -86,6 +100,31 @@ def test_rate_limit_without_reset_hint_does_not_hold():
 def test_slack_is_clamped_non_negative():
     now = 0.0
     assert quota_hold_from_failure(_RateLimited(100), now, slack_seconds=-5.0) == 100.0
+
+
+def test_nan_retry_after_does_not_produce_nan_hold():
+    # A 429 carrying a malformed ``nan`` Retry-After must not park the job with
+    # a NaN hold instant (issue #5424) — it carries no usable window → no park.
+    import math
+
+    hold = quota_hold_from_failure(_RateLimited("nan"), 1000.0, slack_seconds=60.0)
+    assert hold is None or math.isfinite(hold)
+    assert hold is None
+
+
+def test_negative_retry_after_does_not_hold():
+    # A negative Retry-After is not a usable future window → no park.
+    assert quota_hold_from_failure(_RateLimited(-30), 1000.0) is None
+
+
+def test_echoed_negative_retry_after_in_message_does_not_hold():
+    # A provider that echoes a negative Retry-After in the error message (e.g.
+    # "retry after -3600 seconds") must not be read as a positive window that
+    # parks the job on an invalid reset hint (issue #5424 / greptile #1).
+    hold = quota_hold_from_failure(
+        "429 Too Many Requests, retry after -3600 seconds", 1000.0, slack_seconds=60.0
+    )
+    assert hold is None
 
 
 # ── is_due hold guard ─────────────────────────────────────────────────

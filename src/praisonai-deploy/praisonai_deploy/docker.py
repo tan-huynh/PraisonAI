@@ -7,7 +7,7 @@ import subprocess
 import json
 from typing import Optional, Dict, Tuple
 from pathlib import Path
-from .models import DockerConfig, DeployResult, DeployStatus, DestroyResult, ServiceState
+from .models import IMAGE_REF_RE, DockerConfig, DeployResult, DeployStatus, DestroyResult, ServiceState, check_value
 
 # Gunicorn worker timeout (seconds). Agent LLM workloads (cold import + first
 # model round-trip) routinely exceed Gunicorn's 30s default, causing the worker
@@ -50,6 +50,10 @@ def collect_runtime_env_vars(extra: Optional[Dict[str, str]] = None) -> Dict[str
     return env_vars
 
 
+# The agents file name is written into COPY lines.
+AGENTS_FILE_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def generate_dockerfile(agents_file: str, config: Optional[DockerConfig] = None) -> str:
     """
     Generate Dockerfile for agents.
@@ -64,7 +68,8 @@ def generate_dockerfile(agents_file: str, config: Optional[DockerConfig] = None)
     if config is None:
         config = DockerConfig()
 
-    agents_basename = Path(agents_file).name
+    agents_basename = check_value(Path(agents_file).name, "agents file name", AGENTS_FILE_RE)
+    check_value(config.base_image, "base_image", IMAGE_REF_RE)
     
     # Build expose statements
     expose_lines = "\n".join([f"EXPOSE {port}" for port in config.expose])
@@ -210,10 +215,18 @@ def run_docker_container(
         for port in config.expose:
             cmd.extend(['-p', f"{port}:{port}"])
         
-        # Add environment variables
-        if env_vars:
-            for key, value in env_vars.items():
-                cmd.extend(['-e', f"{key}={value}"])
+        # Other users can read the arguments of a command, so the values go into
+        # a private file. That holds one line for each, so a longer value comes
+        # from the environment of the docker command (`-e KEY`).
+        client_env = dict(os.environ)
+        env_lines = ""
+        for key, value in (env_vars or {}).items():
+            value = str(value)
+            if not {'\n', '\r'} & set(value):
+                env_lines += f"{key}={value}\n"
+            else:
+                cmd.extend(['-e', key])
+                client_env[key] = value
         
         # Add container name
         container_name = docker_container_name(config)
@@ -225,16 +238,20 @@ def run_docker_container(
             )
         cmd.extend(['--name', container_name])
         
-        cmd.append(image_tag)
-        
         print(f"[docker] Starting container: {container_name}")
         
         # Run container
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True
-        )
+        from .providers.base import private_files
+
+        with private_files(env_lines) as (env_file,):
+            if env_lines:
+                cmd.extend(['--env-file', env_file])
+            result = subprocess.run(
+                [*cmd, image_tag],
+                capture_output=True,
+                text=True,
+                env=client_env
+            )
         
         if result.returncode == 0:
             container_id = result.stdout.strip()

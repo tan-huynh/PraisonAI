@@ -43,6 +43,28 @@ class MentionsParser:
         "rule": re.compile(r'@rule:([^\s]+)'),
         "url": re.compile(r'@url:(https?://[^\s]+)'),
     }
+
+    # Bare ``@path`` form (e.g. ``@src/app.py``). Interactive chat expanded this
+    # via a private regex; sharing it here gives ``run``/YAML/Python the same
+    # inline-file behaviour. It is applied last and only inlines a token that
+    # actually resolves to a workspace file, so unrelated ``@handle``/``@email``
+    # tokens and prefixed forms above are left untouched.
+    #
+    # ``(?<![^\s])`` anchors the ``@`` to the start of a token (start-of-string
+    # or after whitespace) so an embedded ``@`` in ``ops@.env`` is NOT treated
+    # as a file reference — otherwise a stray email-like token would leak a
+    # workspace file's contents to the model. The path body stops at whitespace;
+    # trailing sentence punctuation is trimmed separately so ``@app.py,`` still
+    # resolves to ``app.py``.
+    BARE_FILE_PATTERN = re.compile(r'(?<![^\s])@([^\s]+)')
+
+    # Sentence punctuation that commonly trails an inline reference and must not
+    # be treated as part of the filename (``@app.py,`` / ``@app.py.`` / ``@a)``).
+    _TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+    # Prefixed mentions whose value is a name (path, doc or rule), not free
+    # text or a URL, get the same trailing-punctuation trim.
+    _NAME_MENTIONS = ("file", "doc", "rule")
     
     # Default max file chars: 500K (~125K tokens) - fits GPT-4o (128K), Claude 3.5 (200K)
     DEFAULT_MAX_FILE_CHARS = 500000
@@ -117,20 +139,55 @@ class MentionsParser:
             Tuple of (context_string, cleaned_prompt)
         """
         context_parts = []
-        cleaned_prompt = prompt
+        # Spans of the original prompt to remove. They are collected from the
+        # original text and removed together, so one removal cannot change
+        # what another pattern matches (``@web:`` spans following words, and
+        # a ``@file:`` can sit inside a ``@url:``).
+        spans = []
         
         # Process each mention type
         for mention_type, pattern in self.PATTERNS.items():
-            matches = pattern.findall(prompt)
-            for match in matches:
-                context = self._process_mention(mention_type, match)
+            for found in pattern.finditer(prompt):
+                value = found.group(1)
+                if mention_type in self._NAME_MENTIONS:
+                    # ``@file:app.py,`` names ``app.py``: trailing sentence
+                    # punctuation is not part of the name (same as bare @path)
+                    # and stays in the prompt.
+                    name = self._mention_name(mention_type, value)
+                    # ``@file:.`` names nothing; do not resolve it as the
+                    # workspace itself.
+                    context = (
+                        self._process_mention(mention_type, name) if name else None
+                    )
+                    spans.append((found.start(), found.start(1) + len(name)))
+                else:
+                    context = self._process_mention(mention_type, value)
+                    spans.append(found.span())
                 if context:
                     context_parts.append(context)
-                # Remove the mention from the prompt
-                cleaned_prompt = pattern.sub('', cleaned_prompt, count=1)
+        cleaned_prompt = self._remove_spans(prompt, spans)
         
-        # Clean up extra whitespace
-        cleaned_prompt = ' '.join(cleaned_prompt.split())
+        # Bare ``@path`` form, applied after the prefixed patterns so their
+        # already-consumed tokens are gone. Only tokens that resolve to a real
+        # workspace file are inlined; everything else is left in the prompt.
+        for raw_match in self.BARE_FILE_PATTERN.findall(cleaned_prompt):
+            file_path = raw_match.rstrip(self._TRAILING_PUNCT)
+            if not file_path or not self._is_workspace_file(file_path):
+                continue
+            context = self._process_file_mention(file_path)
+            if context:
+                context_parts.append(context)
+            # Strip only the ``@path`` token (keeping any trimmed trailing
+            # punctuation in place) so surrounding text and formatting survive.
+            cleaned_prompt = re.sub(
+                r'(?<![^\s])@' + re.escape(file_path), '', cleaned_prompt, count=1
+            )
+        
+        # Tidy whitespace left by removed mentions WITHOUT flattening the
+        # prompt: collapse runs of spaces/tabs on each line but preserve
+        # newlines, indentation-bearing blank lines, and paragraph breaks so a
+        # multiline interactive prompt keeps its Markdown / code structure.
+        cleaned_prompt = self._tidy_whitespace(cleaned_prompt)
         
         # Build context string
         context_string = ""
@@ -139,6 +196,67 @@ class MentionsParser:
         
         return context_string, cleaned_prompt
     
+    def _mention_name(self, mention_type: str, value: str) -> str:
+        """The name a ``@file:``/``@doc:``/``@rule:`` mention refers to.
+
+        Trailing sentence punctuation is dropped, except when a file, doc, or
+        rule is named exactly as written (``@file:report)`` for a file
+        ``report)``).
+        """
+        trimmed = value.rstrip(self._TRAILING_PUNCT)
+        if trimmed != value:
+            if mention_type == "file" and self._is_workspace_file(value):
+                return value
+            if mention_type == "doc" and self._doc_exists(value):
+                return value
+            if mention_type == "rule":
+                rules = self._get_rules_manager()
+                if rules and rules.get_rule_by_name(value):
+                    return value
+        return trimmed
+
+    def _doc_exists(self, name: str) -> bool:
+        """True if a doc is stored under exactly ``name``."""
+        docs = self._get_docs_manager()
+        return bool(docs and docs.get_doc(name))
+
+    @staticmethod
+    def _remove_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+        """Remove the given ``(start, end)`` spans; overlapping spans merge."""
+        pieces = []
+        position = 0
+        for start, end in sorted(spans):
+            if end <= position:
+                continue
+            pieces.append(text[position:max(start, position)])
+            position = max(position, end)
+        pieces.append(text[position:])
+        return "".join(pieces)
+
+    def _tidy_whitespace(self, text: str) -> str:
+        """Collapse whitespace left behind by removed mentions while keeping the
+        prompt's line structure intact.
+
+        Historically ``process()`` ran ``' '.join(text.split())`` which flattened
+        the entire prompt onto one line — destroying paragraph breaks, Markdown
+        structure and code indentation whenever a prompt happened to contain a
+        file mention. Here we only collapse repeated spaces/tabs *within* a line
+        and trim trailing spaces, preserving newlines and interior indentation.
+        """
+        lines = text.split("\n")
+        cleaned_lines = []
+        for line in lines:
+            # Collapse internal runs of spaces/tabs to a single space, then trim
+            # trailing whitespace. Leading indentation is preserved by capturing
+            # it before the collapse.
+            stripped_leading = line.lstrip(" \t")
+            indent = line[: len(line) - len(stripped_leading)]
+            collapsed = re.sub(r"[ \t]+", " ", stripped_leading).rstrip()
+            cleaned_lines.append(f"{indent}{collapsed}" if collapsed else "")
+        result = "\n".join(cleaned_lines)
+        # Trim leading/trailing blank lines but keep interior structure.
+        return result.strip("\n")
+
     def _process_mention(self, mention_type: str, value: str) -> Optional[str]:
         """
         Process a single mention.
@@ -162,6 +280,24 @@ class MentionsParser:
             return self._process_url_mention(value)
         return None
     
+    def _is_workspace_file(self, file_path: str) -> bool:
+        """True only if a bare ``@token`` resolves to a real file inside the
+        workspace. Bare tokens are inlined only when this holds, so unrelated
+        ``@handle`` / ``@email`` mentions and path-traversal (``@../secret``)
+        are left in the prompt untouched.
+        """
+        if ".." in file_path:
+            return False
+        try:
+            full_path = (self.workspace_path / file_path).resolve()
+            workspace_root = self.workspace_path.resolve()
+            if not str(full_path).startswith(str(workspace_root) + os.sep):
+                return False
+            return full_path.is_file()
+        except (OSError, ValueError, RuntimeError):
+            # RuntimeError: symlink loop on Python < 3.13.
+            return False
+
     def _process_file_mention(self, file_path: str) -> Optional[str]:
         """Process @file:path mention."""
         try:
@@ -231,9 +367,9 @@ class MentionsParser:
         """Process @web:query mention."""
         try:
             # Try to use web search
-            from praisonaiagents.tools import duckduckgo
+            from praisonaiagents.tools import internet_search
             
-            results = duckduckgo(query, max_results=3)
+            results = internet_search(query, max_results=3)
             if results:
                 return f"# Web Search: {query}\n{results}"
             else:
@@ -264,7 +400,7 @@ class MentionsParser:
         if not rules:
             return f"# Rule: {rule_name}\n[RulesManager not available]"
         
-        rule = rules.get_rule(rule_name)
+        rule = rules.get_rule_by_name(rule_name)
         if rule:
             return f"# Rule: {rule.name}\n{rule.content}"
         else:
@@ -279,48 +415,15 @@ class MentionsParser:
             if not spider._validate_url(url):
                 return f"# URL: {url}\n[Blocked: URL is not allowed]"
 
-            import urllib.request
-            import urllib.error
-            from urllib.parse import urljoin
+            from .url_safety import UnsafeURLError, safe_fetch
 
-            # Follow redirects manually, re-validating EVERY hop. urllib's default
-            # opener follows redirects transparently, so validating only the first
-            # hop lets a redirect land on a metadata IP or internal host (#4189).
-            class _NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, *args, **kwargs):
-                    return None
-
-            opener = urllib.request.build_opener(_NoRedirect)
-            current_url = url
-            redirect_statuses = {301, 302, 303, 307, 308}
-            max_redirects = 5
-            content = None
-            for _ in range(max_redirects + 1):
-                if not spider._validate_url(current_url):
-                    return f"# URL: {url}\n[Blocked: redirect target is not allowed: {current_url}]"
-                req = urllib.request.Request(
-                    current_url,
-                    headers={'User-Agent': 'Mozilla/5.0 (compatible; PraisonAI/1.0)'}
-                )
-                try:
-                    response = opener.open(req, timeout=10)
-                except urllib.error.HTTPError as http_err:
-                    if http_err.code in redirect_statuses:
-                        location = http_err.headers.get("Location")
-                        if not location:
-                            return f"# URL: {url}\n[Error fetching URL: redirect without Location]"
-                        current_url = urljoin(current_url, location)
-                        continue
-                    raise
-                with response:
-                    content = response.read().decode('utf-8', errors='ignore')
-                break
-            else:
-                return f"# URL: {url}\n[Error fetching URL: too many redirects]"
-
-            if content is None:
-                return f"# URL: {url}\n[Error fetching URL: no response]"
-            
+            # Pinned to the checked address; every redirect hop re-checked.
+            try:
+                response = safe_fetch(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; PraisonAI/1.0)'}, timeout=10)
+            except UnsafeURLError as e:
+                return f"# URL: {url}\n[Blocked: {e}]"
+            response.raise_for_status()
+            content = response.text
             # Limit content size (0 means no limit)
             if self.max_file_chars > 0 and len(content) > self.max_file_chars:
                 content = content[:self.max_file_chars] + "\n... (truncated)"
@@ -328,12 +431,9 @@ class MentionsParser:
             # Try to extract text from HTML
             if '<html' in content.lower():
                 # Simple HTML text extraction
-                import re
-                # Remove scripts and styles
-                content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
-                content = re.sub(r'<style[^>]*>.*?</style>', '', content, flags=re.DOTALL | re.IGNORECASE)
-                # Remove tags
-                content = re.sub(r'<[^>]+>', ' ', content)
+                from praisonaiagents.utils.text_spans import remove_tag_spans, remove_tags
+                content = remove_tag_spans(content, "script")
+                content = remove_tags(remove_tag_spans(content, "style"))
                 # Clean whitespace
                 content = ' '.join(content.split())
             
@@ -364,6 +464,13 @@ class MentionsParser:
         """Check if a prompt contains any @mentions."""
         for pattern in self.PATTERNS.values():
             if pattern.search(prompt):
+                return True
+        # Bare ``@path`` counts only when it resolves to a workspace file, so a
+        # plain ``@handle`` does not trigger mention processing. Trailing
+        # sentence punctuation is trimmed to match ``process()``.
+        for raw_match in self.BARE_FILE_PATTERN.findall(prompt):
+            file_path = raw_match.rstrip(self._TRAILING_PUNCT)
+            if file_path and self._is_workspace_file(file_path):
                 return True
         return False
 

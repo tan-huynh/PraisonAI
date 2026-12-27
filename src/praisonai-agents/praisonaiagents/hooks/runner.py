@@ -9,8 +9,14 @@ import os
 import json
 import time
 import asyncio
+import inspect
 from praisonaiagents._logging import get_logger
+from praisonaiagents._process import end_async_process, ends_with_program
 import subprocess
+import threading
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import List, Optional, Dict, Any
 
 from .types import (
@@ -25,6 +31,15 @@ logger = get_logger(__name__)
 EXIT_CODE_SUCCESS = 0
 EXIT_CODE_BLOCKING_ERROR = 2
 EXIT_CODE_NON_BLOCKING_ERROR = 1
+
+# Events whose hooks can each rewrite one shared text. Their callers keep the
+# last rewrite, so every hook has to start from the text the one before it left.
+# The value is the field with that text.
+_TEXT_REWRITE_EVENTS = {
+    HookEvent.BEFORE_AGENT: "prompt",
+    HookEvent.MESSAGE_RECEIVED: "content",
+    HookEvent.MESSAGE_SENDING: "content",
+}
 
 class HookRunner:
     """
@@ -72,6 +87,37 @@ class HookRunner:
         self._registry = registry if registry is not None else HookRegistry()
         self._default_timeout = default_timeout
         self._cwd = cwd or os.getcwd()
+        # Dedicated executor for sync hooks. A hook that times out cannot be
+        # cancelled and keeps its worker slot; isolating it here means a
+        # misbehaving hook can only exhaust hook capacity, never the loop's
+        # shared default executor that guardrails/tools/locks also rely on.
+        self._hook_pool: Optional[ThreadPoolExecutor] = None
+        # hook.id -> worker Future of a sync hook that ran past its timeout.
+        # It is cleared only when that worker finishes, so a stuck hook caps
+        # new launches at one leaked thread per hook. Healthy concurrent calls
+        # (e.g. parallel tool calls) are not tracked and never denied. A
+        # threading lock, because execute_sync() drives each call on its own
+        # event loop in the caller's thread.
+        self._stuck: Dict[str, Any] = {}
+        self._stuck_lock = threading.Lock()
+
+    def _release_stuck(self, hook_id: str, fut: Any) -> None:
+        """Clear the in-flight slot once the worker Future completes.
+
+        Only removes the entry if it still points at *this* Future, so a newer
+        reserved invocation is never clobbered by an older worker draining.
+        """
+        with self._stuck_lock:
+            if self._stuck.get(hook_id) is fut:
+                self._stuck.pop(hook_id, None)
+
+    def _get_hook_pool(self) -> ThreadPoolExecutor:
+        """Lazily create the dedicated sync-hook executor."""
+        if self._hook_pool is None:
+            self._hook_pool = ThreadPoolExecutor(
+                max_workers=8, thread_name_prefix="praison-hook"
+            )
+        return self._hook_pool
     
     @property
     def registry(self) -> HookRegistry:
@@ -111,6 +157,9 @@ class HookRunner:
         # to the front would have leaked the unredacted input to the tracer.
         # Adjacent parallel hooks are still gathered concurrently; only their
         # position relative to a lower-priority sequential hook is respected.
+        # On a text rewrite event they run in order instead, so that no hook
+        # overwrites the change of another one. A denial among them still lets
+        # the rest of their group run, as it does when they are gathered.
         results: List[HookExecutionResult] = []
         current_input = input_data
         i = 0
@@ -131,6 +180,10 @@ class HookRunner:
                     r.output and r.output.is_denied() for r in run_results
                 ):
                     break
+            elif event in _TEXT_REWRITE_EVENTS:
+                results.extend(await self._execute_sequential(
+                    run, event, current_input, stop_on_denial=False
+                ))
             else:
                 run_results = await self._execute_parallel(
                     run, event, current_input
@@ -167,27 +220,37 @@ class HookRunner:
         Returns:
             List of execution results
         """
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if loop is not None and loop.is_running():
-            # Cannot execute sync in running event loop - would block the loop
-            # Guide users to use the async API instead
-            raise RuntimeError(
-                "execute_sync() cannot be called from within a running event loop. "
-                "Use 'await runner.execute(event, input_data, target)' instead in async contexts."
-            )
-
         # Fast path: no hooks → no loop creation needed
         # This mirrors the same check in execute() but avoids event loop creation overhead
         hooks = self._registry.get_hooks(event, target)
         if not hooks:
             return []
 
-        # No running loop and hooks exist — safe to create one
-        return asyncio.run(self.execute(event, input_data, target, _hooks=hooks))
+        # Use the canonical sync-to-async bridge so blocking policy/guardrail
+        # hooks still run (and can deny) from a running event loop — e.g. a
+        # FastAPI/aiohttp handler, Jupyter, or a bot callback invoking
+        # agent.start()/agent.chat(). Raising here would turn documented sync
+        # entry points into hard failures whenever any hook is registered.
+        #
+        # Bound the bridge wait so a hook that ignores its own per-hook timeout
+        # (e.g. a blocking C call on the worker loop) can never pin the caller's
+        # thread forever. Each hook already enforces ``default_timeout``
+        # internally; we give the whole chain headroom of one timeout per hook
+        # (its own, where that is longer) so legitimately slow sequential chains
+        # are not cut short, while still providing a hard backstop instead of
+        # ``timeout=None``.
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        step = max(self._default_timeout, 1.0)
+        bridge_timeout = step
+        for hook in hooks:
+            own = hook.timeout
+            # A timeout that is no usable number fails in its own hook, not here.
+            usable = isinstance(own, (int, float)) and step < own
+            bridge_timeout += min(own, 86400.0) if usable else step
+        return run_coroutine_from_any_context(
+            self.execute(event, input_data, target, _hooks=hooks),
+            timeout=bridge_timeout,
+        )
     
     async def _execute_parallel(
         self,
@@ -218,29 +281,56 @@ class HookRunner:
         self,
         hooks: List[HookDefinition],
         event: HookEvent,
-        input_data: HookInput
+        input_data: HookInput,
+        stop_on_denial: bool = True
     ) -> List[HookExecutionResult]:
         """Execute hooks sequentially, passing modified input to next hook."""
         results = []
         current_input = input_data
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
         
         for hook in hooks:
             result = await self._execute_single(hook, event, current_input)
             results.append(result)
             
+            if result.output and result.output.modified_input:
+                self._drop_unusable_rewrite(hook, event, result)
+            
             # If hook modified the input, use it for next hook
             if result.success and result.output and result.output.modified_input:
                 # Update input with modifications
                 for key, value in result.output.modified_input.items():
+                    if text_field and not hook.sequential and key != text_field:
+                        continue  # who wrote where is not theirs to change
                     if hasattr(current_input, key):
+                        # Hooks are promised text, also after a list was returned
+                        value = str(value) if key == text_field else value
                         setattr(current_input, key, value)
             
             # Stop if hook blocked
-            if result.output and result.output.is_denied():
+            if stop_on_denial and result.output and result.output.is_denied():
                 break
         
         return results
     
+    @staticmethod
+    def _drop_unusable_rewrite(
+        hook: HookDefinition, event: HookEvent, result: HookExecutionResult
+    ) -> None:
+        """Take a ``modified_input`` that nobody can apply out of ``result``.
+
+        One that is not a mapping would end the chain and lose the verdicts of the
+        other hooks. A ``None`` on a text event would hide an earlier rewrite.
+        """
+        modified = result.output.modified_input
+        usable = modified if isinstance(modified, Mapping) else {}
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
+        if text_field is not None and text_field in usable and usable[text_field] is None:
+            usable = {key: value for key, value in usable.items() if key != text_field}
+        if usable != modified:
+            logger.warning("Hook '%s' returned a modified_input that cannot be used", hook.name)
+            result.output = replace(result.output, modified_input=usable or None)
+
     async def _execute_single(
         self,
         hook: HookDefinition,
@@ -294,27 +384,33 @@ class HookRunner:
         command = self._expand_command(hook.command, input_data)
         
         try:
-            # Create subprocess
+            input_json = json.dumps(input_data.to_dict()).encode()
+
+            # In a process group of its own, so that end_async_process() can end
+            # everything the command has started (no effect on Windows).
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=self._cwd
+                cwd=self._cwd,
+                start_new_session=True,
             )
             
             # Send input as JSON
-            input_json = json.dumps(input_data.to_dict()).encode()
-            
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(input=input_json),
-                    timeout=timeout
-                )
+                with ends_with_program(process):
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(input=input_json),
+                        timeout=timeout
+                    )
+            except asyncio.CancelledError:
+                # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
+                await end_async_process(process)
+                raise
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                await end_async_process(process)
                 duration = (time.time() - start_time) * 1000
                 # Fail closed: a hook that times out is treated as a denial.
                 return HookExecutionResult(
@@ -394,12 +490,60 @@ class HookRunner:
                     timeout=timeout
                 )
             else:
-                # Execute sync function in thread pool with timeout
-                loop = asyncio.get_event_loop()
-                result = await asyncio.wait_for(
-                    loop.run_in_executor(None, hook.func, input_data),
-                    timeout=timeout
+                # A previous invocation that timed out and is still running
+                # fails this one closed instead of leaking another thread.
+                with self._stuck_lock:
+                    prev = self._stuck.get(hook.id)
+                    if prev is not None and not prev.done():
+                        duration = (time.time() - start_time) * 1000
+                        return HookExecutionResult(
+                            hook_id=hook.id,
+                            hook_name=hook.name or "unknown",
+                            event=event,
+                            success=False,
+                            error="previous invocation still running past its timeout",
+                            duration_ms=duration,
+                            output=HookResult(
+                                decision="deny",
+                                reason=f"Hook '{hook.name}' is still running past its timeout",
+                            ),
+                        )
+
+                # Execute sync function in the dedicated hook pool with
+                # timeout. ``copy_context_to_callable`` preserves
+                # trace/session contextvars across the thread, matching
+                # other executor sites. A concurrent Future (not a loop-bound
+                # one) so the stuck-slot release works after the loop closes.
+                from ..trace.context_events import copy_context_to_callable
+                func = hook.func
+                data = input_data
+                fut = self._get_hook_pool().submit(
+                    copy_context_to_callable(lambda: func(data))
                 )
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.shield(asyncio.wrap_future(fut)), timeout=timeout
+                    )
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    # The worker cannot be cancelled; hold the slot until it
+                    # actually finishes.
+                    if not fut.done():
+                        with self._stuck_lock:
+                            self._stuck[hook.id] = fut
+                        fut.add_done_callback(
+                            lambda f, hid=hook.id: self._release_stuck(hid, f)
+                        )
+                    raise
+                # A sync-path callable (partial, lambda, callable object)
+                # may still return an awaitable; await it rather than
+                # letting it fall through to "unknown type -> allow".
+                if inspect.isawaitable(result):
+                    remaining = timeout - (time.time() - start_time)
+                    if remaining <= 0:
+                        if inspect.iscoroutine(result):
+                            result.close()
+                        raise asyncio.TimeoutError()
+                    result = await asyncio.wait_for(result, timeout=remaining)
             
             duration = (time.time() - start_time) * 1000
             

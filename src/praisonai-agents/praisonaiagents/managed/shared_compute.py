@@ -11,8 +11,6 @@ wrote. Orchestration (routing, parallel, repeat) still runs locally.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import logging
 import shlex
 import threading
@@ -39,15 +37,14 @@ CAPABILITY_PROMPT = (
 
 
 def _run_sync(coro):
-    """Run ``coro`` to completion from sync code, even inside a running loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    # Already inside a loop (e.g. called from async workflow code): hand the
-    # coroutine to a private loop on another thread so we never re-enter.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    """Run ``coro`` to completion from sync code, even inside a running loop.
+
+    Routes through the shared bridge so contextvars propagate and the
+    coroutine's errors surface unchanged, whether or not a loop is running.
+    """
+    from ..utils.async_bridge import run_coroutine_from_any_context
+
+    return run_coroutine_from_any_context(coro, timeout=None)
 
 
 class SharedCompute:
@@ -167,7 +164,10 @@ class SharedCompute:
         stdout = (result.get("stdout") or "").rstrip("\n")
         stderr = (result.get("stderr") or "").rstrip("\n")
         if result.get("exit_code"):
-            return f"Error (exit {result['exit_code']}): {stderr or stdout or 'command failed'}"
+            # Test runners and compilers report on stdout, so one line on stderr
+            # must not hide it.
+            output = "\n".join(text for text in (stdout, stderr) if text.strip())
+            return f"Error (exit {result['exit_code']}): {output or 'command failed'}"
         if stdout:
             return stdout
         if stderr:
@@ -302,8 +302,11 @@ class SharedCompute:
             # later ensure_tools_placed) can see it is already bound.
             try:
                 agent._tools_sandbox = self
-            except Exception:  # pragma: no cover - exotic agent objects
-                pass
+            except Exception:  # exotic agent objects
+                logger.debug(
+                    "[shared_compute] could not mark %r as attached; a nested attach may repeat",
+                    getattr(agent, "name", type(agent).__name__), exc_info=True,
+                )
             # Weakly: an agent points at its SharedCompute and the SharedCompute
             # pointed back, so a dropped agent was reclaimed as a cycle and its
             # sandbox was never shut down. Holding the agent weakly lets

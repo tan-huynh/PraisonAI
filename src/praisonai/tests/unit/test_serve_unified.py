@@ -5,6 +5,8 @@ Tests that all serve subcommands are properly registered and accessible
 under the `praisonai serve` namespace.
 """
 
+from unittest.mock import patch
+
 import pytest
 
 from typer.testing import CliRunner
@@ -84,6 +86,48 @@ class TestServeUnifiedCommands:
         # Should show help for acp command
         assert "acp" in result.output.lower() or "ide" in result.output.lower() or result.exit_code == 0
     
+    def test_serve_acp_reaches_wrapper_handler(self, monkeypatch):
+        """`serve acp` reaches the wrapper ACP handler instead of the ImportError branch.
+
+        Regression test for issue #6727: `praisonai serve acp` imported the
+        handler from `praisonai_code.cli.features.acp`, a module that does not
+        exist after the C0-C6 extraction, so the command always fell into its
+        `except ImportError` branch and reported "ACP module not available"
+        even with the `acp` extra installed. The handler stays in the wrapper
+        and is reached through the wrapper bridge, like `recipe`.
+        """
+        from praisonai.cli.commands.serve import app
+
+        import argparse
+
+        reached = []
+
+        class SentinelHandler:
+            @staticmethod
+            def add_arguments(parser: argparse.ArgumentParser) -> None:
+                # Register the flags `serve acp` parses, mirroring the real
+                # handler, so `parse_args` succeeds and `handle` is reached.
+                parser.add_argument("--workspace", default=".")
+                parser.add_argument("--agent", default="default")
+                parser.add_argument("--model", default=None)
+                parser.add_argument("--debug", action="store_true")
+                reached.append("add_arguments")
+
+            @staticmethod
+            def handle(args) -> int:
+                reached.append("handle")
+                return 0
+
+        # Patching the wrapper module patches the very object the fixed
+        # import resolves, so no real ACP server starts during the test.
+        monkeypatch.setattr("praisonai.cli.features.acp.ACPHandler", SentinelHandler)
+
+        result = runner.invoke(app, ["acp"])
+
+        assert "ACP module not available" not in result.output
+        assert reached == ["add_arguments", "handle"]
+        assert result.exit_code == 0
+
     def test_serve_lsp_command_exists(self):
         """Test serve lsp command is registered."""
         from praisonai.cli.commands.serve import app
@@ -120,6 +164,55 @@ class TestServeUnifiedCommands:
         # Should show help for rag command
         assert "rag" in result.output.lower() or result.exit_code == 0
     
+    def test_serve_rag_starts_server(self, monkeypatch):
+        """serve rag reaches uvicorn with the options given and answers queries."""
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from praisonaiagents.rag.models import RAGResult
+        from praisonai.cli.commands.serve import app
+
+        monkeypatch.delenv("PRAISONAI_SERVE_API_KEY", raising=False)
+        with patch("uvicorn.run") as run, \
+                patch("praisonaiagents.rag.RAG") as rag, \
+                patch("praisonaiagents.knowledge.Knowledge"):
+            rag.return_value.query.return_value = RAGResult(answer="42")
+            result = runner.invoke(app, ["rag", "--collection", "research", "--port", "9137"])
+
+            assert result.exit_code == 0, result.output
+            assert run.call_args.kwargs == {"host": "127.0.0.1", "port": 9137}
+            assert "deprecated" not in result.output
+            client = TestClient(run.call_args.args[0], base_url="http://127.0.0.1")
+            assert client.get("/health").json() == {
+                "status": "healthy", "collection": "research", "hybrid": False,
+                "rerank": False, "openai_compat": False,
+            }
+            reply = client.post("/rag/query", json={"question": "q"})
+            assert reply.json()["answer"] == "42"
+
+            # One request's options must not become the next request's defaults.
+            seen = []
+            for body in ({"hybrid": True, "rerank": True, "top_k": 2}, {}):
+                for path in ("/rag/query", "/rag/chat"):
+                    assert client.post(path, json={"question": "q", **body}).status_code == 200
+                    config = rag.call_args.kwargs["config"]
+                    seen.append((config.retrieval_strategy.value, config.rerank, config.top_k))
+            assert seen == [("hybrid", True, 2)] * 2 + [("basic", False, 5)] * 2
+
+    def test_serve_rag_public_bind_without_key_exits_once(self, monkeypatch):
+        """The bind refusal is reported once, not wrapped in a second error."""
+        pytest.importorskip("fastapi")
+        from praisonai.cli.commands.serve import app
+
+        monkeypatch.delenv("PRAISONAI_SERVE_API_KEY", raising=False)
+        with patch("uvicorn.run") as run, patch("praisonaiagents.rag.RAG"), \
+                patch("praisonaiagents.knowledge.Knowledge"):
+            result = runner.invoke(app, ["rag", "--host", "0.0.0.0"])
+
+        assert result.exit_code == 1
+        run.assert_not_called()
+        assert "refuses to bind non-loopback" in result.output
+        assert "Failed to start RAG server" not in result.output
+
     def test_serve_registry_command_exists(self):
         """Test serve registry command is registered."""
         from praisonai.cli.commands.serve import app

@@ -162,7 +162,28 @@ def test_plan_mode_denies_writes():
     assert _B is not None
 
 
-def test_plan_exit_restores_prior_mode_async_tui():
+@pytest.mark.parametrize("tool, risk, asked", [
+    ("edit_file", "high", False), ("apply_patch", "high", False), ("create_ticket", "medium", False),
+    ("schedule_add", "medium", False), ("delete_file", "high", False),
+    ("read_file", "medium", True), ("crawl", "medium", True), ("read_skill_file", "medium", True),
+])
+def test_plan_mode_asks_about_reading_tools_only(project, monkeypatch, tool, risk, asked):
+    """A changing tool is refused without a question; a reading one is still asked about."""
+    import asyncio
+
+    from praisonaiagents.approval import ApprovalRequest
+    from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+
+    backend = resolve_approval_backend("plan")
+    questions = []
+    monkeypatch.setattr(backend, "_prompt_user", lambda request: questions.append(request.tool_name) or (
+        True, False, "command", None))
+    decision = asyncio.run(backend.request_approval(
+        ApprovalRequest(tool_name=tool, arguments={"x": "1"}, risk_level=risk)))
+    assert (decision.approved, questions) == (asked, [tool] if asked else [])
+
+
+def test_plan_exit_restores_prior_mode_async_tui(monkeypatch):
     """Exiting PLAN must restore the launch-time policy, not force DEFAULT.
 
     Greptile P1: a session started with ``accept-edits``/``bypass`` that enters
@@ -176,7 +197,7 @@ def test_plan_exit_restores_prior_mode_async_tui():
 
     backend = InteractiveCLIApprovalBackend(non_interactive=True)
     backend.set_permission_mode(PermissionMode.ACCEPT_EDITS)
-    get_approval_registry().set_backend(backend)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
 
     tui = AsyncTUI()
     # Startup sync should reflect the live (non-PLAN) backend.
@@ -192,7 +213,7 @@ def test_plan_exit_restores_prior_mode_async_tui():
     assert tui.config.plan_mode is False
 
 
-def test_async_tui_syncs_plan_mode_from_backend():
+def test_async_tui_syncs_plan_mode_from_backend(monkeypatch):
     """Launching with a PLAN backend must light up the [PLAN] indicator.
 
     Greptile P1: when the backend already enforces PLAN at startup, the TUI's
@@ -206,7 +227,7 @@ def test_async_tui_syncs_plan_mode_from_backend():
 
     backend = InteractiveCLIApprovalBackend(non_interactive=True)
     backend.set_permission_mode(PermissionMode.PLAN)
-    get_approval_registry().set_backend(backend)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
 
     tui = AsyncTUI()
     assert tui.config.plan_mode is True

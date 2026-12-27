@@ -3,11 +3,12 @@
  */
 
 import * as fs from 'fs';
-import * as path from 'path';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../../ai/chat-audio';
 
 export interface VoiceOptions {
   verbose?: boolean;
@@ -46,12 +47,7 @@ export async function execute(args: string[], options: VoiceOptions): Promise<vo
         break;
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }
 
@@ -79,13 +75,12 @@ async function speakText(args: string[], options: VoiceOptions, outputFormat: st
     const { buildOpenAIClientOptions } = await import('../../llm/openaiClientOptions');
     const client = new OpenAI(buildOpenAIClientOptions());
 
-    const response = await client.audio.speech.create({
-      model: 'tts-1',
-      voice: voice as any,
-      input: text,
-    });
-
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const model = speechModelName(options.model || defaultSpeechModel(client.baseURL), client.baseURL);
+    const buffer = Buffer.from(
+      usesChatAudio(model, client.baseURL)
+        ? chatAudioBytes(await client.chat.completions.create(chatAudioRequest(model, text, { voice }) as any), text)
+        : new Uint8Array(await (await client.audio.speech.create({ model, voice: voice as any, input: text })).arrayBuffer())
+    );
     fs.writeFileSync(outputFile, buffer);
 
     if (outputFormat === 'json') {
@@ -139,7 +134,7 @@ async function transcribeAudio(args: string[], options: VoiceOptions, outputForm
 
     const file = fs.createReadStream(audioFile);
     const response = await client.audio.transcriptions.create({
-      model: 'whisper-1',
+      model: options.model || 'gpt-transcribe',
       file: file as any,
     });
 
@@ -185,8 +180,8 @@ async function showInfo(outputFormat: string): Promise<void> {
     feature: 'Voice',
     description: 'Text-to-speech and speech-to-text using OpenAI',
     models: {
-      tts: 'tts-1 (Text-to-Speech)',
-      stt: 'whisper-1 (Speech-to-Text)'
+      tts: `${defaultSpeechModel()} (Text-to-Speech)`,
+      stt: 'gpt-transcribe (Speech-to-Text)'
     },
     capabilities: [
       'Generate speech from text',
@@ -210,7 +205,7 @@ async function showInfo(outputFormat: string): Promise<void> {
 
 async function listProviders(outputFormat: string): Promise<void> {
   const providers = [
-    { name: 'openai', description: 'OpenAI TTS and Whisper', available: true }
+    { name: 'openai', description: 'OpenAI speech and transcription', available: true }
   ];
 
   if (outputFormat === 'json') {
@@ -236,29 +231,17 @@ async function showHelp(outputFormat: string): Promise<void> {
     ],
     flags: [
       { name: '--voice <name>', description: 'Voice to use (alloy, echo, fable, onyx, nova, shimmer)' },
+      { name: '--model <name>', description: 'Speech or transcription model to use' },
       { name: '--file <path>', description: 'Output file path for speech' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Voice Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Flags:');
-    for (const flag of help.flags) {
-      await pretty.plain(`  ${flag.name.padEnd(20)} ${flag.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts voice speak "Hello World" --voice nova');
-    await pretty.dim('  praisonai-ts voice transcribe audio.mp3');
-    await pretty.dim('  praisonai-ts voice voices');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Voice Command',
+    examples: [
+      'praisonai-ts voice speak "Hello World" --voice nova',
+      'praisonai-ts voice transcribe audio.mp3',
+      'praisonai-ts voice voices'
+    ]
+  });
 }

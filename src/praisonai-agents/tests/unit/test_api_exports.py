@@ -51,6 +51,14 @@ class TestBackwardsCompatImports:
         from praisonaiagents import MemoryConfig
         assert MemoryConfig is not None
     
+    @pytest.mark.parametrize("name,module", [
+        ("ToolConfig", "praisonaiagents.config"), ("require_approval", "praisonaiagents.approval")])
+    def test_names_the_docs_import_from_root(self, name, module):
+        """The root name is the object of its package."""
+        import importlib
+        import praisonaiagents
+        assert getattr(praisonaiagents, name) is getattr(importlib.import_module(module), name)
+
     def test_knowledge_config_import(self):
         """KnowledgeConfig importable from root (backwards compat)."""
         from praisonaiagents import KnowledgeConfig
@@ -257,10 +265,8 @@ class TestImportPerformance:
             cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
         )
         
-        # Handle subprocess errors gracefully
-        if result.returncode != 0 or not result.stdout.strip():
-            # If subprocess failed, skip with informative message
-            pytest.skip(f"Subprocess failed: returncode={result.returncode}, stderr={result.stderr[:200] if result.stderr else 'none'}")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip(), "Import subprocess produced no timing output"
         
         import_time = float(result.stdout.strip())
         # 500ms is realistic for a feature-rich SDK on cold start

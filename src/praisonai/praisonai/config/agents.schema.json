@@ -186,6 +186,37 @@
           "description": "Maximum execution time",
           "title": "Max Execution Time"
         },
+        "max_retry_limit": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum retries",
+          "title": "Max Retry Limit"
+        },
+        "execution": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Execution preset name or ExecutionConfig fields",
+          "title": "Execution"
+        },
         "verbose": {
           "anyOf": [
             {
@@ -348,6 +379,20 @@
           "default": null,
           "description": "Approval configuration",
           "title": "Approval"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Permission rules for this agent (pattern -> allow, deny or ask)",
+          "title": "Permissions"
         },
         "skills": {
           "anyOf": [
@@ -889,6 +934,22 @@
           "minimum": 0,
           "title": "Max Delay",
           "type": "number"
+        },
+        "retry_on": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Error types to retry on",
+          "title": "Retry On"
         }
       },
       "title": "ToolRetryPolicy",
@@ -1366,6 +1427,20 @@
       "description": "Global toolsets",
       "title": "Toolsets"
     },
+    "permissions": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Permission rules for every agent (pattern -> allow, deny or ask)",
+      "title": "Permissions"
+    },
     "config": {
       "anyOf": [
         {
@@ -1384,11 +1459,15 @@
           "type": "string"
         },
         {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
           "type": "null"
         }
       ],
       "default": null,
-      "description": "Default LLM",
+      "description": "Default LLM (string or dict with 'model' key)",
       "title": "Llm"
     },
     "models": {
@@ -1443,6 +1522,139 @@
       "default": null,
       "description": "Task dependency declarations",
       "title": "Dependencies"
+    },
+    "save_replay": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Record a replay trace for each run (praisonai replay)",
+      "title": "Save Replay"
+    },
+    "session": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stable session id for this YAML run (alias: session_id)",
+      "title": "Session"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stable session id; resume-or-create unless require_existing_session is true",
+      "title": "Session Id"
+    },
+    "create_session": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "When true, create session id if missing; default true when session id is set",
+      "title": "Create Session"
+    },
+    "require_existing_session": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "If true, error when session id is not already on disk (strict resume)",
+      "title": "Require Existing Session"
+    },
+    "run": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "session": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Stable session id for this YAML run (alias: session_id)",
+              "title": "Session"
+            },
+            "session_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Stable session id; resume-or-create unless require_existing_session is true",
+              "title": "Session Id"
+            },
+            "create_session": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "When true, create session id if missing; default true when session id is set",
+              "title": "Create Session"
+            },
+            "require_existing_session": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "If true, error when session id is not already on disk (strict resume)",
+              "title": "Require Existing Session"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional nested session settings for praisonai run",
+      "title": "Run"
     }
   },
   "title": "PraisonAI Agents Configuration",

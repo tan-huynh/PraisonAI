@@ -36,8 +36,11 @@ class CheckpointConfig:
     workspace_dir: str
     storage_dir: Optional[str] = None
     enabled: bool = True
-    auto_checkpoint: bool = True  # Auto-checkpoint before file modifications
-    max_checkpoints: int = 100  # Maximum checkpoints to keep
+    # Advisory flag for hosts that drive the service. CheckpointService does
+    # not act on it and Agent does not snapshot automatically. Await save(message)
+    # in the host before mutating the workspace.
+    auto_checkpoint: bool = True
+    max_checkpoints: int = 100  # In-memory view limit; shadow git keeps every commit
     user_name: str = field(default_factory=lambda: os.getenv("PRAISONAI_GIT_USER_NAME", "PraisonAI Checkpoints"))
     user_email: str = field(default_factory=lambda: os.getenv("PRAISONAI_GIT_USER_EMAIL", "checkpoints@praison.ai"))
     # Skip staging files larger than this (bytes); 0 disables the cap. Kept
@@ -58,10 +61,14 @@ class CheckpointConfig:
     ])
     
     def __post_init__(self):
-        # Expand paths
-        self.workspace_dir = os.path.expanduser(self.workspace_dir)
+        # Absolute paths: Git runs inside the workspace, so a relative path would
+        # be resolved a second time there, and "." would be one shared store.
+        workspace = os.path.expanduser(self.workspace_dir)
+        # The previously accepted absolute spelling is part of the disk key.
+        self.workspace_dir = workspace if Path(workspace).is_absolute() else os.path.abspath(workspace)
         if self.storage_dir:
-            self.storage_dir = os.path.expanduser(self.storage_dir)
+            storage = os.path.expanduser(self.storage_dir)
+            self.storage_dir = storage if Path(storage).is_absolute() else os.path.abspath(storage)
         else:
             # Default storage in user's home directory (uses centralized paths - DRY)
             self.storage_dir = str(get_checkpoints_dir())
@@ -165,6 +172,8 @@ class CheckpointResult:
     success: bool
     checkpoint: Optional[Checkpoint] = None
     error: Optional[str] = None
+    # Set by restore(): the checkpoint that undoes it, if there is one.
+    undo_id: Optional[str] = None
     
     @classmethod
     def ok(cls, checkpoint: Checkpoint) -> "CheckpointResult":

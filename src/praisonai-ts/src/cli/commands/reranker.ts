@@ -2,10 +2,11 @@
  * Reranker command - Document reranking
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
+
 
 export interface RerankerOptions {
   verbose?: boolean;
@@ -32,12 +33,7 @@ export async function execute(args: string[], options: RerankerOptions): Promise
         break;
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }
 
@@ -58,22 +54,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Reranker');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Providers:');
-    for (const p of info.providers) {
-      await pretty.plain(`  • ${p.name}: ${p.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Capabilities:');
-    for (const cap of info.capabilities) {
-      await pretty.plain(`  • ${cap}`);
-    }
-  }
+  await printInfo(outputFormat, info, 'Reranker');
 }
 
 async function listProviders(outputFormat: string): Promise<void> {
@@ -105,15 +86,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Reranker Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Reranker Command', width: 20 });
 }

@@ -167,10 +167,14 @@ class ActionOrchestrator:
         
         # Analyze prompt for common patterns
         prompt_lower = prompt.lower()
+        # A leading verb decides, not a word inside the path ("edit file create_x.py")
+        verb = re.match(r'(create|edit|modify|change|delete|remove|rename|run|execute)\b', prompt_lower)
+        if verb:
+            prompt_lower = verb.group(1)
         
         if "create" in prompt_lower or "new file" in prompt_lower:
             # Extract file path if mentioned
-            file_match = re.search(r'(?:create|new)\s+(?:a\s+)?(?:file\s+)?(?:called\s+)?([^\s]+\.\w+)', prompt_lower)
+            file_match = re.search(r'(?:create|new)\s+(?:a\s+)?(?:file\s+)?(?:called\s+)?([^\s]+\.\w+)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else "new_file.py"
             
             # Generate default content based on file type
@@ -190,7 +194,7 @@ class ActionOrchestrator:
         
         elif "edit" in prompt_lower or "modify" in prompt_lower or "change" in prompt_lower:
             # Match patterns like "edit file X", "edit X", "modify X"
-            file_match = re.search(r'(?:edit|modify|change)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt_lower)
+            file_match = re.search(r'(?:edit|modify|change)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else ""
             
             if target:
@@ -205,7 +209,7 @@ class ActionOrchestrator:
         
         elif "delete" in prompt_lower or "remove" in prompt_lower:
             # Match patterns like "delete file X", "delete X", "remove X"
-            file_match = re.search(r'(?:delete|remove)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt_lower)
+            file_match = re.search(r'(?:delete|remove)\s+(?:file\s+)?([^\s]+(?:\.\w+)?)', prompt, re.IGNORECASE)
             target = file_match.group(1) if file_match else ""
             
             if target:
@@ -229,7 +233,7 @@ class ActionOrchestrator:
         
         elif "run" in prompt_lower or "execute" in prompt_lower or "command" in prompt_lower:
             # Match patterns like "run command: X", "execute X", "run X"
-            cmd_match = re.search(r'(?:run|execute)\s+(?:command[:\s]+)?[`"\']?(.+?)[`"\']?$', prompt_lower)
+            cmd_match = re.search(r'(?:run|execute)\s+(?:command[:\s]+)?[`"\']?(.+?)[`"\']?$', prompt, re.IGNORECASE)
             command = cmd_match.group(1).strip() if cmd_match else ""
             
             if command:
@@ -397,20 +401,24 @@ class ActionOrchestrator:
     async def _apply_step(self, step: ActionStep) -> Optional[Dict[str, Any]]:
         """Apply a single step."""
         workspace = Path(self.runtime.config.workspace).resolve()
-        
+
+        def inside(rel: str) -> Path:
+            from praisonaiagents.tools.path_safety import resolve_within_root
+
+            resolved = resolve_within_root(str(rel), str(workspace))
+            if resolved is None:
+                raise ValueError(f"Path traversal detected: {rel}")
+            return Path(resolved)
+
         if step.action_type == ActionType.FILE_CREATE:
-            target = (workspace / step.target).resolve()
-            if not str(target).startswith(str(workspace)):
-                raise ValueError(f"Path traversal detected: {step.target}")
+            target = inside(step.target)
             target.parent.mkdir(parents=True, exist_ok=True)
             content = step.params.get("content", "")
             target.write_text(content)
             return {"created": str(target), "diff": f"+++ {target}\n+ (new file)"}
         
         elif step.action_type == ActionType.FILE_EDIT:
-            target = (workspace / step.target).resolve()
-            if not str(target).startswith(str(workspace)):
-                raise ValueError(f"Path traversal detected: {step.target}")
+            target = inside(step.target)
             if not target.exists():
                 return None
             
@@ -424,38 +432,28 @@ class ActionOrchestrator:
             }
         
         elif step.action_type == ActionType.FILE_DELETE:
-            target = (workspace / step.target).resolve()
-            if not str(target).startswith(str(workspace)):
-                raise ValueError(f"Path traversal detected: {step.target}")
+            target = inside(step.target)
             if target.exists():
                 target.unlink()
                 return {"deleted": str(target), "diff": f"--- {target}\n- (deleted)"}
             return None
         
         elif step.action_type == ActionType.FILE_RENAME:
-            source = (workspace / step.params.get("source", "")).resolve()
-            dest = (workspace / step.params.get("dest", "")).resolve()
-            if not str(source).startswith(str(workspace)) or not str(dest).startswith(str(workspace)):
-                raise ValueError(f"Path traversal detected in rename operation")
+            source = inside(step.params.get("source", ""))
+            dest = inside(step.params.get("dest", ""))
             if source.exists():
                 source.rename(dest)
                 return {"renamed": f"{source} -> {dest}"}
             return None
         
         elif step.action_type == ActionType.SHELL_COMMAND:
-            import subprocess
+            import asyncio
+            import io
             import shlex
-            
-            # Block shell injection characters
-            banned_chars = [';', '&', '|', '$', '`']
-            if any(char in step.target for char in banned_chars):
-                return {
-                    "command": step.target,
-                    "stdout": "",
-                    "stderr": "Command contains blocked shell characters",
-                    "returncode": -1
-                }
-                
+            import subprocess
+            from ...cli_backends._process import communicate
+            from . import shell_exec
+
             # Honor an optional per-step working directory (relative to the
             # workspace). Reject anything that escapes the workspace so a
             # command can't be run outside the sandbox.
@@ -481,13 +479,38 @@ class ActionOrchestrator:
                     }
                 run_cwd = candidate
 
+            # Under PRAISON_SHELL=sandboxed every command is contained,
+            # operators or not. The plan was already approved, so the
+            # un-gated runner is used. Other modes keep the argv executor.
+            if shell_exec.resolve_mode() == shell_exec.MODE_SANDBOXED:
+                res = shell_exec._run_sandboxed(
+                    step.target, shell_exec.find_shell_syntax(step.target),
+                    str(run_cwd), 30, None, 0,
+                    writable_paths=[str(workspace)],
+                    runner=shell_exec._run_real_shell,
+                )
+                return {
+                    "command": step.target,
+                    "stdout": res.get("stdout", ""),
+                    "stderr": res.get("stderr") or res.get("error") or "",
+                    "returncode": res.get("exit_code", -1),
+                }
+
+            # Block shell injection characters
+            banned_chars = [';', '&', '|', '$', '`']
+            if any(char in step.target for char in banned_chars):
+                return {
+                    "command": step.target,
+                    "stdout": "",
+                    "stderr": "Command contains blocked shell characters",
+                    "returncode": -1
+                }
+
             # Defence in depth: this executor runs argv directly, so any
             # shell operator here would be handed to the program as a literal
             # argument and the step would report success for work that never
             # happened. Fail instead of lying.
-            from .shell_exec import MODE_ENV_VAR, find_shell_syntax
-
-            _operator = find_shell_syntax(step.target)
+            _operator = shell_exec.find_shell_syntax(step.target)
             if _operator is not None:
                 return {
                     "command": step.target,
@@ -496,26 +519,30 @@ class ActionOrchestrator:
                         f"Refused: shell operator {_operator!r} is not "
                         f"interpreted by this executor, so running the command "
                         f"would drop it silently. Split the command into "
-                        f"separate steps, or set {MODE_ENV_VAR}=sandboxed."
+                        f"separate steps, or set {shell_exec.MODE_ENV_VAR}=sandboxed."
                     ),
                     "returncode": 126,
                 }
 
-            # Use shell=False with shlex.split for safer execution
+            # No shell: run the arguments directly for safer execution
             args = shlex.split(step.target)
-            result = subprocess.run(
-                args,
-                shell=False,  # Use shell=False for security
-                capture_output=True,
-                text=True,
-                cwd=str(run_cwd),
-                timeout=30
+            process = await asyncio.create_subprocess_exec(
+                *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=str(run_cwd), start_new_session=True,
+            )
+            try:
+                output = await communicate(process, timeout=30)
+            except asyncio.TimeoutError as exc:
+                raise subprocess.TimeoutExpired(args, 30) from exc
+            # Decoded like text=True, but bytes that are not text do not fail the step
+            stdout, stderr = (
+                io.TextIOWrapper(io.BytesIO(data), errors="replace").read() for data in output
             )
             return {
                 "command": step.target,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "returncode": result.returncode
+                "stdout": stdout,
+                "stderr": stderr,
+                "returncode": process.returncode
             }
         
         return None

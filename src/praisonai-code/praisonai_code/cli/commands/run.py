@@ -4,12 +4,14 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
 
-from ..output.console import get_output_controller
+from ..output.console import get_output_controller, OutputMode
 from ..state.identifiers import get_current_context
 from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
@@ -114,8 +116,17 @@ def _run_succeeded(result: Any) -> bool:
     if result is None:
         return False
     if isinstance(result, str):
-        return bool(result.strip())
+        # YAML failures carry a nonempty diagnostic. A successful agent
+        # may produce exactly the same text, so use the workflow status.
+        return getattr(result, "workflow_status", None) != "failed" and bool(result.strip())
     return True
+
+
+def _start_agent(agent: Any, prompt: str) -> Any:
+    """``agent.start(prompt)``; a turn that a limit or a cancel cut raises on every model route."""
+    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+    return chat_or_raise_if_cut(agent, prompt, _method="start")
 
 
 def _run_was_truncated(agent: Any) -> bool:
@@ -180,7 +191,27 @@ def _run_block_reason(agent: Any) -> Optional[str]:
     return reason if reason in _BLOCK_REASON_MESSAGES else None
 
 
-def _report_run_blocked(output: Any, result: Any, reason: str) -> None:
+def _emit_json_outcome(json_stdout: bool, status: str, value: Any) -> None:
+    """Print the one-line ``{result, status}`` envelope for a ``--output json`` run.
+
+    ``json_stdout`` is the run-scoped decision that stdout belongs to this
+    envelope rather than to human output. It is threaded through rather than
+    recomputed so the exception handler shares one definition with the normal
+    result path, which is the only way every outcome is covered by construction.
+    """
+    if not json_stdout:
+        return
+    import json
+
+    print(json.dumps({
+        "result": str(value) if value else None,
+        "status": status,
+    }))
+
+
+def _report_run_blocked(
+    output: Any, result: Any, reason: str, *, suppress_human: bool = False
+) -> None:
     """Report a provider-blocked/refused/truncated run distinctly and exit 2.
 
     Mirrors ``_report_run_truncated``: any partial text is preserved in the
@@ -188,6 +219,9 @@ def _report_run_blocked(output: Any, result: Any, reason: str) -> None:
     consumers and CI can branch on *why* nothing usable came back. Exits with
     code 2 (an incomplete run), distinct from a hard failure (exit 1) and a
     clean completion (exit 0).
+
+    ``suppress_human`` keeps the human notice off stdout when the caller has
+    already printed a machine-readable envelope there.
     """
     message, remediation = _BLOCK_REASON_MESSAGES[reason]
     text = str(result) if result else None
@@ -195,18 +229,23 @@ def _report_run_blocked(output: Any, result: Any, reason: str) -> None:
         message=message,
         data={"status": reason, "result": text},
     )
-    if not getattr(output, "is_json_mode", False):
+    if not suppress_human and not getattr(output, "is_json_mode", False):
         output.print_warning(f"{message} {remediation}")
     raise typer.Exit(2)
 
 
-def _report_run_failure(output: Any) -> None:
+def _report_run_failure(output: Any, *, suppress_human: bool = False) -> None:
     """Report an agent-run failure and exit non-zero.
 
     Mirrors the existing arg-error exit convention (``typer.Exit(1)``) but for a
     *run* failure: emits a machine-readable outcome under ``--output json`` and
     prints a human-facing error, so CI/scripts can branch on the exit code and
     the JSON ``status`` instead of scraping stderr.
+
+    ``suppress_human`` sends the human error to stderr instead of
+    ``output.print_error``. That controller renders a Rich panel onto **stdout**
+    whenever Rich is available, which would leave a script parsing
+    ``run --output json`` with a panel behind the envelope.
     """
     message = "Run failed: the agent did not produce a result."
     output.emit_result(
@@ -214,18 +253,28 @@ def _report_run_failure(output: Any) -> None:
         data={"status": "failed", "result": None},
     )
     output.emit_error(message=message, data={"status": "failed"})
-    output.print_error(
-        message,
-        code="run_failed",
-        remediation=(
+    if suppress_human:
+        typer.echo(message, err=True)
+        typer.echo(
             "Re-run with --verbose to see the underlying error, "
-            "or check credentials with: praisonai setup"
-        ),
-    )
+            "or check credentials with: praisonai setup",
+            err=True,
+        )
+    else:
+        output.print_error(
+            message,
+            code="run_failed",
+            remediation=(
+                "Re-run with --verbose to see the underlying error, "
+                "or check credentials with: praisonai setup"
+            ),
+        )
     raise typer.Exit(1)
 
 
-def _report_run_truncated(output: Any, result: Any) -> None:
+def _report_run_truncated(
+    output: Any, result: Any, *, suppress_human: bool = False
+) -> None:
     """Report a step-limit-truncated run distinctly from a genuine completion.
 
     The finalisation summary is a real (non-empty) answer, so it is preserved in
@@ -234,13 +283,16 @@ def _report_run_truncated(output: Any, result: Any) -> None:
     one-line stderr notice tells an interactive user the answer is a wrap-up, not
     a finished task. Exits with code 2 to distinguish truncation (exit 2) from a
     hard failure (exit 1) and a clean completion (exit 0).
+
+    ``suppress_human`` keeps that notice off stdout when the caller has already
+    printed a machine-readable envelope there.
     """
     text = str(result) if result else None
     output.emit_result(
         message="Run truncated: hit the step/iteration limit before completing.",
         data={"status": "truncated", "result": text},
     )
-    if not getattr(output, "is_json_mode", False):
+    if not suppress_human and not getattr(output, "is_json_mode", False):
         output.print_warning(
             "Run hit the step/iteration limit; the answer above is a summary of "
             "partial progress, not a completed task. Raise the budget with "
@@ -265,9 +317,59 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     )
 
 
+def _read_prompt_files(files: List[str], output) -> Dict[str, str]:
+    """Return the text of each ``--file``, or exit with 1 when one is unusable.
+
+    ``prepend_attachments`` warns and goes on, which suits a chat. A one-shot run
+    would pay for an answer about a file the model never saw. Each file is read
+    once, so a pipe works too: ``--file <(git diff)``.
+    """
+    from pathlib import Path
+
+    contents: Dict[str, str] = {}
+    for name in files:
+        if name in contents:
+            continue
+        try:
+            contents[name] = Path(name).read_text(encoding="utf-8")
+            problem = None if contents[name].strip() else "the file is empty"
+        except FileNotFoundError:
+            problem = "file not found"
+        except (OSError, ValueError) as exc:  # ValueError: the text is not UTF-8
+            problem = f"cannot read the file: {exc}"
+        if problem:
+            output.print_error(f"--file {name}: {problem}")
+            raise typer.Exit(1)
+    return contents
+
+
+# Structured modes and the core Agent output preset each one uses. Only
+# ``actions`` maps onto a core preset: its status module prints the final content
+# to stdout itself. The others keep the agent display silent because the CLI owns
+# their wire format, and the core presets that look like a match are not usable
+# here — the core ``json`` preset routes its JSONL to stderr
+# (praisonaiagents.output.status defaults to sys.stderr "to not interfere with
+# agent output"), and the core ``stream`` preset makes ``Agent.start()`` return a
+# generator that nothing in this path consumes.
+_STRUCTURED_AGENT_PRESETS = {
+    "actions": "actions",
+    "json": "silent",
+    "stream": "silent",
+    "stream-json": "silent",
+}
+
 # Structured output modes always run in-process via the Agent path, so they
-# never need the wrapper's handle_direct_prompt.
-_IN_PROCESS_OUTPUT_MODES = ("actions", "json", "stream", "stream-json")
+# never need the wrapper's handle_direct_prompt. Derived from the preset map so
+# the two lists cannot drift.
+_IN_PROCESS_OUTPUT_MODES = tuple(_STRUCTURED_AGENT_PRESETS)
+
+# Human-readable text output modes: the CLI default plus explicit selectors.
+_TEXT_OUTPUT_MODES = (None, "plain", "verbose", "silent")
+
+# Text modes whose Agent preset leaves the agent itself silent, so the CLI
+# prints the final answer (mirrors the wrapper text path's ``print(result)``).
+# ``verbose`` renders the response through the agent's own display instead.
+_SILENT_STYLE_TEXT_MODES = (None, "plain", "silent")
 
 
 def _direct_prompt_needs_wrapper(
@@ -277,37 +379,102 @@ def _direct_prompt_needs_wrapper(
     command: Optional[str],
     output_mode: Optional[str],
 ) -> bool:
-    """True when a text prompt run uses the wrapper-only handle_direct_prompt path.
+    """True when a text prompt run takes the wrapper's handle_direct_prompt path.
 
     Structured modes (``_IN_PROCESS_OUTPUT_MODES``) always run in-process via the
     Agent path, so they never need the wrapper. Human-readable text modes
     (``plain``/``verbose``/``silent``/default) delegate to the wrapper's
-    ``handle_direct_prompt``; on a standalone install this gates with an install
-    hint (see ``_require_wrapper_for_default_run``) to keep the C7 hot path free
-    of the heavy Agent import for default runs.
+    ``handle_direct_prompt`` **when the wrapper is installed**; on a standalone
+    install they render in-process instead (see
+    ``_text_run_renders_in_process`` and ``_require_wrapper_for_default_run``).
     """
     if agent or command or not target or _is_yaml_file(target):
         return False
     return output_mode not in _IN_PROCESS_OUTPUT_MODES
 
 
+def _text_run_renders_in_process(
+    output_mode: Optional[str],
+    *,
+    image: Optional[List[str]],
+) -> bool:
+    """True when a human-readable text run renders in-process (issue #5644).
+
+    Text modes delegate to the wrapper's ``handle_direct_prompt`` when the
+    wrapper is installed (unchanged). On a standalone install they render
+    in-process from the same Agent loop the structured modes already use, so
+    ``pip install praisonai-code`` alone yields a working default run. The
+    ``praisonaiagents`` import is function-local, exactly like the structured
+    modes, so the C7 hot-path import gate is unaffected.
+
+    ``--image`` is the one wrapper-only feature of this path (the vision
+    handling lives in the wrapper), so an image run keeps its targeted gate.
+    """
+    if output_mode not in _TEXT_OUTPUT_MODES:
+        return False
+    if image:
+        return False
+    from praisonai_code._wrapper_bridge import wrapper_available
+
+    return not wrapper_available()
+
+
+def _agent_text_preset(output_mode: Optional[str]) -> str:
+    """Map a human-readable text mode to the core Agent output preset."""
+    if output_mode == "verbose":
+        return "verbose"
+    # default/plain/silent are silent-style: the agent prints nothing itself,
+    # so the CLI prints the final text (see ``_prints_final_text``).
+    return "minimal"
+
+
+def _prints_final_text(output_mode: Optional[str]) -> bool:
+    """True when the CLI must print the final answer itself.
+
+    Silent-style text presets leave the agent silent, so the final text is
+    printed by the CLI (as the wrapper text path does). The structured modes
+    other than ``actions`` also keep the agent silent (see
+    ``_STRUCTURED_AGENT_PRESETS``) and reach here through the same print, while
+    ``actions`` renders via the core status module and ``verbose`` via the agent
+    display.
+    """
+    return output_mode in _SILENT_STYLE_TEXT_MODES or (
+        output_mode in _STRUCTURED_AGENT_PRESETS and output_mode != "actions"
+    )
+
+
+def _structured_agent_preset(output_mode: str) -> str:
+    """Map a structured output mode to the core Agent output preset."""
+    return _STRUCTURED_AGENT_PRESETS[output_mode]
+
+
 def _require_wrapper_for_default_run(
     target: Optional[str],
     *,
-    agent: Optional[str],
-    command: Optional[str],
-    output_mode: Optional[str],
+    agent: Optional[str] = None,
+    command: Optional[str] = None,
+    output_mode: Optional[str] = None,
+    image: Optional[List[str]] = None,
 ) -> None:
-    """Fail fast with an install hint before credential/setup checks.
+    """Fail fast with a targeted hint before credential/setup checks.
 
-    Human-readable text runs (default/plain/verbose/silent) delegate to the
-    wrapper's ``handle_direct_prompt``. On a standalone install the wrapper is
-    absent, so gate here with an install hint that points standalone users to
-    the in-process ``--output actions`` alternative.
+    Text runs (default/plain/verbose/silent) render in-process when the wrapper
+    is absent (issue #5644), so they no longer gate here. The wrapper's vision
+    path (``--image``) is the remaining wrapper-only feature of the
+    direct-prompt flow; on a standalone install it gates with a hint that
+    points to the in-process ``--output actions`` alternative.
+
+    Every image run that can reach here needs the wrapper: the combinations that
+    are rejected outright (``--agent``, ``--profile``, a YAML target) fail
+    earlier with their own error, and what remains — a direct prompt or a
+    ``--command`` prompt, under any output mode — falls through to the wrapper's
+    vision handling because the in-process Agent path cannot carry an
+    attachment. Gating on ``image`` alone keeps that hint reachable for all of
+    them; the predicate that used to guard it excluded the structured modes and
+    ``--command``, whose runs then failed with the bare wrapper import error
+    instead.
     """
-    if not _direct_prompt_needs_wrapper(
-        target, agent=agent, command=command, output_mode=output_mode
-    ):
+    if not image:
         return
     from praisonai_code._wrapper_bridge import wrapper_available
 
@@ -315,14 +482,90 @@ def _require_wrapper_for_default_run(
         return
     output = get_output_controller()
     output.print_error(
-        "Default run mode requires the praisonai wrapper. "
+        "--image requires the praisonai wrapper. "
         "Install with: pip install praisonai\n"
         "Standalone alternative: praisonai-code run --output actions \"your prompt\""
     )
     raise typer.Exit(1)
 
 
-def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
+def _wire_run_agent_config(
+    agent_config: Dict[str, Any],
+    *,
+    model: Optional[str],
+    max_tokens: Optional[int],
+    tools: Optional[str],
+    toolset: Optional[str],
+    mcp: Optional[str],
+    mcp_env: Optional[str],
+    mcp_servers: Optional[List[dict]],
+    memory: bool = False,
+    approval: Optional[str],
+    approve_all_tools: bool,
+    approval_timeout: Optional[str],
+    permissions_config: Optional[dict],
+    session_id: Optional[str],
+    auto_save_name: Optional[str],
+    no_rules: bool,
+    instructions: Optional[List[str]],
+    verbose: Any,
+) -> None:
+    """Wire the shared agent surface (tools/MCP/session/instructions/approval).
+
+    Shared by the ``--output actions`` fast path and the standalone text run
+    (both served by the same in-process Agent branch of ``_run_prompt``) so a
+    standalone ``praisonai-code`` install reaches full parity: ``--tools``/
+    ``--toolset``, configured MCP servers, ``--session``/``--continue``
+    continuity, and explicitly selected ``--instructions`` all reach the agent
+    instead of being silently dropped.
+    """
+    from ..state.project_sessions import build_cli_memory_config
+
+    agent_config["llm"] = _llm_spec_with_max_tokens(
+        agent_config.get("llm") or model, model, max_tokens
+    )
+
+    if approval or permissions_config:
+        from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+        agent_config["approval"] = resolve_run_approval(
+            approval,
+            all_tools=approve_all_tools,
+            timeout=approval_timeout,
+            permissions_config=permissions_config,
+        )
+
+    memory_cfg = build_cli_memory_config(session_id=session_id, auto_save=auto_save_name)
+    if memory_cfg is not None:
+        agent_config["memory"] = memory_cfg
+    elif memory:
+        # --memory without session flags: honour it as a plain cross-session
+        # memory rather than silently dropping the flag (the wrapper text path
+        # sets MemoryConfig for it).
+        agent_config["memory"] = True
+
+    if mcp or mcp_servers:
+        mcp_tools = _build_mcp_tools(mcp, mcp_env, mcp_servers, verbose=verbose)
+        if mcp_tools:
+            agent_config["tools"] = list(agent_config.get("tools", [])) + mcp_tools
+
+    selected_tools = _resolve_tools_arg(tools, verbose=verbose)
+    if toolset:
+        from praisonai_code.tool_resolver import resolve_toolsets as _resolve_toolsets
+        toolset_names = [t.strip() for t in toolset.split(",") if t.strip()]
+        if toolset_names:
+            selected_tools.extend(_resolve_toolsets(toolset_names))
+    selected_tools.extend(
+        _auto_discover_project_tools(selected_tools, verbose=verbose)
+    )
+    if selected_tools:
+        agent_config["tools"] = list(agent_config.get("tools", [])) + selected_tools
+
+    _wire_subtree_context_hook(
+        agent_config, no_rules=no_rules, instructions=instructions
+    )
+
+
+def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str], output_mode: Optional[str] = None) -> Optional[dict]:
     """Parse permission flags into a config dict.
     
     Args:
@@ -330,6 +573,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
         deny: Pattern to deny
         permissions_file: Path to permissions file (YAML or JSON)
         default: Default action (allow/deny/ask)
+        output_mode: The command's ``--output`` value. Warnings go to stderr
+            when it, or the global mode, reserves stdout for JSON.
         
     Returns:
         Dict mapping patterns to actions, or None if no permissions specified
@@ -352,9 +597,16 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
                     file_config = yaml.safe_load(f)
                 if isinstance(file_config, dict):
                     config.update(file_config)
-        except (IOError, json.JSONDecodeError, yaml.YAMLError) as e:
+                elif file_config is not None:
+                    raise ValueError("it must map patterns to allow, deny or ask")
+        except (IOError, ValueError, yaml.YAMLError) as e:
             from ..output.console import get_output_controller
-            get_output_controller().print_warning(f"Failed to load permissions file: {e}")
+            output = get_output_controller()
+            message = f"Failed to load permissions file: {e}"
+            if output.is_json_mode or (output_mode in ("json", "stream-json") and not output.is_quiet):
+                typer.echo(f"WARNING: {message}", err=True)
+            else:
+                output.print_warning(message)
     
     # Add CLI patterns (override file config)
     if allow:
@@ -365,8 +617,11 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
             config[pattern] = "deny"
     
     # Add default pattern if specified
-    if default and default in ("allow", "deny", "ask"):
-        config["*"] = default
+    if default:
+        action = default.strip().lower()
+        if action not in _RULE_ACTIONS:
+            raise typer.BadParameter(f"--permission-default must be allow, deny or ask, got {default!r}")
+        config["*"] = action
     
     return config if config else None
 
@@ -671,6 +926,29 @@ def _auto_discover_project_tools(existing: list, verbose: bool = False) -> list:
     return merged
 
 
+_RULE_ACTIONS = ("allow", "deny", "ask")
+
+
+@lru_cache(maxsize=None)  # a command reads its config several times
+def _warn_ignored_rule(pattern: str, action: str) -> None:
+    logging.getLogger(__name__).warning(
+        "Ignoring the permission rule for %r in the config: the action must be allow, deny or ask, got %s.",
+        pattern, action)
+
+
+@lru_cache(maxsize=None)
+def _warn_unread_field(pattern: str, field: str, ignored: bool) -> None:
+    logging.getLogger(__name__).warning(
+        "%s the permission rule for %r in the config: '%s' is not supported there.",
+        "Ignoring" if ignored else "Reading as plain text with wildcards", pattern, field)
+
+
+@lru_cache(maxsize=None)
+def _warn_policy_first(pattern: str) -> None:
+    logging.getLogger(__name__).warning(
+        "The permission option for %r is not used: the managed policy decides about these calls.", pattern)
+
+
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
@@ -681,7 +959,8 @@ def _permissions_from_config(config) -> Optional[dict]:
           rules:
             - { pattern: "bash:git *", action: allow }
 
-    and a flat ``pattern: action`` mapping. The flat mapping mirrors the format
+    and a flat ``pattern: action`` mapping. Actions may be in any case; a rule with
+    an unknown one is reported and left out. The flat mapping mirrors the format
     produced by ``_parse_permissions`` (used by ``--allow``/``--deny`` and
     ``--permissions``), so both paths converge on the same structure.
     """
@@ -691,27 +970,135 @@ def _permissions_from_config(config) -> Optional[dict]:
 
     result: dict = {}
 
+    def add(pattern, value) -> None:
+        action = value.strip().lower() if isinstance(value, str) else value
+        if action in _RULE_ACTIONS:
+            result[pattern] = action
+        elif value is not None:
+            _warn_ignored_rule(str(pattern), repr(value))
+
     rules = permissions.get("rules")
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict):
-                pattern = rule.get("pattern")
-                action = rule.get("action")
-                if pattern and action in ("allow", "deny", "ask"):
-                    result[pattern] = action
-
-    default = permissions.get("default")
-    if default in ("allow", "deny", "ask"):
-        result["*"] = default
+            if not (isinstance(rule, dict) and rule.get("pattern") and rule.get("enabled", True)):
+                continue
+            # A rule here is only pattern and action: an allow meant for one agent is not one for all.
+            allows = str(rule.get("action")).strip().lower() == "allow"
+            narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
+            if narrowed:
+                _warn_unread_field(str(rule["pattern"]), narrowed, allows)
+            if not (narrowed and allows):  # a deny or ask still stops what its text names
+                add(rule["pattern"], rule.get("action"))
 
     # Allow a flat pattern->action mapping alongside the structured form.
     for key, value in permissions.items():
-        if key in ("rules", "default"):
-            continue
-        if isinstance(value, str) and value in ("allow", "deny", "ask"):
-            result[key] = value
+        if key not in ("rules", "default"):
+            add(key, value)
+
+    if "*" not in result:  # last: the first matching rule decides
+        add("*", permissions.get("default"))
 
     return result or None
+
+
+def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
+    """The config's permission rules under those of the command line.
+
+    A flag comes before the config's rules and replaces the one for the same
+    pattern. The rules of a managed policy come first, and a flag does not allow
+    what the policy asks about. ``*_file`` still counts for the other tools.
+    """
+    config_rules, flags = _permissions_from_config(config) or {}, dict(flag_rules or {})
+    if getattr(config, "permissions_enforced", False):
+        for pattern in [p for p, a in flags.items() if p in config_rules or _policy_asks(config_rules, p, a)]:
+            if flags.pop(pattern) != config_rules.get(pattern):
+                _warn_policy_first(pattern)
+        asks = _asks_before(config_rules, [p for p, a in flags.items() if _is_allow(a) and _is_name_ending(p)])
+        return {**config_rules, **{p: "ask" for p in asks if p not in config_rules}, **flags} or None
+    rules = {**flags, **{p: a for p, a in config_rules.items() if p not in flags}}
+    if "*" in flags:
+        rules["*"] = rules.pop("*")  # covers what no other rule does
+    return rules or None
+
+
+def _is_allow(action: Any) -> bool:
+    return str(getattr(action, "get", lambda *_: action)("action", action)).strip().lower() == "allow"
+
+
+def _is_name_ending(pattern: str) -> bool:
+    """Whether *pattern* is a ``*`` and then only text, or more ``*``: ``*_file``."""
+    return pattern.startswith("*") and pattern != "*" and not any(c in pattern for c in "?[:")
+
+
+def _asks_before(policy: dict, patterns: List[str]) -> List[str]:
+    """Patterns that keep the *policy* asking next to an allow for ``*_file``.
+
+    That one also matches the arguments of a tool the policy asks about by name:
+    ``bash:cat my_file``.
+    """
+    import fnmatch
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+
+    try:
+        from praisonaiagents.approval.utils import target_prefixes
+    except ImportError:  # older core
+        return []
+    asked = [n.removeprefix("tool:") for n, action in policy.items() if action == "ask" and n != "*"]
+    asks: dict = {}
+    for name in [n for n in asked if ":" not in n] if patterns else []:
+        asks.update({f"{name}:*": 0, f"tool:{name}:*": 0})
+        for tool in sorted({*DEFAULT_DANGEROUS_TOOLS, "read_file", name}):
+            if fnmatch.fnmatch(tool, name):
+                # Other tools share ``read:`` and ``write:``: ask about no more than the flags
+                # allow. ``bash:*`` leaves the ``bash:git *`` that the policy allows alone.
+                asks.update({f"{kind}{end}": 0 for kind in target_prefixes(tool)
+                             for end in (["*"] if kind == "bash:" else patterns)})
+    return list(asks)
+
+
+def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
+    """Whether *pattern* allows calls that *policy* asks about, by the tool's name or its arguments."""
+    import fnmatch
+    import re
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+    from praisonaiagents.approval.utils import READ_CONTENT_TOOLS
+
+    if pattern == "*" or not _is_allow(action):
+        return False
+    try:
+        from praisonaiagents.approval.utils import READ_LISTING_TOOLS, target_prefixes
+    except ImportError:  # older core
+        return False
+    start = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the text before the first wildcard
+
+    def reaches(tool: str) -> bool:
+        names, prefixes = (tool, f"tool:{tool}"), (f"{tool}:", f"tool:{tool}:", *target_prefixes(tool))
+        if _is_name_ending(pattern):  # what it matches of the arguments: see _asks_before
+            return any(fnmatch.fnmatch(n, pattern) for n in names)
+        return any(start.startswith(p) for p in prefixes) or pattern in names or start != pattern and any(
+            n.startswith(start) for n in names + prefixes)
+
+    asked = [n.removeprefix("tool:") for n, act in policy.items() if act == "ask" and n != "*"]
+    if isinstance(action, dict) and action.get("is_regex"):
+        return bool(asked)  # what a regular expression matches is not compared with the policy
+    tools = {*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS, *asked, pattern.removeprefix("tool:").split(":")[0]}
+    if any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools):
+        return True
+    head, _, rest = pattern.removeprefix("tool:").partition(":")
+
+    def meets(tool: str, name: str) -> bool:
+        """``execute_command:git *`` names the calls of a policy rule ``bash:git *`` in another way."""
+        kind, _, argument = name.partition(":")
+        if not argument or f"{kind}:" not in target_prefixes(tool) or not fnmatch.fnmatch(tool, head):
+            return False
+        if kind == "read" and not tool.endswith("read_file"):  # the first argument may not be the path
+            return bool(rest) or head != tool
+        a, b = (re.split(r"[*?\[]", text, maxsplit=1)[0] for text in (argument, rest))
+        return bool(rest) and (a.startswith(b) or b.startswith(a))
+
+    return any(meets(tool, name) for name in asked for tool in tools | READ_LISTING_TOOLS)
 
 
 def _apply_config_defaults(
@@ -741,22 +1128,19 @@ def _apply_config_defaults(
     except (ValueError, OSError):
         return mcp, mcp_env, permissions_config, mcp_servers
 
+    permissions_config, mcp_servers = _resolve_run_defaults(config, permissions_config)
+    return mcp, mcp_env, permissions_config, mcp_servers
+
+
+def _resolve_run_defaults(config, permissions_config):
+    """Use the same configuration snapshot for preview and execution."""
     # MCP: collect all enabled servers (local + remote) from config. The
     # explicit single-string ``--mcp`` flag, when given, is wired separately
     # via ``args.mcp`` and merged alongside these by the run handler.
     mcp_servers = _collect_mcp_servers_from_config(config)
 
     # Permissions: merge config rules underneath CLI-provided rules.
-    config_perms = _permissions_from_config(config)
-    if config_perms:
-        if permissions_config:
-            merged = dict(config_perms)
-            merged.update(permissions_config)  # CLI flags override config
-            permissions_config = merged
-        else:
-            permissions_config = config_perms
-
-    return mcp, mcp_env, permissions_config, mcp_servers
+    return _layer_flag_rules(config, permissions_config), mcp_servers
 
 
 def _resolve_config_instructions() -> List[str]:
@@ -858,7 +1242,42 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         asyncio.run(handler.save(label, allow_empty=False, quiet=True))
     except Exception as e:  # pragma: no cover - defensive, never block the run
         if getattr(output, "is_verbose", False):
-            output.print_info(f"Auto-checkpoint skipped: {e}")
+            typer.echo(f"Auto-checkpoint skipped: {e}", err=True)
+
+
+def _durable_journal_path() -> str:
+    """Scope replay to the original checkout and working directory."""
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from praisonaiagents.paths import get_runs_dir
+
+    from ..utils.project import get_project_id
+
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    workspace = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
+    return str(get_runs_dir() / "projects" / get_project_id() / workspace / "journal.db")
+
+
+def _resolve_resume_run(ref: str) -> tuple:
+    """Return ``(run_id, task)`` of an interrupted durable run ('last' or an id)."""
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(_durable_journal_path())
+    try:
+        candidates = journal.interrupted_runs()  # oldest first
+        run_id = candidates[-1] if candidates and ref in ("last", "latest") else ref
+        meta = journal.run_meta(run_id) if run_id in candidates else None
+    finally:
+        journal.close()
+    if meta is None or not meta.task:
+        get_output_controller().print_error(
+            f"No interrupted durable run found for '{ref}' from this working directory. "
+            "Only runs started with --durable can be resumed."
+        )
+        raise typer.Exit(1)
+    return run_id, meta.task
 
 
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
@@ -866,6 +1285,7 @@ def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     import asyncio
     import os
 
+    from praisonai_code.cli.commands.checkpoint import _resolve_checkpoint_id
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
     handler = CheckpointsHandler(
@@ -874,29 +1294,10 @@ def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     )
 
     async def _run() -> bool:
-        service = await handler._get_service()
-        checkpoints = await service.list_checkpoints(limit=100)
-        if not checkpoints:
-            handler._print_error("No checkpoints found to restore")
+        target = await _resolve_checkpoint_id(handler, ref)
+        if target is None:
+            handler._print_error(f"No checkpoint found for: {ref}")
             return False
-        if ref in ("last", "latest"):
-            target = checkpoints[0].id
-        else:
-            # Exact id/short_id first, then a unique prefix; reject ambiguous
-            # prefixes so we never restore the wrong workspace.
-            exact = [cp.id for cp in checkpoints if cp.id == ref or cp.short_id == ref]
-            if exact:
-                target = exact[0]
-            else:
-                prefix_matches = [cp.id for cp in checkpoints if cp.id.startswith(ref)]
-                if len(prefix_matches) == 1:
-                    target = prefix_matches[0]
-                elif len(prefix_matches) > 1:
-                    handler._print_error(f"Ambiguous checkpoint reference: {ref}")
-                    return False
-                else:
-                    handler._print_error(f"No checkpoint found for: {ref}")
-                    return False
         return await handler.restore(target)
 
     if not asyncio.run(_run()):
@@ -1038,18 +1439,25 @@ def _try_attach_runtime(
     output_mode: Optional[str],
     session_id: Optional[str],
     event_id: Optional[str] = None,
+    json_stdout: bool = False,
 ) -> bool:
-    """Forward a plain prompt to a warm runtime when one is running.
+    """Forward a prompt to a warm runtime when one is running.
 
     Returns True when the request was handled by the warm runtime (so the caller
     should skip in-process execution), or False to fall back to the normal
-    in-process path. Any runtime error is treated as a transparent fall-back.
+    in-process path. Any runtime error is treated as a transparent fall-back,
+    except ``InterruptedError``: a limit or a cancel ended the turn, and its
+    tools may have run.
 
-    Only the simple text path is attached: structured ``actions``/``json`` output
-    modes and session continuity stay in-process to preserve their behaviour.
+    Text modes and the ``--output json`` envelope (``json_stdout``) attach, as do
+    session-continuity runs (``session_id``). The outcome contract matches the
+    in-process path: the runtime reports the agent's stop reason, so blocked and
+    truncated runs keep their status and exit code 2. ``actions``/``stream``/
+    ``stream-json`` need per-step in-process event bridging and stay in-process.
     """
-    # Structured output modes have richer in-process event bridging; don't attach.
-    if output_mode in ("actions", "json", "stream", "stream-json"):
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
         return False
 
     try:
@@ -1067,6 +1475,10 @@ def _try_attach_runtime(
     output = get_output_controller()
     try:
         client = RuntimeClient(descriptor)
+        # Check before dispatch: retrying after a legacy daemon has run the
+        # prompt could repeat tool actions or append a second session turn.
+        if json_stdout and not client.supports_stop_reason():
+            return False
         result = client.run(
             prompt, model=model, session_id=session_id, event_id=event_id
         )
@@ -1074,18 +1486,124 @@ def _try_attach_runtime(
         # Runtime went away mid-flight; fall back to in-process execution.
         return False
 
-    # The warm runtime handled the request; apply the same failure contract as
-    # the in-process paths so an empty result exits non-zero instead of silently
-    # reporting success.
+    # The warm runtime handled the request; apply the same outcome contract as
+    # the in-process path so an empty result exits non-zero. For the json
+    # envelope also mirror its blocked > failed > truncated > ok ordering so
+    # scripts see an identical status/exit code whether or not a runtime served
+    # the run. Text attach keeps its existing empty-result-only contract.
+    stop_reason = getattr(result, "stop_reason", None) if json_stdout else None
+    block_reason = stop_reason if stop_reason in _BLOCK_REASON_MESSAGES else None
+    if block_reason:
+        _emit_json_outcome(json_stdout, block_reason, result)
+        _report_run_blocked(output, result, block_reason, suppress_human=True)
     if not _run_succeeded(result):
-        _report_run_failure(output)
+        _emit_json_outcome(json_stdout, "failed", result)
+        _report_run_failure(output, suppress_human=json_stdout)
+    if stop_reason == "max_steps":
+        _emit_json_outcome(json_stdout, "truncated", result)
+        _report_run_truncated(output, result, suppress_human=json_stdout)
     output.emit_result(
         message="Prompt completed",
         data={"result": str(result) if result else None},
     )
-    if result and not output.is_json_mode:
+    if json_stdout:
+        _emit_json_outcome(json_stdout, "ok", result)
+    elif result and not output.is_json_mode:
         print(result)
     return True
+
+
+_DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
+
+
+def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = False) -> bool:
+    """Spawn a detached loopback warm runtime so *later* runs attach warm.
+
+    Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
+    environment it was started with (API keys, base URL) until it idles out,
+    so this is never the default. The current run does not wait for it and
+    stays in-process, so first-run latency is unchanged. The child binds
+    ``127.0.0.1``, is token-gated, and exits after the default idle timeout.
+    Returns True when a runtime was spawned.
+    """
+    import os
+
+    if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
+        return False  # these runs never attach (see _try_attach_runtime)
+    try:
+        from praisonai_code.runtime import get_runtime_descriptor
+        from praisonai_code.runtime.descriptor import get_runtime_lock_path
+        from praisonaiagents.session.store import FileLock
+    except ImportError:
+        return False
+
+    import subprocess
+    import sys
+    import time
+
+    # Serialize stale-marker recovery too. The guard covers the launch, while
+    # the marker covers the child's readiness window after the guard is released.
+    marker = get_runtime_lock_path().with_name("autostart.lock")
+    try:
+        with FileLock(str(marker.with_suffix(".guard")), timeout=0):
+            if get_runtime_descriptor() is not None:
+                return False
+            if marker.exists() and time.time() - marker.stat().st_mtime <= 30:
+                return False
+            marker.touch(mode=0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "praisonai_code.runtime",
+                     "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                marker.unlink(missing_ok=True)
+                return False
+    except OSError:
+        return False
+    return True
+
+
+# Options of ``run`` that the legacy parser spells the same but reads as something
+# else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
+# is ``--save``.
+_LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
+
+
+@contextmanager
+def _legacy_argv():
+    """Hide ``run``'s colliding options while ``PraisonAI.run()`` re-reads argv.
+
+    Their values already reach the legacy path through ``praison.args`` and the
+    constructor, so nothing is lost by hiding them.
+    """
+    import sys
+
+    original = sys.argv
+    kept, tokens = [], iter(original)
+    for token in tokens:
+        if token == "--":
+            kept += [token, *tokens]
+        elif token in _LEGACY_ARGV_COLLISIONS:
+            next(tokens, None)
+        elif not (
+            token.startswith("--output=")
+            or (token[:2] in ("-f", "-s") and len(token) > 2)
+        ):
+            kept.append(token)
+    sys.argv = kept
+    try:
+        yield
+    finally:
+        sys.argv = original
 
 
 @contextmanager
@@ -1189,9 +1707,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                     f"Worktree kept at {path} (branch '{branch}'). "
                     "Review/merge then remove with: git worktree remove."
                 )
-            return
-
-        if changed:
+        elif changed:
             # Never destroy the agent's output. Persist every change (tracked +
             # untracked) as a commit on the isolated branch and retain the
             # branch; only the worktree checkout directory is pruned.
@@ -1207,22 +1723,20 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                         f"Could not commit isolated changes; worktree kept at "
                         f"{path} (branch '{branch}') for manual review."
                     )
-                return
-            # ``worktree remove`` deletes the checkout but leaves the branch
-            # intact for review/merge (unlike ``adapter.remove`` which also
-            # force-deletes the branch and would lose the committed work).
-            _git("worktree", "remove", "--force", path, cwd=original_cwd)
-            if not output.is_json_mode:
-                output.print_info(
-                    f"Committed changes to branch '{branch}'. "
-                    f"Review/merge with: git merge {branch}"
-                )
+            else:
+                # Remove the checkout while retaining the committed branch.
+                _git("worktree", "remove", "--force", path, cwd=original_cwd)
+                if not output.is_json_mode:
+                    output.print_info(
+                        f"Committed changes to branch '{branch}'. "
+                        f"Review/merge with: git merge {branch}"
+                    )
         else:
             # No output produced: safe to remove worktree and branch entirely.
             adapter.remove(unique_name)
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def run_main(
     ctx: typer.Context,
@@ -1241,10 +1755,12 @@ def run_main(
     profile: bool = typer.Option(False, "--profile", help="Enable CLI profiling (timing breakdown)"),
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
     output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream"),
-    approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
+    approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, stream (NDJSON approval.request on stdout, approval.reply on stdin), plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1256,6 +1772,7 @@ def run_main(
     # Session continuity options
     continue_session: bool = typer.Option(False, "--continue", "-c", help="Continue the most recent session for this project"),
     session: Optional[str] = typer.Option(None, "--session", "-s", help="Resume a specific session ID"),
+    create_session: bool = typer.Option(False, "--create-session", help="Create the specified --session ID if it does not exist"),
     pick: bool = typer.Option(False, "--pick", "--interactive-session", help="Interactively pick a recent session to resume before running (TTY only; ignored with --session/--continue or --json)"),
     fork: bool = typer.Option(False, "--fork", help="Fork from the specified session (requires --session)"),
     no_save: bool = typer.Option(False, "--no-save", help="Don't auto-save session after execution"),
@@ -1269,6 +1786,9 @@ def run_main(
     no_checkpoint: bool = typer.Option(False, "--no-checkpoint", help="Disable automatic file checkpoint before the run"),
     restore: Optional[str] = typer.Option(None, "--restore", help="Restore the workspace files only to a checkpoint id (or 'last') and exit"),
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
+    # Durable run journal / crash-safe resume of an interrupted turn.
+    durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run from this working directory ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1277,6 +1797,9 @@ def run_main(
     append_system_prompt: Optional[str] = typer.Option(None, "--append-system-prompt", help="Append text (or @file) to the system prompt for this invocation only. Env fallback: PRAISONAI_APPEND_SYSTEM_PROMPT"),
     # Multimodal attachment for one-shot runs
     image: Optional[List[str]] = typer.Option(None, "--image", help="Attach an image (local path or http(s):// URL) to a one-shot run so the agent can see it. Repeatable."),
+    # No short form: -f is --framework here.
+    file: Optional[List[str]] = typer.Option(None, "--file", help="Attach a UTF-8 text file to the prompt; without a prompt the file is the prompt. Repeatable."),
+    dry_run: bool = typer.Option(False, "--dry-run", "--explain", help="Preview configuration for a new direct prompt without calling the LLM"),
 ):
     """
     Run agents from a file or prompt.
@@ -1290,9 +1813,59 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
+        praisonai run "Summarise" --file notes.txt
+        praisonai run --durable "Migrate the module"
+        praisonai run --resume last
+        praisonai run --explain --tools github "Fix the failing test"
     """
     output = get_output_controller()
+    if dry_run:
+        # Session lookups can migrate files. Exit before those, checkpoint
+        # operations, journal locks, plugin discovery or prompt processing.
+        if (
+            not target or _is_yaml_file(target) or agent or command or interactive
+            or profile or profile_deep or image or file or attach or worktree or keep
+            or restore is not None or revert is not None or durable or resume is not None
+            or continue_session or session is not None or create_session
+            or pick or fork or framework
+            or subagents or approve_all_tools or output_mode not in (None, "text", "json")
+        ):
+            raise typer.BadParameter("--dry-run supports a new direct prompt only")
+        if plan and _plan_permission_conflicts(approval, allow, deny, permission_default):
+            raise typer.BadParameter("--plan conflicts with explicit permission flags")
+        from praisonai_code.cli.legacy.env_security import load_env_after_rules
+        load_env_after_rules()  # the .env can name the model
+        _print_effective_config(
+            output, output_mode, target, model=model, tools=tools, toolset=toolset,
+            approval="plan" if plan else approval, allow=allow, deny=deny,
+            permissions=permissions, permission_default=permission_default,
+        )
+        return
+
     _ = get_current_context()  # Initialize context
+
+    # `--approval stream` reserves stdin for approval replies.
+    stream_approval = str(approval).strip().lower() == "stream"
+
+    # Config and flag permission rules hold on every branch below.
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    flag_rules = _parse_permissions(
+        allow, deny, permissions, permission_default,
+        output_mode="stream-json" if stream_approval else output_mode,
+    )
+    apply_user_permissions(flag_rules, ctx)
+    # The key of a project's .env counts for the checks below.
+    from praisonai_code.cli.legacy.env_security import load_env_after_rules
+    load_env_after_rules()
+
+    # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
+    try:
+        from ..state.project_sessions import install_tool_stats_hook, reset_tool_stats
+
+        reset_tool_stats()
+        install_tool_stats_hook()
+    except Exception:
+        pass
 
     # --pure / --no-plugins: suppression is scoped by the @scopes_no_plugins
     # decorator, which sets PRAISONAI_NO_PLUGINS (read by the core PluginManager)
@@ -1304,6 +1877,29 @@ def run_main(
     # It is a per-invocation grant: the actual gate is applied (and restored)
     # only around tool discovery below, so a later in-process run_main() call
     # without the flag never inherits the authorization to exec local Python.
+
+    # --file belongs to a direct prompt. Refuse the rest, and a file that cannot
+    # be used, before a rewind changes the workspace, stdin is read or a journal
+    # is opened.
+    if file:
+        if (
+            agent or command or resume is not None or restore is not None
+            or revert is not None or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--file is only supported for direct prompt runs (not with "
+                "--agent, --command, --resume, --restore, --revert, or a YAML file)"
+            )
+            raise typer.Exit(1)
+        # Without --file an unknown mode answers in the default form. The old
+        # parser, which served prompts with a file before, refused it.
+        modes = {*_IN_PROCESS_OUTPUT_MODES, *_TEXT_OUTPUT_MODES, "text"}
+        if output_mode not in modes:
+            raise typer.BadParameter(
+                f"{output_mode!r} is not one of {', '.join(sorted(modes - {None}))}",
+                param_hint="--output",
+            )
+        file_contents = _read_prompt_files(file, output)
 
     # Rewind: restore the workspace to a prior checkpoint and exit. Handled
     # before any execution (and before stdin ingestion) so `praisonai run
@@ -1319,10 +1915,69 @@ def run_main(
         _revert_checkpoint(revert, session=session)
         return
 
+    # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
+    # wired only on the in-process direct-prompt path, so reject every other
+    # surface instead of silently dropping the request.
+    resume_run_id = None
+    if durable or resume is not None:
+        if resume is not None and (not resume or resume.startswith("-")):
+            raise typer.BadParameter("Specify 'last' or a run ID.", param_hint="--resume")
+        if (
+            agent or command or profile or profile_deep or image
+            or attach or worktree or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--durable/--resume are only supported for direct prompt runs "
+                "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
+            )
+            raise typer.Exit(1)
+        if continue_session or session or pick or fork:
+            output.print_error("--durable/--resume cannot be combined with session continuation.")
+            raise typer.Exit(1)
+        if resume is not None and target:
+            output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
+            raise typer.Exit(1)
+
+        # Keep journal selection and execution under one project lock. A run
+        # still marked running may belong to an active CLI or to a crashed one.
+        from praisonaiagents.session.store import FileLock
+
+        lock = FileLock(_durable_journal_path() + ".active", timeout=0)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            output.print_error(f"Cannot open the durable run journal: {exc}")
+            raise typer.Exit(1) from exc
+        if not acquired:
+            output.print_error("Another durable run is active or its journal is unavailable.")
+            raise typer.Exit(1)
+        ctx.call_on_close(lock.release)
+        if resume is not None:
+            resume_run_id, target = _resolve_resume_run(resume)
+            durable = True
+
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
+
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
+
+    def workspace_prompt():
+        return scope_workspace_prompt(ctx, resolved_append_prompt, workspace_instructions, git_status)
+
+    # With isolation the effective directory is known only inside the worktree.
+    if not worktree:
+        merged_append_prompt = workspace_prompt()
+        # The warm runtime cannot receive the block, so --attach would run
+        # in-process and publish no events.
+        if attach and merged_append_prompt != resolved_append_prompt:
+            get_output_controller().print_error(
+                "--attach cannot be combined with --workspace-instructions or --git-status "
+                "(or PRAISON_WORKSPACE_INSTRUCTIONS / PRAISON_GIT_STATUS)"
+            )
+            raise typer.Exit(1)
+        resolved_append_prompt = merged_append_prompt
 
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run
@@ -1335,9 +1990,35 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    if not (agent or command) and not _is_yaml_file(target):
+    if stream_approval:
+        if output_mode not in (None, "stream-json") or output.mode not in (
+            OutputMode.TEXT, OutputMode.STREAM_JSON
+        ):
+            typer.echo("Error: --approval stream requires stream-json output.", err=True)
+            raise typer.Exit(1)
+        output_mode = "stream-json"
+    if (
+        not (agent or command) and not _is_yaml_file(target)
+        and not stream_approval and resume_run_id is None
+    ):
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
+
+    # Attached files go in front of the prompt, as in `chat`. The start event and
+    # the worktree name keep the prompt itself: a whole file is no branch name.
+    run_label = target
+    attached_text = None
+    if file:
+        if not target and all(map(_is_yaml_file, file)):
+            output.print_error(
+                f"--file {file[0]}: a YAML file alone is no prompt. To run it: "
+                f"praisonai run {file[0]}. To ask about it, add a prompt."
+            )
+            raise typer.Exit(1)
+        from praisonai_code.cli.interactive.attachments import prepend_attachments
+        attached_text = prepend_attachments(None, file, file_contents)
+        run_label = target or file[0]
+        target = prepend_attachments(target, file, file_contents)
 
     # Validate --thinking and resolve it to the core thinking_budget up front so
     # an unknown value fails closed before any execution (consistent with the
@@ -1366,10 +2047,14 @@ def run_main(
                 + " (it already selects the read-only planning mode)"
             )
             raise typer.Exit(1)
+        if target and _is_yaml_file(target) and not (agent or command):
+            raise typer.BadParameter(
+                "--plan works with a prompt or --agent, not with a YAML file"
+            )
         approval = "plan"
 
     _require_wrapper_for_default_run(
-        target, agent=agent, command=command, output_mode=output_mode
+        target, agent=agent, command=command, output_mode=output_mode, image=image
     )
 
     # Validate session options before any model/credential resolution so an
@@ -1379,7 +2064,7 @@ def run_main(
     # into the normal resume path (as if --session <id> had been passed). It is
     # a no-op when a session is already specified via --session/--continue, and
     # degrades silently in --json/non-TTY so scripts and CI are unaffected.
-    if pick and not session and not continue_session:
+    if pick and not session and not continue_session and not create_session:
         import sys as _sys
 
         if not output.is_json_mode and _sys.stdin.isatty() and _sys.stdout.isatty():
@@ -1396,6 +2081,36 @@ def run_main(
                 # printed the reason ("No sessions found" / "Cancelled").
                 raise typer.Exit(1)
 
+    is_yaml_target = bool(target and _is_yaml_file(target))
+    declared_session = None
+    if is_yaml_target and not (agent or command):
+        from ..state.yaml_run_session import apply_yaml_session_defaults
+
+        explicit_session = session is not None or continue_session
+        try:
+            session, create_session = apply_yaml_session_defaults(
+                target,
+                cli_session=session,
+                cli_create_session=create_session,
+                cli_continue=continue_session,
+                cli_fork=fork,
+                cli_no_save=no_save,
+                cli_framework=framework,
+            )
+            if not explicit_session:
+                declared_session = session
+        except ValueError as exc:
+            if _yaml_json_stdout(output_mode, output):
+                typer.echo(str(exc), err=True)
+                _emit_json_outcome(True, "failed", None)
+            else:
+                output.print_error(str(exc))
+            raise typer.Exit(1) from exc
+
+    if create_session and (not session or fork or no_save):
+        output.print_error("--create-session requires --session and cannot be used with --fork or --no-save")
+        raise typer.Exit(1)
+
     if fork and not session:
         output.print_error("--fork requires --session to specify which session to fork from")
         raise typer.Exit(1)
@@ -1403,6 +2118,12 @@ def run_main(
     if continue_session and session:
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
+
+    def report_model_info(message):
+        if is_yaml_target and _yaml_json_stdout(output_mode, output):
+            typer.echo(message, err=True)
+        else:
+            output.print_info(message)
 
     # Resolve the effective model BEFORE the credential/local-endpoint gate so a
     # resumed session (or config) model is honoured rather than being shadowed
@@ -1414,11 +2135,11 @@ def run_main(
             if config.agent.model:
                 model = config.agent.model
                 if verbose:
-                    output.print_info(f"Using model from config: {model}")
+                    report_model_info(f"Using model from config: {model}")
         except (ValueError, OSError) as e:
             # Continue if config resolution fails, but log in verbose mode
             if verbose:
-                output.print_info(f"Skipping config-based model fallback: {e}")
+                report_model_info(f"Skipping config-based model fallback: {e}")
 
     # Restore the resumed session's model when none was explicitly chosen
     # (Issue #3685). Without this, resume re-resolves the *current* default, so
@@ -1436,7 +2157,7 @@ def run_main(
                 recorded = find_session_model(resumed_id)
                 if recorded:
                     model = recorded
-                    output.print_info(f"Restored session model: {model}")
+                    report_model_info(f"Restored session model: {model}")
         except Exception:
             # Model restore is best-effort; fall back to default resolution.
             pass
@@ -1459,7 +2180,7 @@ def run_main(
                     restored = thinking_to_budget(recorded_effort)
                     if restored is not None:
                         thinking_budget = restored
-                        output.print_info(
+                        report_model_info(
                             f"Restored session reasoning effort: {recorded_effort}"
                         )
         except Exception:
@@ -1476,12 +2197,12 @@ def run_main(
     # max_tokens), so leave their raw option untouched and let the YAML
     # generator resolve each agent against its own ceiling. Prompt/custom-agent
     # paths use the resolved top-level model here.
-    is_yaml_target = bool(target and _is_yaml_file(target))
     # Loading a named custom definition performs a complete discovery pass
     # (including opt-in local tool modules). Keep the preview result so the
     # execution path does not discover and execute the same definitions twice.
     preloaded_agent_config = None
     custom_agent_model = None
+    custom_agent_base_url = None
     if target or agent or command:  # Any execution surface may need model/budget resolution
         import sys
         from praisonai_code.llm.credentials import ensure_configured_or_onboard
@@ -1501,6 +2222,10 @@ def run_main(
                 _preview_llm = (_preview_config or {}).get("llm")
                 if isinstance(_preview_llm, dict):
                     custom_agent_model = _preview_llm.get("model")
+                    # Gate an Ollama agent on the server it will really call.
+                    _base = _preview_llm.get("base_url")
+                    if isinstance(_base, str) and _base.strip():
+                        custom_agent_base_url = _base.strip()
                 else:
                     custom_agent_model = _preview_llm
                 if isinstance(custom_agent_model, str):
@@ -1510,14 +2235,19 @@ def run_main(
                 # definitions; preview is only for model-aware budgeting.
                 pass
 
-        _headless = (not sys.stdin.isatty()) or output.is_json_mode
+        _headless = (
+            not sys.stdin.isatty() or output.is_json_mode
+            or (is_yaml_target and _yaml_json_stdout(output_mode, output))
+        )
         # A frontmatter model is used for credential checks and budget
         # resolution, but must not be passed as a synthetic ``--model``
         # override: doing so replaces a mapping-valued LLM spec and discards
         # endpoint, credentials, sampling, and retry options.
         credential_model = model or custom_agent_model
         resolved_model = ensure_configured_or_onboard(
-            model=credential_model, interactive=not _headless
+            model=credential_model,
+            interactive=not _headless,
+            base_url=None if model else custom_agent_base_url,
         )
         if not (agent and model is None and custom_agent_model):
             model = resolved_model
@@ -1604,10 +2334,8 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
-        # Invocation-level permission flags override per-agent definition.
-        invocation_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-
-        # Run with custom agent
+        # Run with custom agent. Invocation-level permission flags override
+        # its definition.
         _run_custom_agent(
             agent_config,
             target or "",  # Use target as the prompt if provided
@@ -1623,9 +2351,11 @@ def run_main(
             approval=approval,
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
-            invocation_permissions=invocation_permissions,
+            invocation_permissions=flag_rules,
+            config_permissions=_apply_config_defaults(None, None, flag_rules)[2],
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             thinking_budget=thinking_budget,
@@ -1650,9 +2380,8 @@ def run_main(
             raise typer.Exit(1)
         
         # Run the interpolated command as a prompt
-        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, permissions_config
+            None, None, flag_rules
         )
         _run_prompt(
             prompt,
@@ -1675,6 +2404,7 @@ def run_main(
             mcp_servers=mcp_servers,
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             thinking_budget=thinking_budget,
@@ -1705,29 +2435,58 @@ def run_main(
             "  --memory          Enable memory\n"
             "  --continue, -c    Continue the most recent session\n"
             "  --session, -s     Resume a specific session ID\n"
+            "  --create-session Create the specified session if absent\n"
             "  --fork            Fork from specified session\n"
             "  --no-save         Don't auto-save session\n"
             "  --agent, -a       Use a named custom agent\n"
-            "  --command         Execute a named custom command",
+            "  --command         Execute a named custom command\n"
+            "  --file            Attach a text file to the prompt",
             title="Run Command"
         )
         return
     
-    # Emit start event
+    # `--output stream-json` names the NDJSON wire format, but ``emit_start``
+    # only *frames* ``start``/``run.start`` on stdout when the controller is
+    # already in STREAM_JSON mode (otherwise the events are merely recorded).
+    # ``_run_prompt`` performs that mode switch, but only *after* this point —
+    # so a direct-prompt run selected purely via the per-command selector would
+    # emit its lead-in event to a TEXT controller and the NDJSON stream would
+    # lose its documented first event and target metadata. Frame the start event
+    # here by switching the mode across just the ``emit_start`` call, then
+    # restore immediately so ``_run_prompt`` owns the mode for the run itself
+    # (and its own restore). The guard mirrors ``_run_prompt``'s — only the
+    # neutral TEXT controller is upgraded, so an explicit global
+    # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
+    # switch in ``_run_yaml_with_output``.
     from ..output.event_bridge import SCHEMA_VERSION
-    output.emit_start(
-        message=f"Starting run: {target[:50]}..." if len(target) > 50 else f"Starting run: {target}",
-        data={
-            "schema_version": SCHEMA_VERSION,
-            "target": target,
-            "model": model,
-            "framework": framework,
-        }
+    _frame_start_as_ndjson = (
+        output_mode == "stream-json"
+        and not (agent or command)
+        and output.mode == OutputMode.TEXT
     )
+    if _frame_start_as_ndjson:
+        output.mode = OutputMode.STREAM_JSON
+    try:
+        # Emit start event
+        output.emit_start(
+            message=f"Starting run: {run_label[:50]}..." if len(run_label) > 50 else f"Starting run: {run_label}",
+            data={
+                "schema_version": SCHEMA_VERSION,
+                "target": run_label,
+                "model": model,
+                "framework": framework,
+            }
+        )
+    finally:
+        if _frame_start_as_ndjson:
+            output.mode = OutputMode.TEXT
     
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
-    is_file = _is_yaml_file(target)
+    is_file = is_yaml_target
+    # A session named by the file (not by --session/--continue) is reused by each
+    # run, so the team restore must leave the tasks that are due again to run.
+    reuse_declared = bool(declared_session) and not fork and not no_save
 
     # Only the direct-prompt path forwards to the warm runtime, so reject
     # --attach on file execution rather than letting it run with no observable
@@ -1757,7 +2516,12 @@ def run_main(
     if profile or profile_deep:
         if is_file:
             # Profiling for YAML file execution
-            _run_from_file_profiled(
+            def run_profiled_yaml(file_path, **kwargs):
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
+                return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
+
+            _run_yaml_with_output(
+                run_profiled_yaml,
                 target,
                 model=model,
                 framework=framework,
@@ -1765,6 +2529,8 @@ def run_main(
                 profile_deep=profile_deep,
                 continue_session=continue_session,
                 session=session,
+                create_session=create_session,
+                declared_session=reuse_declared,
                 fork=fork,
                 no_save=no_save,
                 approval=approval,
@@ -1782,6 +2548,7 @@ def run_main(
                 profile_deep=profile_deep,
                 continue_session=continue_session,
                 session=session,
+                create_session=create_session,
                 fork=fork,
                 no_save=no_save,
                 no_rules=no_rules,
@@ -1802,75 +2569,155 @@ def run_main(
         import os as _os_ff
         run_target = _os_ff.path.abspath(target)
 
-    # Provision a per-run git worktree/branch when --worktree is set and the cwd
-    # is a git repo; otherwise this is a transparent no-op. The agent runs with
-    # its cwd redirected into the isolated worktree for the duration of the run.
-    with _worktree_isolation(worktree, target, keep=keep):
-        if is_file:
-            # Resolve permission rules (CLI flags + project config) so YAML
-            # workflows are permission-gated on the same declarative rules as
-            # single-agent `run`, instead of bypassing the approval gate.
-            file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-            _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
-            # Run from file
-            _run_from_file(
-                run_target,
-                model=model,
-                framework=framework,
-                interactive=interactive,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                permissions_config=file_permissions,
-            )
-        else:
-            # Run as prompt
-            permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
-            mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-                None, None, permissions_config
-            )
-            _run_prompt(
-                target,
-                model=model,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                toolset=toolset,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                no_rules=no_rules,
-                permissions_config=permissions_config,
-                mcp=mcp_command,
-                mcp_env=mcp_env,
-                mcp_servers=mcp_servers,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                attach_session=attach,
-                thinking_budget=thinking_budget,
-                allow_local_tools=allow_local_tools,
-                isolated=worktree,
-                instructions=merged_instructions,
-                append_system_prompt=resolved_append_prompt,
-                image=image,
-            )
+    if is_file:
+        def run_yaml(file_path, **kwargs):
+            with _worktree_isolation(worktree, target, keep=keep):
+                if worktree:
+                    workspace_prompt()
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
+                return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
+
+        _run_yaml_with_output(
+            run_yaml,
+            run_target,
+            model=model,
+            framework=framework,
+            interactive=interactive,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            continue_session=continue_session,
+            session=session,
+            create_session=create_session,
+            declared_session=reuse_declared,
+            fork=fork,
+            no_save=no_save,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+        )
+        return
+
+    with _worktree_isolation(worktree, run_label, keep=keep):
+        if worktree:
+            resolved_append_prompt = workspace_prompt()
+        # Run as prompt
+        mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
+            None, None, flag_rules
+        )
+        _run_prompt(
+            target,
+            model=model,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            toolset=toolset,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+            no_rules=no_rules,
+            permissions_config=permissions_config,
+            mcp=mcp_command,
+            mcp_env=mcp_env,
+            mcp_servers=mcp_servers,
+            continue_session=continue_session,
+            session=session,
+            create_session=create_session,
+            fork=fork,
+            no_save=no_save,
+            attach_session=attach,
+            thinking_budget=thinking_budget,
+            allow_local_tools=allow_local_tools,
+            isolated=worktree,
+            instructions=merged_instructions,
+            append_system_prompt=resolved_append_prompt,
+            image=image,
+            durable=durable,
+            resume_run_id=resume_run_id,
+            attached_text=attached_text,
+        )
+
+
+def _print_effective_config(output, output_mode: Optional[str], target, **options) -> None:
+    """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
+    from ..configuration.effective import resolve_effective_config
+
+    report = resolve_effective_config(target, output_mode=output_mode, **options)
+    if output_mode == "json" or output.is_json_mode:
+        import json
+
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    target_info = report["target"]
+    model_info = report["model"]
+    perms = report["permissions"]
+    sess = report["session"]
+    output.print("[bold]Effective configuration (dry run, no LLM call):[/bold]")
+    output.print(f"  target: {target_info['kind']}")
+    output.print(f"  model: {model_info['value']}  [dim]({model_info['source']})[/dim]")
+    tool_list = ", ".join(f"{t['name']} [{t['kind']}]" for t in report["tools"])
+    output.print(f"  tools: {tool_list or '(none requested)'}")
+    output.print(f"  permission mode: {perms['mode']}")
+    for pattern, action in perms["rules"].items():
+        output.print(f"    {pattern}: {action}")
+    output.print(f"  mcp servers: {', '.join(report['mcp_servers']) or '(none)'}")
+    output.print(f"  session: {sess['mode']}{' ' + sess['id'] if sess['id'] else ''}")
+    output.print("  config sources (low → high precedence):")
+    for source in report["config_sources"] or ["(defaults only)"]:
+        output.print(f"    {source}")
+    output.print("  paths:")
+    for name, path in report["paths"].items():
+        output.print(f"    {name}: {path}")
+
+
+def _yaml_json_stdout(output_mode, output):
+    return output_mode == "json" and output.mode not in (
+        OutputMode.QUIET, OutputMode.STREAM_JSON,
+    )
+
+
+def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
+    """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
+    import sys
+    from contextlib import redirect_stdout
+
+    output = get_output_controller()
+    previous_mode = getattr(output, "mode", None)
+    if previous_mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and previous_mode == OutputMode.TEXT
+    ):
+        output.mode = OutputMode.STREAM_JSON
+        output.event_stream = sys.stdout
+        try:
+            with redirect_stdout(sys.stderr):
+                return runner(file_path, output_mode=output_mode, **kwargs)
+        finally:
+            output.event_stream = None
+            output.mode = previous_mode
+
+    if not _yaml_json_stdout(output_mode, output):
+        return runner(file_path, output_mode=output_mode, **kwargs)
+
+    try:
+        with redirect_stdout(sys.stderr):
+            result = runner(file_path, output_mode=output_mode, **kwargs)
+    except (typer.Exit, SystemExit):
+        _emit_json_outcome(True, "failed", None)
+        raise
+    except Exception as error:
+        typer.echo(str(error), err=True)
+        _emit_json_outcome(True, "failed", None)
+        raise typer.Exit(1) from error
+    _emit_json_outcome(True, "ok", result)
 
 
 def _run_from_file(
@@ -1893,6 +2740,9 @@ def _run_from_file(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     permissions_config: Optional[dict] = None,
+    *,
+    create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file."""
     output = get_output_controller()
@@ -1946,10 +2796,13 @@ def _run_from_file(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 # Handle forking
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
@@ -1993,12 +2846,16 @@ def _run_from_file(
             args = Args()
             args.auto_save = auto_save_name
             args.resume_session = session_id
+            args.declared_session = declared_session
             args.cli_project_sessions = bool(session_id or auto_save_name)
             args.output = output_mode
             args.max_tokens = max_tokens
             args._max_tokens_explicit = max_tokens is not None
             if effective_approval:
                 args.approval = effective_approval
+                args.approval_implied = approval is None
+            if permissions_config:
+                args.permissions_config = permissions_config
             if approve_all_tools:
                 args.approve_all_tools = approve_all_tools
             if approval_timeout is not None:
@@ -2007,9 +2864,12 @@ def _run_from_file(
             praison.args = args
         
         # Run
-        result = praison.run()
+        with _legacy_argv():
+            result = praison.run()
         
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=False
+        )
         if not _run_succeeded(result):
             _report_run_failure(output)
         output.emit_result(
@@ -2020,6 +2880,7 @@ def _run_from_file(
         if result:
             if not output.is_json_mode:
                 output.print_success("Run completed")
+        return result
     
     except typer.Exit:
         # A deliberate non-zero exit (e.g. a classified run failure) must
@@ -2070,10 +2931,56 @@ def _run_prompt(
     instructions: Optional[List[str]] = None,
     append_system_prompt: Optional[str] = None,
     image: Optional[List[str]] = None,
+    durable: bool = False,
+    resume_run_id: Optional[str] = None,
+    *,
+    create_session: bool = False,
+    attached_text: Optional[str] = None,
 ):
-    """Run a direct prompt."""
+    """Run a direct prompt. ``attached_text`` is the part of it that came from ``--file``."""
     output = get_output_controller()
-    
+
+    # `--output stream-json` names the NDJSON wire format, so make the neutral
+    # controller mode match: the event bridge only writes stdout in STREAM_JSON
+    # mode, and without this the mode is reachable solely through the global
+    # `--output-format stream-json`, leaving a user who typed the per-command
+    # selector with a plain-text answer. Only the neutral TEXT mode is replaced
+    # — app.py already resolves quiet/verbose/screen-reader above output_format,
+    # so an explicit global preference keeps winning here too. The prior mode is
+    # restored below, because the controller is process-wide and an embedded
+    # caller making a second run must not inherit NDJSON framing.
+    _prev_mode = None
+    if output_mode == "stream-json" and output.mode == OutputMode.TEXT:
+        _prev_mode = output.mode
+        output.mode = OutputMode.STREAM_JSON
+
+    # `--output json` is a scripting surface, so the machine-readable envelope is
+    # decided before anything else runs: the session footer and the terminal
+    # hosts further down both print human notices to stdout, and a notice in
+    # front of the envelope makes stdout invalid as a single JSON document.
+    # The condition is the same one the envelope uses, expressed without the
+    # event bridge so it is available at the top of the function — an attached
+    # bridge means the controller is in STREAM_JSON mode, where it frames its own
+    # result event instead. `actions` is excluded because its core status module
+    # renders the answer itself, and QUIET is excluded because it is an explicit
+    # request for no stdout at all: the per-command selector replaces human TEXT
+    # output with machine output, it does not override "be silent". A plain run
+    # under `--output-format json` is likewise left alone — the controller's
+    # JSON-mode finalisation is a pre-existing gap shared by every command, not
+    # something a routing fix should redefine.
+    _json_stdout = (
+        output_mode in _STRUCTURED_AGENT_PRESETS
+        and output_mode != "actions"
+        and (
+            output_mode == "json"
+            or getattr(output, "mode", None) == OutputMode.JSON
+        )
+        and getattr(output, "mode", None) not in (
+            OutputMode.STREAM_JSON,
+            OutputMode.QUIET,
+        )
+    )
+
     # Note: Credential check already done in run_main() entry point
 
     # Scope the --allow-local-tools grant to this run so the opt-in never leaks
@@ -2085,11 +2992,13 @@ def _run_prompt(
     if allow_local_tools:
         _os.environ[_ALLOW_LOCAL_TOOLS_ENV] = "true"
 
+    _manifest_session = None
+
     try:
-        # Handle session continuity first (before any execution mode)
+        # Plain prompts may finish without consulting the legacy model config.
         from praisonai_code.cli.main import PraisonAI
-        
-        praison = PraisonAI()
+
+        praison = PraisonAI(_lazy_config_list=True)
         
         if model:
             praison.config_list[0]['model'] = model
@@ -2104,19 +3013,25 @@ def _run_prompt(
             if continue_session:
                 # Find last session for this project
                 session_id = find_last_session()
-                if session_id:
-                    output.print_info(f"Continuing session: {session_id}")
-                else:
-                    output.print_warning("No previous sessions found. Starting new session.")
+                if not _json_stdout:
+                    if session_id:
+                        output.print_info(f"Continuing session: {session_id}")
+                    else:
+                        output.print_warning("No previous sessions found. Starting new session.")
                     
             elif session:
                 # Use specific session
                 if session_exists_anywhere(session):
                     session_id = session
-                    output.print_info(f"Resuming session: {session_id}")
-                else:
+                    if not _json_stdout:
+                        output.print_info(f"Resuming session: {session_id}")
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
+                else:
+                    session_id = session
+                    if not _json_stdout:
+                        output.print_info(f"Starting new session: {session_id}")
                 
                 # Handle forking
                 if fork:
@@ -2127,16 +3042,25 @@ def _run_prompt(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-                    output.print_info(f"Forked session {session} -> {forked_session_id}")
+                    if not _json_stdout:
+                        output.print_info(f"Forked session {session} -> {forked_session_id}")
 
         # Enable auto-save if not disabled (for all runs, not just session continuity)
         if not no_save:
             import uuid
             auto_save_name = session_id or "session-" + str(uuid.uuid4())[:8]
 
+        # Write-ahead "run in flight" marker on the session manifest, released
+        # in ``finally`` below; a run that dies before then is reported as
+        # interrupted on the next --continue/--session (Issue #6248).
+        _manifest_session = _begin_manifest_run(
+            session_id or auto_save_name, prompt, output, quiet=_json_stdout
+        )
+
         # Detect-and-attach: if a warm runtime is running, forward the plain
         # prompt to it (skipping per-invocation cold-start) and fall back to
-        # in-process execution otherwise. Only the simple text path attaches;
+        # in-process execution otherwise. Text modes and the `--output json`
+        # envelope attach; streaming structured modes and
         # per-invocation tool/approval/memory overrides stay in-process so their
         # behaviour is preserved exactly.
         # Session continuity now attaches to a warm, per-session agent in the
@@ -2169,10 +3093,14 @@ def _run_prompt(
             and max_tokens == DEFAULT_MAX_TOKENS
             and not isolated
             and not append_system_prompt
+            and not _rules_disabled(no_rules)
             and not image
+            # The run journal is opened by the in-process Agent; the warm
+            # runtime would silently run the turn without it.
+            and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
-                memory, permissions_config, fork, instructions,
+                memory, permissions_config, fork, instructions, allow_local_tools,
             ])
         )
         # Keep the two identities separate:
@@ -2191,71 +3119,89 @@ def _run_prompt(
             output_mode=output_mode,
             session_id=session_id,
             event_id=runtime_event_id,
+            # `--output json` attaches too: the runtime reports the stop reason,
+            # so the `{result, status}` envelope and exit code are unchanged.
+            json_stdout=_json_stdout,
         ):
             return
+        if runtime_eligible:
+            # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
+            # for the next eligible run; this run continues in-process.
+            _maybe_autostart_runtime(output_mode, json_stdout=_json_stdout)
 
         # An --image attachment is handled by the vision path in
-        # handle_direct_prompt (ImageHandler); the "actions" fast path builds a
+        # handle_direct_prompt (ImageHandler); the in-process path builds a
         # bare Agent and would silently drop it, so fall through when set.
-        if output_mode == "actions" and not image:
+        # Every structured mode (actions/json/stream/stream-json) and, on a
+        # standalone install, the human-readable text modes
+        # (`_text_run_renders_in_process`, issue #5644) run in-process: a
+        # standalone install gets a working run instead of the wrapper install
+        # gate, and a wrapper-installed environment keeps its delegation.
+        #
+        # `--verbose` is a separate flag from `--output`, and the wrapper text
+        # path folds it into the Agent preset when no explicit mode was
+        # selected (praisonai.cli.legacy.direct_prompt). Mirror that here or the
+        # same command renders differently depending on whether the wrapper
+        # happens to be installed.
+        agent_text_mode = (
+            "verbose" if verbose and output_mode is None else output_mode
+        )
+        if (
+            output_mode in _IN_PROCESS_OUTPUT_MODES
+            or durable
+            or _text_run_renders_in_process(output_mode, image=image)
+        ) and not image:
             from praisonaiagents import Agent
-            from ..state.project_sessions import build_cli_memory_config, apply_cli_session_continuity
+            from ..state.project_sessions import apply_cli_session_continuity
 
             agent_config = {
                 "name": "RunAgent",
-                "role": "Assistant", 
+                "role": "Assistant",
                 "goal": "Complete the task",
-                "output": "actions",  # Use actions preset
+                # Structured actions events; text modes map to their
+                # human-readable preset.
+                "output": (
+                    _structured_agent_preset(output_mode)
+                    if output_mode in _STRUCTURED_AGENT_PRESETS
+                    else _agent_text_preset(agent_text_mode)
+                ),
             }
             if model:
                 agent_config["llm"] = model
-            agent_config["llm"] = _llm_spec_with_max_tokens(
-                agent_config.get("llm"), model, max_tokens
+            # Wire the shared agent surface (llm/tools/--toolset/MCP, session
+            # memory, approval, --instructions) via _wire_run_agent_config.
+            # This single branch serves both the structured --output modes and
+            # the standalone text run (wrapper absent), so a standalone
+            # praisonai-code install reaches the same parity instead of
+            # silently dropping these inputs.
+            _wire_run_agent_config(
+                agent_config,
+                model=model,
+                max_tokens=max_tokens,
+                tools=tools,
+                toolset=toolset,
+                mcp=mcp,
+                mcp_env=mcp_env,
+                mcp_servers=mcp_servers,
+                memory=memory,
+                approval=approval,
+                approve_all_tools=approve_all_tools,
+                approval_timeout=approval_timeout,
+                permissions_config=permissions_config,
+                session_id=session_id,
+                auto_save_name=auto_save_name,
+                no_rules=no_rules,
+                instructions=instructions,
+                verbose=verbose,
             )
-            
-            # Resolve approval backend if specified
-            if approval:
-                from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-                agent_config["approval"] = resolve_approval_config(
-                    approval, all_tools=approve_all_tools, timeout=approval_timeout,
-                    permissions_config=permissions_config,
+            if durable:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+
+                agent_config["execution"] = ExecutionConfig(
+                    durable=True,
+                    journal_path=_durable_journal_path(),
+                    resume_run_id=resume_run_id,
                 )
-            
-            # Add session support to Agent if needed
-            # NOTE: build_cli_memory_config / apply_cli_session_continuity are
-            # imported above from ..state.project_sessions. Do NOT re-import them
-            # from ..utils.project here — that stale version lacks the auto_save
-            # kwarg and would shadow the correct implementation.
-            memory_cfg = build_cli_memory_config(session_id=session_id, auto_save=auto_save_name)
-            if memory_cfg is not None:
-                agent_config["memory"] = memory_cfg
-
-            # Wire all configured MCP servers (ad-hoc --mcp + config local/remote).
-            if mcp or mcp_servers:
-                mcp_tools = _build_mcp_tools(mcp, mcp_env, mcp_servers, verbose=verbose)
-                if mcp_tools:
-                    agent_config["tools"] = list(agent_config.get("tools", [])) + mcp_tools
-
-            # Wire --tools (names or file) and --toolset so actions mode reaches
-            # parity with the default/YAML/Python surfaces (previously dropped).
-            selected_tools = _resolve_tools_arg(tools, verbose=verbose)
-            if toolset:
-                from praisonai_code.tool_resolver import resolve_toolsets as _resolve_toolsets
-                toolset_names = [t.strip() for t in toolset.split(",") if t.strip()]
-                if toolset_names:
-                    selected_tools.extend(_resolve_toolsets(toolset_names))
-            # Auto-discover project-local .praisonai/tools/*.py (additive;
-            # explicit --tools take precedence). Gated by the shared
-            # PRAISONAI_ALLOW_LOCAL_TOOLS opt-in in the safe loader.
-            selected_tools.extend(
-                _auto_discover_project_tools(selected_tools, verbose=verbose)
-            )
-            if selected_tools:
-                agent_config["tools"] = list(agent_config.get("tools", [])) + selected_tools
-
-            _wire_subtree_context_hook(
-                agent_config, no_rules=no_rules, instructions=instructions
-            )
             agent = Agent(**agent_config)
             # Reasoning effort applied via the property setter (not a
             # constructor kwarg) so defaults are unchanged when omitted.
@@ -2272,7 +3218,7 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = agent.start(prompt)
+                result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 
@@ -2291,24 +3237,74 @@ def _run_prompt(
                 bridge.emit_run_result(
                     result, ok=succeeded and not truncated and not block_reason
                 )
-            _record_session_usage(session_id or auto_save_name, model, output)
+            _record_session_usage(
+                session_id or auto_save_name,
+                model,
+                output,
+                suppress_info=_json_stdout,
+            )
+
+            # `--output json` is a scripting surface, so *every* terminal outcome
+            # gets one single-line `{result, status}` envelope on stdout, not
+            # just a clean completion: the reporters below exit before the
+            # success-only path, so a failure would otherwise carry no
+            # machine-readable status at all. The exception handler below shares
+            # the same definition so an unexpected raise is covered too.
+            def _emit(status: str, value: Any) -> None:
+                _emit_json_outcome(_json_stdout, status, value)
+
+            # `--output stream` renders only on the clean-completion path below,
+            # which the exit-2 reporters jump over. Print the partial answer here
+            # so a blocked/truncated stream run still surfaces its wrap-up text
+            # (the json envelope is covered by ``_emit``; stream-json keeps its
+            # NDJSON framing, so neither prints raw text).
+            def _emit_partial(value: Any) -> None:
+                if (
+                    output_mode == "stream"
+                    and value
+                    and not output.is_json_mode
+                    and not output.is_quiet
+                ):
+                    print(value)
+
             # A provider block/refusal/truncation wins over a generic empty-result
             # failure so the specific, actionable reason is not masked.
+            # The reporters below raise typer.Exit, so surface the mode-specific
+            # stdout payload *first* — otherwise a `--output json | script`
+            # consumer gets empty stdout and a `--output stream` user loses the
+            # partial answer on an exit-2 run (blocked/truncated). Skipped for a
+            # hard failure (no usable result to print; keep stdout clean).
             if block_reason:
-                _report_run_blocked(output, result, block_reason)
+                _emit(block_reason, result)
+                _emit_partial(result)
+                _report_run_blocked(
+                    output, result, block_reason, suppress_human=_json_stdout
+                )
             if not succeeded:
-                _report_run_failure(output)
+                _emit("failed", result)
+                _report_run_failure(output, suppress_human=_json_stdout)
             # Report the truncated run distinctly (exit 2 + status "truncated")
             # so CI/users don't mistake wrapped-up partial work for a completed
             # task.
             if truncated:
-                _report_run_truncated(output, result)
+                _emit("truncated", result)
+                _emit_partial(result)
+                _report_run_truncated(
+                    output, result, suppress_human=_json_stdout
+                )
             output.emit_result(
                 message="Prompt completed",
                 data={"result": str(result) if result else None}
             )
 
-            # Don't print result again - actions mode already shows output
+            # Silent-style modes don't render the final answer themselves, so
+            # print it here (the wrapper text path does the same). Actions mode
+            # already shows its output, and so does the event bridge when it is
+            # active, so skip the bare print there and let the framing stand.
+            if _json_stdout:
+                _emit("ok", result)
+            elif _prints_final_text(agent_text_mode) and result and not output.is_json_mode:
+                print(result)
             return
         
         # Use handle_direct_prompt for other modes
@@ -2339,14 +3335,15 @@ def _run_prompt(
         args.history = None
         args.resume_session = session_id
         args.cli_project_sessions = bool(session_id or auto_save_name)
-        args.include_rules = None if no_rules else "auto"
-        args.no_rules = no_rules
+        args.no_rules = _rules_disabled(no_rules)
+        args.include_rules = None  # follow ``[rules]`` in the config file
         args.workflow = None
         args.workflow_var = None
         args.claude_memory = False
         args.guardrail = None
         args.metrics = False
         args.image = ",".join(image) if image else None
+        args.attached_text = attached_text
         args.image_generate = False
         args.telemetry = False
         args.mcp = mcp
@@ -2365,19 +3362,33 @@ def _run_prompt(
         args.no_tools = False
         args.approval = approval
         args.thinking_budget = thinking_budget
-        
+        # Carry the remaining standalone-render inputs so the in-process renderer
+        # reaches parity with the wrapper/actions paths (explicit --instructions
+        # and the full approval surface would otherwise be dropped).
+        args.instructions = instructions
+        args.approve_all_tools = approve_all_tools
+        args.approval_timeout = approval_timeout
+        args.permissions_config = permissions_config
+
         praison.args = args
 
+        # This fallback is only reached when the wrapper is installed (a
+        # standalone text run is served in-process by the branch above, and a
+        # standalone ``--image`` run is gated earlier by
+        # ``_require_wrapper_for_default_run``), so delegate to the wrapper's
+        # richer ``handle_direct_prompt`` (full feature surface incl. vision) —
+        # existing users see no change.
         result = praison.handle_direct_prompt(prompt)
-        
+
         _record_session_usage(session_id or auto_save_name, model, output)
-        if not _run_succeeded(result):
+        succeeded = _run_succeeded(result)
+        if not succeeded:
             _report_run_failure(output)
         output.emit_result(
             message="Prompt completed",
             data={"result": str(result) if result else None}
         )
-        
+
         if result and not output.is_json_mode:
             print(result)
     
@@ -2387,22 +3398,94 @@ def _run_prompt(
         from ..output.event_bridge import StreamEventBridge
         StreamEventBridge(output).emit_run_error(str(e))
         output.emit_error(message=str(e))
-        output.print_error(str(e))
+        # An unexpected raise is a terminal outcome too, so it gets the same
+        # envelope: the script reading stdout must not lose `status` because the
+        # failure happened during setup or inside the agent rather than being
+        # reported by the run itself.
+        _emit_json_outcome(_json_stdout, "failed", None)
+        if _json_stdout:
+            # Same reason as _report_run_failure: a Rich error panel would land
+            # on stdout next to the envelope.
+            typer.echo(str(e), err=True)
+        else:
+            output.print_error(str(e))
         raise typer.Exit(1)
     finally:
+        _end_manifest_run(_manifest_session)
         # Restore the prior opt-in state so the grant is strictly per-invocation.
         if _prev_allow_local_tools is None:
             _os.environ.pop(_ALLOW_LOCAL_TOOLS_ENV, None)
         else:
             _os.environ[_ALLOW_LOCAL_TOOLS_ENV] = _prev_allow_local_tools
+        # Restore the run-scoped output mode for the same reason: the controller
+        # is process-wide, so the NDJSON framing must not outlive this run.
+        if _prev_mode is not None:
+            output.mode = _prev_mode
 
 
-def _record_session_usage(session_id, model, output) -> None:
+def _begin_manifest_run(session_key, prompt, output, *, quiet: bool = False):
+    """Commit the session manifest's in-flight marker for this run.
+
+    If the previous run on this session never released its marker it was
+    interrupted; say so, so the user can re-issue it. Returns the session key
+    a ``(manifest, session_key, run_id)`` handle to release later, or ``None``
+    when there is no session or the manifest is unavailable (manifest problems
+    never block a run).
+    """
+    if not session_key:
+        return None
+    try:
+        import uuid
+        from praisonaiagents.session.manifest import FileSessionManifest
+        from ..utils.project import get_project_sessions_dir
+
+        # Scope manifests like the project session store, so equal session
+        # names in different projects never share a run marker.
+        manifest = FileSessionManifest(str(get_project_sessions_dir() / "manifests"))
+        stale = manifest.interrupted(session_key)
+        if stale is not None and not quiet:
+            # The prompt itself is not stored (only a digest), so it is not echoed.
+            output.print_warning(
+                f"The previous run in this session was interrupted "
+                f"(attempt {stale.attempt}); re-issue it to retry."
+            )
+        run_id = uuid.uuid4().hex[:12]
+        manifest.begin_run(session_key, run_id, run_input=prompt)
+        return manifest, session_key, run_id
+    except Exception:
+        return None
+
+
+def _end_manifest_run(handle) -> None:
+    """Release this run's own in-flight marker unless it was interrupted (Ctrl+C)."""
+    if not handle:
+        return
+    import sys
+
+    exc = sys.exc_info()[1]
+    if isinstance(exc, KeyboardInterrupt):
+        return
+    manifest, session_key, run_id = handle
+    try:
+        manifest.end_run(
+            session_key, "completed" if exc is None else "ended", run_id=run_id
+        )
+    except Exception:
+        pass
+
+
+def _record_session_usage(
+    session_id, model, output, *, suppress_info: bool = False, agent_saves_totals: bool = True
+) -> None:
     """Accumulate this run's token/cost usage into the active session and show
     a compact running total footer (Issue #2421).
 
     Best-effort: never let usage accounting break a completed run. Stays quiet
-    in JSON mode so machine-readable output is unaffected.
+    in JSON mode so machine-readable output is unaffected. ``suppress_info``
+    extends that to ``run --output json``, where the per-command selector is the
+    scripting contract but the controller is a human-facing one, so its
+    ``is_json_mode`` alone would not catch the footer. ``agent_saves_totals``
+    is described on ``accumulate_session_usage``.
     """
     if not session_id:
         return
@@ -2413,20 +3496,22 @@ def _record_session_usage(session_id, model, output) -> None:
             maybe_auto_title_session,
         )
 
-        usage = accumulate_session_usage(session_id, model=model)
+        usage = accumulate_session_usage(
+            session_id, model=model, agent_saves_totals=agent_saves_totals
+        )
     except Exception:
         return
 
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
     try:
-        maybe_auto_title_session(session_id)
+        maybe_auto_title_session(session_id, background=True)
     except Exception:
         pass
 
     if not usage or not usage.get("total_tokens"):
         return
-    if output is not None and getattr(output, "is_json_mode", False):
+    if suppress_info or (output is not None and getattr(output, "is_json_mode", False)):
         return
     try:
         footer = format_usage_footer(usage)
@@ -2453,6 +3538,10 @@ def _run_from_file_profiled(
     approval_timeout: Optional[str] = None,
     output_mode: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    permissions_config: Optional[dict] = None,
+    *,
+    create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -2508,9 +3597,11 @@ def _run_from_file_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork or not create_session:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
@@ -2520,19 +3611,26 @@ def _run_from_file_profiled(
     # the same ``args`` the legacy YAML path reads, so a profiled YAML run is
     # permission-gated identically to the non-profiled path instead of silently
     # dropping the deny policy.
-    if session_id or auto_save_name or approval or approve_all_tools or output_mode or max_tokens is not None:
+    effective_approval = approval
+    if effective_approval is None and permissions_config:
+        effective_approval = "console"
+    if session_id or auto_save_name or effective_approval or approve_all_tools or output_mode or max_tokens is not None:
         class Args:
             pass
         
         args = Args()
         args.auto_save = auto_save_name
         args.resume_session = session_id
+        args.declared_session = declared_session
         args.cli_project_sessions = bool(session_id or auto_save_name)
         args.output = output_mode
         args.max_tokens = max_tokens
         args._max_tokens_explicit = max_tokens is not None
-        if approval:
-            args.approval = approval
+        if effective_approval:
+            args.approval = effective_approval
+            args.approval_implied = approval is None
+        if permissions_config:
+            args.permissions_config = permissions_config
         if approve_all_tools:
             args.approve_all_tools = approve_all_tools
         if approval_timeout is not None:
@@ -2543,11 +3641,31 @@ def _run_from_file_profiled(
     profiler.mark_init_end()
     
     # Execution phase
-    profiler.mark_exec_start()
-    result = praison.run()
-    profiler.mark_exec_end()
+    # Re-entrancy guard: like the non-profiled ``_run_from_file`` path, the
+    # legacy ``PraisonAI.run()`` re-parses ``sys.argv`` and, for a YAML target,
+    # would otherwise dispatch back into this modern Typer ``run`` app and
+    # recurse forever. Set the sentinel so the legacy ``run`` branch executes
+    # the YAML directly, and always restore the prior value afterwards so the
+    # suppression never leaks into a later in-process invocation.
+    import os as _os_guard
+    _prev_in_run = _os_guard.environ.get(_IN_MODERN_RUN_ENV)
+    _os_guard.environ[_IN_MODERN_RUN_ENV] = "1"
+    try:
+        profiler.mark_exec_start()
+        try:
+            with _legacy_argv():
+                result = praison.run()
+        finally:
+            profiler.mark_exec_end()
+    finally:
+        if _prev_in_run is None:
+            _os_guard.environ.pop(_IN_MODERN_RUN_ENV, None)
+        else:
+            _os_guard.environ[_IN_MODERN_RUN_ENV] = _prev_in_run
     
-    _record_session_usage(session_id or auto_save_name, model, None)
+    _record_session_usage(
+        session_id or auto_save_name, model, None, agent_saves_totals=False
+    )
     
     profiler.stop()
     
@@ -2563,21 +3681,24 @@ def _run_from_file_profiled(
     # profiling output so the profile is still shown).
     if not _run_succeeded(result):
         _report_run_failure(get_output_controller())
+    return result
 
 
 def _wire_subagent_delegation(
     agent_config: Dict[str, Any],
     subagents: Optional[str],
+    plan: bool = False,
 ) -> None:
-    """Attach a `spawn_subagent` tool that can delegate to named agents.
+    """Attach Agent-compatible tools for named delegation and result collection.
 
     Resolves delegatable ``.praisonai/agents/*.md`` definitions into a
-    core ``create_subagent_tool`` resolver and appends the tool to
+    core ``create_subagent_tool`` resolver and appends the tools to
     ``agent_config['tools']``. No-op when there are no delegatable agents so
     the default run is unchanged.
 
     ``subagents`` is the raw ``--subagents`` string (comma-separated names);
     when None, agents marked ``mode: subagent`` are exposed instead.
+    With ``plan`` they run in plan mode, like the agent that delegates.
     """
     allow_list = None
     if subagents:
@@ -2588,21 +3709,83 @@ def _wire_subagent_delegation(
             build_subagent_resolver,
         )
 
-        resolver, descriptions = build_subagent_resolver(allow_list)
+        resolver, descriptions = build_subagent_resolver(allow_list, plan=plan)
     except Exception:
         return
 
     if resolver is None:
         return
 
+    existing_tools = list(agent_config.get("tools") or [])
+    existing_names = {
+        tool if isinstance(tool, str) else getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        for tool in existing_tools
+    }
+    # The pair shares job IDs. Keep a user-defined tool with either name.
+    if existing_names.intersection({"spawn_subagent", "subagent_result"}):
+        return
+
+    from inspect import signature
+
+    from praisonaiagents.tools.decorator import FunctionTool
     from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    # Older supported SDKs cannot route a call to a named definition.
+    if "agent_resolver" not in signature(create_subagent_tool).parameters:
+        return
 
     tool = create_subagent_tool(
         agent_resolver=resolver,
         allowed_agents=list(descriptions.keys()),
         resolvable_agents=descriptions,
     )
-    agent_config["tools"] = list(agent_config.get("tools") or []) + [tool]
+    result_tool = tool["result_tool"]
+    job_ids: set[str] = set()
+
+    def spawn_subagent(
+        task: str,
+        agent_name: str,
+        context: Optional[str] = None,
+        background: bool = False,
+    ) -> Dict[str, Any]:
+        if not agent_name:
+            return {"success": False, "error": "Choose a named subagent"}
+        result = tool["function"](
+            task=task, agent_name=agent_name, context=context, background=background,
+        )
+        if result.get("job_id"):
+            job_ids.add(result["job_id"])
+        return result
+
+    def subagent_result(job_id: str, wait: bool = False) -> Dict[str, Any]:
+        if job_id not in job_ids:
+            return {"success": False, "job_id": job_id, "error": "Job not found"}
+        return result_tool["function"](job_id=job_id, wait=wait)
+
+    # Agent uses the first docstring paragraph in its provider schema.
+    description_lines = [line for line in tool["description"].splitlines() if line.strip()]
+    description_lines.append("Set background=true to receive a job ID for subagent_result.")
+    spawn_subagent.__doc__ = "\n".join(description_lines)
+    subagent_result.__doc__ = result_tool["description"]
+    agent_config["tools"] = existing_tools + [FunctionTool(spawn_subagent), FunctionTool(subagent_result)]
+
+
+def _rules_disabled(no_rules: bool) -> bool:
+    import os
+
+    return no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
+        "1", "true", "yes",
+    )
+
+
+def _auto_rules_off_in_config() -> bool:
+    """True when the config file has ``[rules] auto = false``."""
+    try:
+        from ..configuration.loader import load_config
+
+        return not load_config().rules.auto
+    except Exception:
+        return False
 
 
 def _wire_subtree_context_hook(
@@ -2630,8 +3813,9 @@ def _wire_subtree_context_hook(
     system context before any tool call) and passed to the subtree hook as
     ``already_loaded`` so nested files are not duplicated.
 
-    No-op (leaving the default run unchanged) when the up-front rules are
-    disabled via ``--no-rules`` / ``PRAISON_NO_RULES``. The subtree-context
+    With ``--no-rules`` / ``PRAISON_NO_RULES`` it attaches nothing and turns
+    off core's own project rules (``rules=False``). ``[rules] auto = false``
+    does the same but keeps the ``instructions`` sources. The subtree-context
     helper is now resident in ``praisonai_code`` so it works on a standalone
     ``pip install praisonai-code`` without the optional ``praisonai_bot`` /
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
@@ -2639,12 +3823,13 @@ def _wire_subtree_context_hook(
     """
     import os
 
-    if no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if _rules_disabled(no_rules):
+        # Core applies AGENTS.md/CLAUDE.md on its own unless told not to.
+        agent_config["rules"] = False
         return
+    auto_rules_off = _auto_rules_off_in_config()
+    if auto_rules_off:
+        agent_config["rules"] = False
 
     try:
         import importlib
@@ -2688,6 +3873,8 @@ def _wire_subtree_context_hook(
             agent_config["backstory"] = (
                 f"{existing}\n\n{block}" if existing else block
             )
+    if auto_rules_off:
+        return  # only the sources named above apply
 
     try:
         budget = int(os.environ.get("PRAISON_CONTEXT_BUDGET", "0") or "0")
@@ -2703,6 +3890,11 @@ def _wire_subtree_context_hook(
             matcher=file_tool_matcher(),
             name="subtree_instruction_injection",
         )
+        # This per-agent registry replaces the global one, so register the
+        # per-tool usage tally here too (Issue #6158).
+        from ..state.project_sessions import install_tool_stats_hook
+
+        install_tool_stats_hook(registry)
         agent_config["hooks"] = registry
     except Exception:
         return
@@ -2732,8 +3924,13 @@ def _run_custom_agent(
     subagents: Optional[str] = None,
     no_rules: bool = False,
     instructions: Optional[List[str]] = None,
+    *,
+    create_session: bool = False,
+    config_permissions: Optional[dict] = None,
 ):
     """Run a custom agent definition."""
+    import sys
+
     output = get_output_controller()
     
     try:
@@ -2786,7 +3983,8 @@ def _run_custom_agent(
         # hand a sub-task to a user-defined .praisonai/agents/*.md agent, which
         # runs under its own model/tools/permissions. An explicit --subagents
         # allow-list wins; otherwise agents marked `mode: subagent` are used.
-        _wire_subagent_delegation(agent_config, subagents)
+        _wire_subagent_delegation(
+            agent_config, subagents, plan=str(approval).strip().lower() == "plan")
         
         # Map verbosity onto the consolidated ``output=`` preset. A legacy
         # top-level ``verbose=`` kwarg is rejected by the Agent constructor,
@@ -2796,12 +3994,12 @@ def _run_custom_agent(
         if verbose and "output" not in agent_config:
             agent_config["output"] = "verbose"
         
-        # Resolve per-agent permissions (from definition) layered with
-        # invocation flags. Precedence: invocation flags > agent definition.
+        # Resolve per-agent permissions (from definition) under ``config_permissions``, the
+        # config's rules with the flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
-        merged_permissions = dict(agent_permissions)
-        if invocation_permissions:
-            merged_permissions.update(invocation_permissions)
+        merged_permissions = {**agent_permissions, **(config_permissions or invocation_permissions or {})}
+        # Calls that the config's rules leave open are asked about as in a run without rules.
+        config_only = approval is None and not (agent_permissions or invocation_permissions)
         
         if merged_permissions:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
@@ -2818,10 +4016,14 @@ def _run_custom_agent(
             agent_config["approval"] = resolve_approval_config(
                 approval or "console",
                 all_tools=approve_all_tools,
-                timeout=approval_timeout,
-                non_interactive=approval is None and not has_ask_rules,
+                timeout=approval_timeout or ("none" if config_only else None),
+                non_interactive=approval is None and not has_ask_rules and not config_only,
                 permissions_config=merged_permissions,
+                ready_answers_only=approval is None,
+                implied_by_rules=config_only,
             )
+            if config_only and sys.stdin and sys.stdin.isatty():
+                agent_config["approval"].backend.default_prompt = True
         elif approval:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
             agent_config["approval"] = resolve_approval_config(
@@ -2848,10 +4050,13 @@ def _run_custom_agent(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
                     from ..utils.project import get_project_sessions_dir
@@ -2865,17 +4070,27 @@ def _run_custom_agent(
             import uuid
             auto_save_name = session_id or "session-" + str(uuid.uuid4())[:8]
         
-        # Add session support to agent config
-        if session_id:
-            agent_config["resume_session"] = session_id
-        if auto_save_name:
+        if auto_save_name and not session_id:
             agent_config["auto_save"] = auto_save_name
-        
-        # Create and run agent
+
         _wire_subtree_context_hook(
             agent_config, no_rules=no_rules, instructions=instructions
         )
         agent = Agent(**agent_config)
+        # Hold with ``--approval none`` too, which resolves to no approval value.
+        try:
+            from praisonaiagents.permissions.manager import attach_file_permissions
+        except ImportError:  # older core: ``approval`` above carries the rules
+            pass
+        else:
+            # The user's own rules hold for the process; of the two, the stricter counts.
+            attach_file_permissions(agent, {"permissions": agent_permissions}, {})
+        if session_id:
+            from ..state.project_sessions import apply_cli_session_continuity
+
+            apply_cli_session_continuity(
+                agent, session_id, auto_save=auto_save_name, persist=not no_save
+            )
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.
         if thinking_budget is not None:
@@ -2887,7 +4102,7 @@ def _run_custom_agent(
         if bridge is not None:
             bridge.emit_agent_message(agent_config.get("name"))
         try:
-            result = agent.start(prompt)
+            result = _start_agent(agent, prompt)
         finally:
             detach_bridge(agent, bridge)
 
@@ -2905,7 +4120,10 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        _record_session_usage(session_id or auto_save_name, model, output)
+        # With --no-save the agent keeps nothing in the session, totals included.
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+        )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
         if block_reason:
@@ -2949,6 +4167,8 @@ def _run_prompt_profiled(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run a direct prompt with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -2992,11 +4212,16 @@ def _run_prompt_profiled(
     # Thread the approval backend (e.g. --plan -> PermissionMode.PLAN) into the
     # profiled agent so a read-only planning run stays read-only under
     # --profile instead of silently dropping the deny policy.
-    if approval:
-        from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-        agent_config["approval"] = resolve_approval_config(
-            approval, all_tools=approve_all_tools, timeout=approval_timeout,
-        )
+    from praisonaiagents.permissions import manager as _permissions
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+    # Older cores hold no process-wide rules.
+    user_rules = getattr(_permissions, "get_user_permissions", dict)()
+    approval_value = resolve_run_approval(
+        approval, all_tools=approve_all_tools, timeout=approval_timeout,
+        permissions_config=user_rules,
+    )
+    if approval_value is not None:
+        agent_config["approval"] = approval_value
 
     # Apply session continuity if requested
     session_id = None
@@ -3020,9 +4245,11 @@ def _run_prompt_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork or not create_session:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
@@ -3045,7 +4272,11 @@ def _run_prompt_profiled(
     
     # Execution phase
     profiler.mark_exec_start()
-    response = agent.start(prompt)
+    try:
+        response = _start_agent(agent, prompt)
+    except InterruptedError as cut:
+        response = None  # the profile is still shown; the run fails below
+        typer.echo(str(cut), err=True)
     profiler.mark_exec_end()
     
     _record_session_usage(session_id or auto_save_name, model, None)

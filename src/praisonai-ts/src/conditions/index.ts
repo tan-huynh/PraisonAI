@@ -9,6 +9,8 @@
  * - Condition evaluation
  */
 
+import { matchesRegex } from '../utils/matches-regex';
+
 // ============================================================================
 // Condition Protocol
 // ============================================================================
@@ -56,7 +58,7 @@ export class DictCondition implements ConditionProtocol {
       if (typeof expectedValue === 'function') {
         results.push(expectedValue(actualValue));
       } else if (expectedValue instanceof RegExp) {
-        results.push(expectedValue.test(String(actualValue)));
+        results.push(matchesRegex(expectedValue, actualValue));
       } else {
         results.push(actualValue === expectedValue);
       }
@@ -91,25 +93,26 @@ export class ExpressionCondition implements ConditionProtocol {
   }
 
   private compileExpression(expr: string): (context: Record<string, any>) => boolean {
-    // Simple expression parser for common patterns
-    // Supports: ==, !=, >, <, >=, <=, &&, ||, !
+    const expression = expr.trim();
+    // Only a single comparison is supported. Scan once for unquoted operators
+    // and reject incomplete string literals before the expression is evaluated.
+    let quote: string | undefined;
+    for (let index = 0; index < expression.length; index += 1) {
+      const character = expression[index];
+      if (quote) {
+        if (character === '\\') index += 1;
+        else if (character === quote) quote = undefined;
+      } else if (character === '"' || character === "'") {
+        quote = character;
+      } else if ((character === '&' || character === '|') && expression[index + 1] === character) {
+        return () => false;
+      }
+    }
+    if (quote) return () => false;
+
     return (context: Record<string, any>) => {
       try {
-        // Create a safe evaluation context
-        const keys = Object.keys(context);
-        const values = Object.values(context);
-        
-        // Replace variable names with context values
-        let evalExpr = expr;
-        for (const key of keys) {
-          const value = context[key];
-          const replacement = typeof value === 'string' ? `"${value}"` : String(value);
-          evalExpr = evalExpr.replace(new RegExp(`\\b${key}\\b`, 'g'), replacement);
-        }
-        
-        // Evaluate the expression (simplified - in production use a proper parser)
-        // This is a basic implementation for common cases
-        return this.evaluateSimple(evalExpr, context);
+        return this.evaluateSimple(expression, context);
       } catch {
         return false;
       }

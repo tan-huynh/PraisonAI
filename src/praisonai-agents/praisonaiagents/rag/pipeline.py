@@ -6,13 +6,23 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
-from .models import Citation, ContextPack, RAGConfig, RAGResult
-from .context import build_context, DefaultContextBuilder
+from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
+from .context import DefaultContextBuilder, _extract_metadata_value, _extract_value, build_context, deduplicate_chunks, search_knowledge
 
 logger = get_logger(__name__)
+
+# Named options of retrieve() and of a store's search(): never sent to the model
+_SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
+
+
+def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
+    """The options of one call that a non-streamed model request takes."""
+    return {k: options[k] for k in ("temperature",) if options.get(k) is not None}
+
 
 class DefaultCitationFormatter:
     """
@@ -49,9 +59,9 @@ class DefaultCitationFormatter:
                     
             score = result.get("score", 0.0) if is_dict else getattr(result, "score", 0.0)
             
-            # Extract source info
-            source = metadata.get("source", "")
-            filename = metadata.get("filename", "")
+            # Match build_context for stores that return top-level provenance.
+            source = _extract_metadata_value(result, metadata, "source")
+            filename = _extract_metadata_value(result, metadata, "filename")
             
             if is_dict:
                 doc_id = result.get("id") or metadata.get("doc_id", "")
@@ -137,8 +147,9 @@ class RAG:
         if not self._llm_initialized:
             try:
                 from praisonaiagents.llm import LLM
-                # Use default model from config or fallback to gpt-4o-mini
-                model = self.config.model if self.config.model else "gpt-4o-mini"
+                from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+                # Use default model from config or fallback to DEFAULT_MODEL
+                model = self.config.model if self.config.model else DEFAULT_MODEL
                 self._llm = LLM(model=model)
                 self._llm_initialized = True
             except ImportError:
@@ -154,6 +165,9 @@ class RAG:
         user_id: Optional[str] = None,
         agent_id: Optional[str] = None,
         run_id: Optional[str] = None,
+        top_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
+        hybrid: Optional[bool] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -168,40 +182,83 @@ class RAG:
         Returns:
             List of search results
         """
-        # Use Knowledge's search method
-        results = self.knowledge.search(
-            query=query,
+        # top_k is per call and never written back to the shared config
+        want = self.config.top_k if top_k is None else top_k
+        return search_knowledge(
+            self.knowledge,
+            query,
+            # Fetch a wider pool when it is reordered; _search cuts it to top_k.
+            top_k=want * 4 if hybrid or self._reranked(rerank) else want,
+            min_score=self.config.min_score,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            rerank=rerank,
+            hybrid=hybrid,
             **kwargs,
         )
-        
-        # Handle different result formats
-        if isinstance(results, dict):
-            results = results.get("results", [])
-        elif hasattr(results, "results") and isinstance(getattr(results, "results"), list):
-            results = getattr(results, "results")
-            
-        # Filter by minimum score
-        if self.config.min_score > 0:
-            filtered = []
-            for r in results:
-                # Handle both dict and dataclass/pydantic models
-                score = r.get("score", 0) if isinstance(r, dict) else getattr(r, "score", 0)
-                if score >= self.config.min_score:
-                    filtered.append(r)
-            results = filtered
-        
-        # Limit to top_k
-        results = results[:self.config.top_k]
-        
-        return results
     
+    def _search(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
+        hybrid: Optional[bool] = None,
+        temperature: Optional[float] = None,  # for the model, so not sent to the store
+        **kwargs,
+    ) -> List[Any]:
+        """Retrieve, then rerank; the options apply to this call only."""
+        if hybrid is None and self._strategy_name(None) == RetrievalStrategy.HYBRID.value:
+            hybrid = True
+        results = self._retrieve(query=query, top_k=top_k, rerank=rerank, hybrid=hybrid, **kwargs)
+        if hybrid:
+            # Copies would take the places of other passages in the cut below.
+            results = self._fuse_keyword_ranks(query, deduplicate_chunks(results))
+        results = self._rerank(query, results, rerank=rerank)
+        return results[:self.config.top_k if top_k is None else top_k]
+    
+    def _strategy_name(self, hybrid: Optional[bool]) -> str:
+        """The strategy of one call, given the caller's ``hybrid`` (``None`` if omitted)."""
+        strategy = self.config.retrieval_strategy
+        strategy = getattr(strategy, "value", strategy)  # a plain string is accepted too
+        if hybrid:
+            return RetrievalStrategy.HYBRID.value
+        if hybrid is not None and strategy == RetrievalStrategy.HYBRID.value:
+            return RetrievalStrategy.BASIC.value
+        return strategy
+
+    @staticmethod
+    def _fuse_keyword_ranks(query: str, results: List[Any]) -> List[Any]:
+        """Order ``results`` by the store's rank and their BM25 rank together."""
+        from ..knowledge.index import KeywordIndex
+        from ..knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
+
+        index = KeywordIndex()
+        texts = [str(_extract_value(r, "text") or _extract_value(r, "memory") or "") for r in results]
+        ids = index.add_documents(texts, ids=[str(i) for i in range(len(texts))])
+        by_keyword = [hit["id"] for hit in index.query(query, top_k=len(ids)) if hit["score"] > 0]
+        fused = reciprocal_rank_fusion([
+            [RetrievalResult(text="", score=0.0, doc_id=i) for i in ranking] for ranking in (ids, by_keyword)
+        ])
+        return [results[int(hit.doc_id)] for hit in fused]
+
+    def _reranked(self, rerank: Optional[bool]) -> bool:
+        """Whether a reranker runs for the caller's ``rerank`` (``None`` if
+        omitted): the local one, or a backend reranker configured on the
+        knowledge (e.g. mem0 with rerank_model), which has its own default."""
+        if self.reranker and (self.config.rerank if rerank is None else rerank):
+            return True
+        cfg = getattr(self.knowledge, "config", None)
+        backend = cfg.get("reranker") if isinstance(cfg, dict) else None
+        if not isinstance(backend, dict) or not backend.get("provider"):
+            return False
+        return bool(backend.get("default_rerank") if rerank is None else rerank)
+
     def _rerank(
         self,
         query: str,
         results: List[Dict[str, Any]],
+        rerank: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """
         Rerank results if reranker is configured.
@@ -213,7 +270,9 @@ class RAG:
         Returns:
             Reranked results
         """
-        if not self.config.rerank or not self.reranker:
+        if rerank is None:
+            rerank = self.config.rerank
+        if not rerank or not self.reranker:
             return results
         
         try:
@@ -342,7 +401,8 @@ class RAG:
         Args:
             query: Search query
             top_k: Override config top_k
-            hybrid: Override config hybrid retrieval
+            hybrid: Override config hybrid retrieval: a wider pool from the store,
+                ordered by its own rank and a BM25 keyword rank together
             rerank: Override config rerank
             filters: Optional metadata filters
             user_id: Optional user ID for scoping
@@ -354,54 +414,46 @@ class RAG:
         """
         start_time = time.time()
         
-        # Apply overrides
-        original_top_k = self.config.top_k
-        original_rerank = self.config.rerank
+        # Resolve per-call overrides without mutating the shared config:
+        # aretrieve() runs this in an executor, so concurrent calls on one RAG
+        # would otherwise see (and permanently "restore") each other's values.
+        eff_top_k = self.config.top_k if top_k is None else top_k
         
-        if top_k is not None:
-            self.config.top_k = top_k
-        if rerank is not None:
-            self.config.rerank = rerank
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
+            query=query,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            filters=filters,
+            top_k=eff_top_k,
+            rerank=rerank,
+            # False is the default: the store hears of it only when the config says otherwise.
+            hybrid=None if self._strategy_name(None) == self._strategy_name(hybrid) else hybrid,
+            **kwargs,
+        )
         
-        try:
-            # 1. Retrieve
-            results = self._retrieve(
-                query=query,
-                user_id=user_id,
-                agent_id=agent_id,
-                run_id=run_id,
-                filters=filters,
-                **kwargs,
-            )
-            
-            # 2. Rerank (optional)
-            results = self._rerank(query, results)
-            
-            # 3. Build context
-            context, used_results = self._build_context(results)
-            
-            # 4. Format citations
-            citations = self._format_citations(used_results)
-            
-            elapsed = time.time() - start_time
-            
-            return ContextPack(
-                context=context,
-                citations=citations,
-                query=query,
-                metadata={
-                    "elapsed_seconds": elapsed,
-                    "num_results": len(results),
-                    "num_citations": len(citations),
-                    "retrieval_strategy": self.config.retrieval_strategy.value,
-                    "reranked": self.config.rerank,
-                    "top_k": self.config.top_k,
-                },
-            )
-        finally:
-            # Restore original config
-            self.config.top_k = original_top_k
-            self.config.rerank = original_rerank
+        # 3. Build context
+        context, used_results = self._build_context(results)
+        
+        # 4. Format citations
+        citations = self._format_citations(used_results)
+        
+        elapsed = time.time() - start_time
+        
+        return ContextPack(
+            context=context,
+            citations=citations,
+            query=query,
+            metadata={
+                "elapsed_seconds": elapsed,
+                "num_results": len(results),
+                "num_citations": len(citations),
+                "retrieval_strategy": self._strategy_name(hybrid),
+                "reranked": self._reranked(rerank),
+                "top_k": eff_top_k,
+            },
+        )
     
     async def aretrieve(
         self,
@@ -422,20 +474,18 @@ class RAG:
         Currently wraps sync version. Can be extended for true async.
         """
         import asyncio
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            lambda: self.retrieve(
-                query=query,
-                top_k=top_k,
-                hybrid=hybrid,
-                rerank=rerank,
-                filters=filters,
-                user_id=user_id,
-                agent_id=agent_id,
-                run_id=run_id,
-                **kwargs,
-            ),
+        # asyncio.to_thread copies contextvars into the worker thread
+        return await asyncio.to_thread(
+            self.retrieve,
+            query=query,
+            top_k=top_k,
+            hybrid=hybrid,
+            rerank=rerank,
+            filters=filters,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            **kwargs,
         )
     
     def query(
@@ -454,23 +504,21 @@ class RAG:
             user_id: Optional user ID for scoping
             agent_id: Optional agent ID for scoping
             run_id: Optional run ID for scoping
+            **kwargs: ``temperature`` goes to the model, the rest to the search
             
         Returns:
             RAGResult with answer and citations
         """
         start_time = time.time()
         
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank (optional)
-        results = self._rerank(question, results)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -480,6 +528,7 @@ class RAG:
         answer = self._generate(
             prompt=prompt,
             system_prompt=self.config.system_prompt,
+            **_model_options(kwargs),
         )
         
         # 5. Format citations
@@ -497,8 +546,8 @@ class RAG:
                 "elapsed_seconds": elapsed,
                 "num_results": len(results),
                 "num_citations": len(citations),
-                "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self.config.rerank,
+                "retrieval_strategy": self._strategy_name(kwargs.get("hybrid")),
+                "reranked": self._reranked(kwargs.get("rerank")),
             },
         )
     
@@ -515,19 +564,15 @@ class RAG:
         
         Currently wraps sync version. Can be extended for true async.
         """
-        # For now, wrap sync version
-        # TODO: Implement true async when Knowledge supports it
         import asyncio
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            lambda: self.query(
-                question=question,
-                user_id=user_id,
-                agent_id=agent_id,
-                run_id=run_id,
-                **kwargs,
-            ),
+        # asyncio.to_thread copies contextvars into the worker thread
+        return await asyncio.to_thread(
+            self.query,
+            question=question,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            **kwargs,
         )
     
     def stream(
@@ -553,17 +598,16 @@ class RAG:
         Yields:
             Response tokens
         """
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = self._rerank(question, results)
+        for option in _SEARCH_ONLY_OPTIONS:
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -572,6 +616,10 @@ class RAG:
         prompt = self._build_prompt(question, context)
         
         # 5. Stream generation
+        yield from self._stream_generate(prompt, **kwargs)
+    
+    def _stream_generate(self, prompt: str, **kwargs) -> Iterator[str]:
+        """Synchronously stream the LLM answer for an already-built prompt."""
         if self.llm is None:
             yield "LLM not available."
             return
@@ -588,10 +636,10 @@ class RAG:
                     yield chunk
             else:
                 # Fallback to non-streaming
-                answer = self._generate(prompt, self.config.system_prompt)
-                # Simulate streaming by yielding words
-                for word in answer.split():
-                    yield word + " "
+                answer = self._generate(prompt, self.config.system_prompt, **_model_options(kwargs))
+                # Simulate streaming while preserving newlines and indentation
+                for token in re.findall(r'\S+\s*|\s+', str(answer)):
+                    yield token
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"
@@ -607,19 +655,23 @@ class RAG:
         """
         Async streaming RAG response.
         
-        Yields tokens as they are generated.
+        Yields tokens as they are generated. Blocking retrieval, reranking
+        and sync LLM streaming run in worker threads so the event loop
+        stays responsive.
         """
-        # 1. Retrieve
-        results = self._retrieve(
+        import asyncio
+        
+        # 1-2. Retrieve, then rerank (embedding + vector search are blocking)
+        results = await asyncio.to_thread(
+            self._search,
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = self._rerank(question, results)
+        for option in _SEARCH_ONLY_OPTIONS:
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -643,8 +695,14 @@ class RAG:
                 async for chunk in self.llm.astream(messages=messages, **kwargs):
                     yield chunk
             else:
-                # Fallback to sync streaming wrapped
-                for chunk in self.stream(question, user_id, agent_id, run_id, **kwargs):
+                # Fallback: pump the sync generator from a worker thread
+                # (reuses the context already retrieved above)
+                it = self._stream_generate(prompt, **kwargs)
+                sentinel = object()
+                while True:
+                    chunk = await asyncio.to_thread(next, it, sentinel)
+                    if chunk is sentinel:
+                        break
                     yield chunk
         except Exception as e:
             logger.error(f"Async streaming failed: {e}")
@@ -663,12 +721,11 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
-        results = self._retrieve(
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        results = self._rerank(question, results)
         return self._format_citations(results)

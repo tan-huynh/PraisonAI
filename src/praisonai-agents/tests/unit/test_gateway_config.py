@@ -5,6 +5,8 @@ TDD: Tests for ChannelRouteConfig, MultiChannelGatewayConfig,
 and existing GatewayConfig/SessionConfig.
 """
 
+import pytest
+
 from praisonaiagents.gateway import GatewayConfig, SessionConfig
 
 
@@ -328,7 +330,7 @@ class TestMultiChannelGatewayConfig:
         from praisonaiagents.gateway.config import ChannelRouteConfig, MultiChannelGatewayConfig
         module = sys.modules["praisonaiagents.gateway.config"]
         source_file = module.__file__
-        with open(source_file, "r") as f:
+        with open(source_file, "r", encoding="utf-8") as f:
             content = f.read()
         for dep in ["chromadb", "fastapi", "uvicorn", "pydantic", "litellm"]:
             assert f"import {dep}" not in content, f"Found heavy dep '{dep}' in config.py"
@@ -376,7 +378,7 @@ class TestChatCommandInfo:
         from praisonaiagents.bots.protocols import BotProtocol
         module = sys.modules["praisonaiagents.bots.protocols"]
         source_file = module.__file__
-        with open(source_file, "r") as f:
+        with open(source_file, "r", encoding="utf-8") as f:
             content = f.read()
         for dep in ["chromadb", "fastapi", "uvicorn", "litellm"]:
             assert f"import {dep}" not in content, f"Found heavy dep '{dep}' in protocols.py"
@@ -483,12 +485,21 @@ class TestConfigVersionMigration:
         assert not is_config_current({})
         assert not is_config_current({"config_version": 0})
 
-    def test_empty_allowed_users_becomes_empty_list(self):
+    @pytest.mark.parametrize("value", ["", " ", " , "])
+    def test_allowed_users_that_name_nobody_stay_as_written(self, value):
+        """``[]`` would mean "not written", which some channels read as open."""
         from praisonaiagents.gateway.config import migrate_config_with_doctor
 
-        raw = {"channels": {"telegram": {"allowed_users": ""}}}
-        migrated, _ = migrate_config_with_doctor(raw)
-        assert migrated["channels"]["telegram"]["allowed_users"] == []
+        raw = {"channels": {
+            "signal": {"allowed_users": value, "group_policy": "mention_only"},
+            "telegram": {"allowed_users": "alice", "group_policy": "mention_only"},
+        }}
+        migrated, applied = migrate_config_with_doctor(raw)
+        assert migrated["channels"]["signal"]["allowed_users"] == value
+        assert migrated["channels"]["telegram"]["allowed_users"] == ["alice"]
+        assert len(applied) == 1
+        del raw["channels"]["telegram"]
+        assert migrate_config_with_doctor(raw)[1] == []
 
     def test_no_channels_still_stamps_version(self):
         from praisonaiagents.gateway.config import (
@@ -716,3 +727,114 @@ class TestDrainWatchdogParity:
             {"gateway": {"watchdog": False}}
         )
         assert m.gateway.watchdog is False
+
+
+class TestStrictKeyValidation:
+    """Strict unknown/typo key validation on load (#5723)."""
+
+    def test_unknown_gateway_key_strict_raises_with_suggestion(self):
+        import pytest
+        from praisonaiagents.gateway.config import (
+            ConfigValidationError,
+            MultiChannelGatewayConfig,
+        )
+
+        with pytest.raises(ConfigValidationError) as exc:
+            MultiChannelGatewayConfig.from_dict(
+                {"gateway": {"prt": 9000}}, strict=True
+            )
+        assert exc.value.path == "gateway"
+        assert "prt" in exc.value.keys
+        assert exc.value.suggestion == "port"
+
+    def test_unknown_top_level_key_strict_raises(self):
+        import pytest
+        from praisonaiagents.gateway.config import (
+            ConfigValidationError,
+            MultiChannelGatewayConfig,
+        )
+
+        with pytest.raises(ConfigValidationError) as exc:
+            MultiChannelGatewayConfig.from_dict(
+                {"channelz": {}}, strict=True
+            )
+        # A top-level typo must be reported at the root, not misattributed to
+        # the ``gateway`` section it does not live in.
+        assert exc.value.path == "<root>"
+        assert exc.value.suggestion == "channels"
+
+    def test_channel_token_typo_strict_raises(self):
+        import pytest
+        from praisonaiagents.gateway.config import (
+            ConfigValidationError,
+            MultiChannelGatewayConfig,
+        )
+
+        with pytest.raises(ConfigValidationError) as exc:
+            MultiChannelGatewayConfig.from_dict(
+                {"channels": {"telegram": {"tokenn": "x"}}}, strict=True
+            )
+        assert exc.value.path == "channels.telegram"
+        assert exc.value.suggestion == "token"
+
+    def test_channel_legit_metadata_passes_through(self):
+        """Genuine channel-specific keys are not flagged as typos."""
+        from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+        m = MultiChannelGatewayConfig.from_dict(
+            {"channels": {"telegram": {"token": "x", "allowed_updates": ["msg"]}}},
+            strict=True,
+        )
+        assert m.channels["telegram"].metadata["allowed_updates"] == ["msg"]
+
+    def test_non_strict_default_tolerates_unknown_keys(self):
+        """Default (non-strict) stays backward-compatible: no raise."""
+        from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+        m = MultiChannelGatewayConfig.from_dict(
+            {"gateway": {"prt": 9000}, "channels": {"telegram": {"tokenn": "x"}}}
+        )
+        assert m.gateway.port == 8765
+
+    def test_round_trip_to_dict_is_strict_clean(self):
+        """A config produced by ``to_dict`` re-parses cleanly under strict."""
+        from praisonaiagents.gateway.config import (
+            GatewayConfig,
+            MultiChannelGatewayConfig,
+        )
+
+        payload = {"gateway": GatewayConfig(port=9100).to_dict()}
+        m = MultiChannelGatewayConfig.from_dict(payload, strict=True)
+        assert m.gateway.port == 9100
+
+    def test_non_string_top_level_keys_do_not_crash(self):
+        """Non-string YAML mapping keys are tolerated, not a TypeError (#5725)."""
+        from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+        m = MultiChannelGatewayConfig.from_dict(
+            {"gateway": {}, 1: True, "note": "x"}
+        )
+        assert m.gateway.port == 8765
+
+    def test_non_string_top_level_keys_strict_raises_clean(self):
+        """Strict mode reports a clean error even with non-string keys (#5725)."""
+        import pytest
+        from praisonaiagents.gateway.config import (
+            ConfigValidationError,
+            MultiChannelGatewayConfig,
+        )
+
+        with pytest.raises(ConfigValidationError) as exc:
+            MultiChannelGatewayConfig.from_dict(
+                {"gateway": {}, 1: True}, strict=True
+            )
+        assert "1" in str(exc.value)
+
+    def test_non_string_channel_key_passes_through(self):
+        """A non-string channel key is treated as metadata, never crashes (#5725)."""
+        from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+        m = MultiChannelGatewayConfig.from_dict(
+            {"channels": {"telegram": {"token": "x", 1: "y"}}}, strict=True
+        )
+        assert m.channels["telegram"].metadata[1] == "y"

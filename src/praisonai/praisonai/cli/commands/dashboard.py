@@ -13,7 +13,7 @@ import signal
 import json
 from pathlib import Path
 from types import FrameType
-from typing import Set, TextIO
+from typing import Optional, Set, TextIO
 import socket
 import time
 
@@ -54,6 +54,18 @@ def _cleanup_processes():
 
 def _resolve_check_host(host: str) -> str:
     return "127.0.0.1" if host == "0.0.0.0" else host
+
+
+def _guard(app, host: str):
+    """Shared bind rule: a non-loopback host needs PRAISONAI_DASHBOARD_TOKEN."""
+    import os
+
+    from praisonai._api_auth import guard_browser_app
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()
+    return guard_browser_app(app, host, os.environ.get("PRAISONAI_DASHBOARD_TOKEN"),
+                             server="praisonai dashboard", token_env="PRAISONAI_DASHBOARD_TOKEN")
 
 
 def _handle_shutdown_signal(signum: int, frame: FrameType | None):
@@ -217,13 +229,13 @@ def _load_bundled_dashboard_app():
 
 def _run_aiui_dashboard(port: int, host: str, console) -> bool:
     """Run the aiui dashboard in-process via the bundled preset (Pattern B)."""
-    console.print("[bold green]🦞 Starting aiui Dashboard (Pattern B host)...[/bold green]")
+    console.print("[bold green]🦅 Starting aiui Dashboard (Pattern B host)...[/bold green]")
 
     try:
         import uvicorn
     except ImportError:
         console.print("[red]Error: aiui integration dependencies missing.[/red]")
-        console.print('[yellow]Install with: pip install "praisonai[ui]"[/yellow]')
+        console.print('[yellow]Install with: pip install "praisonai\\[ui]"[/yellow]')
         return False
 
     try:
@@ -232,7 +244,7 @@ def _run_aiui_dashboard(port: int, host: str, console) -> bool:
             from praisonai.integration.host_app import build_host_app
             app = build_host_app(pages=["chat", "sessions", "workflows", "hooks", "usage"])
         console.print(f"[green]✓ Starting in-process host on {host}:{port}[/green]")
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn.run(_guard(app, host), host=host, port=port, log_level="info")
         return True
     except Exception as e:
         console.print(f"[red]Error running in-process host: {e}[/red]")
@@ -420,7 +432,7 @@ def _generate_dashboard_html(host: str = "localhost") -> str:
             </div>
             
             <div class="card">
-                <h2>🦞 Claw Dashboard</h2>
+                <h2>🦅 PraisonAI Dashboard</h2>
                 <p>Full-featured dashboard with agents, memory, knowledge, and integrations.</p>
                 <a href="#" onclick="openService('claw', 8082)" class="btn primary">Launch Dashboard</a>
                 <span id="claw-status" class="status stopped">Stopped</span>
@@ -554,13 +566,35 @@ def _generate_dashboard_html(host: str = "localhost") -> str:
 @app.callback(invoke_without_command=True)
 def unified(
     ctx: typer.Context,
-    port: int = typer.Option(3000, "--port", "-p", help="Port to run unified dashboard on"),
+    port: Optional[int] = typer.Option(
+        None, "--port", "-p", help="Port (default 8082; 3000 with --unified)"
+    ),
     host: str = typer.Option("127.0.0.1", "--host", help="Host to bind to (use 0.0.0.0 to expose remotely)"),
-    auto_start: bool = typer.Option(True, "--auto-start/--no-auto-start", help="Auto-start all services"),
-    aiui: bool = typer.Option(False, "--aiui", help="Use aiui dashboard interface (experimental)"),
+    app_file: Optional[str] = typer.Option(
+        None, "--app", "-a", help="Custom app.py file (default: ~/.praisonai/claw/app.py)"
+    ),
+    reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload"),
+    config: Optional[str] = typer.Option(
+        None, "--config", "-c",
+        help="Gateway YAML with a 'rooms:' team; opens a chat with that team",
+    ),
+    unified_mode: bool = typer.Option(
+        False, "--unified", help="The older launcher: Flow + Claw + Chat UI on one page at port 3000"
+    ),
+    auto_start: Optional[bool] = typer.Option(
+        None, "--auto-start/--no-auto-start", help="With --unified: auto-start all services (default on)"
+    ),
+    aiui: bool = typer.Option(False, "--aiui", help="With --unified: use the aiui dashboard interface"),
 ):
     """
-    Launch the PraisonAI Unified Dashboard.
+    Launch the PraisonAI Dashboard.
+
+    Opens the full dashboard (chat, agents, skills, memory, knowledge, cron,
+    kanban, Connect and more). ``praisonai claw`` is a deprecated alias.
+    ``--unified`` (or the older ``--aiui`` / ``--auto-start`` flags) keeps the
+    older launcher described below.
+
+    Unified launcher (``--unified``):
     
     Pattern B (default with --aiui): in-process ``build_host_app()`` host.
     Pattern C: ``praisonai serve gateway`` or ``run_integrated_gateway()``.
@@ -580,16 +614,38 @@ def unified(
     6. Optionally uses aiui for enhanced dashboard experience
     
     Examples:
-        praisonai dashboard                           # Auto-start all services
-        praisonai dashboard --no-auto-start          # Dashboard only (no auto-start)
-        praisonai dashboard --port 9000 --host 0.0.0.0
-        praisonai dashboard --aiui                   # Use aiui interface (experimental)
+        praisonai dashboard                           # Full dashboard on port 8082
+        praisonai dashboard --port 9000 --app my-dashboard.py
+        praisonai dashboard --config team-chat.yaml   # Chat with a gateway config's team
+        praisonai dashboard --unified                 # Flow + Claw + UI, auto-starts services
+        praisonai dashboard --unified --no-auto-start # Unified page only
+        praisonai dashboard --unified --aiui          # Unified, aiui interface
     """
     if ctx.invoked_subcommand is not None:
         return
-    
+
+    if not isinstance(config, str):  # direct calls pass Typer's OptionInfo default
+        config = None
+    unified_requested = unified_mode or aiui or auto_start is not None
+    if config and unified_requested:
+        typer.echo("Error: --config opens the team chat; it can't be combined with --unified.", err=True)
+        raise typer.Exit(1)
+    if not unified_requested:
+        # The dashboard itself lives in praisonai_bot.cli.commands.claw.
+        from praisonai_bot.cli.commands.claw import claw as _claw
+
+        _claw(ctx, port=port or 8082, host=host, app_file=app_file, reload=reload, config=config)
+        return
+    port = port or 3000
+    auto_start = True if auto_start is None else auto_start
+
     from rich.console import Console
     console = Console()
+    try:  # shared bind rule: refuse before starting any service
+        _guard(None, host)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
     
     # Auto-start services if enabled (before aiui mode)
     if auto_start:
@@ -615,7 +671,7 @@ def unified(
         import uvicorn
     except ImportError as exc:
         console.print(f"[red]Error: Missing optional dependencies for unified dashboard.[/red]")
-        console.print(f"[yellow]Install with: pip install 'praisonai[api]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         console.print(f"[dim]Error details: {exc}[/dim]")
         raise typer.Abort()
     
@@ -745,7 +801,7 @@ def unified(
     
     try:
         uvicorn.run(
-            fastapi_app,
+            _guard(fastapi_app, host),
             host=host,
             port=port,
             log_level="info"

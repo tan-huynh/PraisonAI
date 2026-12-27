@@ -11,16 +11,19 @@ Provides security features for recipes:
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from praisonai._errors import _WrapperError
 
 
-class SecurityError(Exception):
+class SecurityError(_WrapperError):
     """Base exception for security operations."""
     pass
 
@@ -69,7 +72,8 @@ def generate_sbom(
     manifest = {}
     if template_path.exists():
         import yaml
-        with open(template_path) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(template_path) as f:
             manifest = yaml.safe_load(f) or {}
     
     # Get recipe info
@@ -201,57 +205,49 @@ def _generate_spdx(
 
 
 def _get_python_deps(recipe_path: Path) -> List[Dict[str, str]]:
-    """Get Python dependencies from lockfile."""
-    deps = []
-    lock_dir = recipe_path / "lock"
-    
-    # Try uv.lock
-    uv_lock = lock_dir / "uv.lock"
-    if uv_lock.exists():
-        deps.extend(_parse_uv_lock(uv_lock))
-        return deps
-    
-    # Try requirements.lock
-    req_lock = lock_dir / "requirements.lock"
-    if req_lock.exists():
-        deps.extend(_parse_requirements_lock(req_lock))
-        return deps
-    
-    # Try poetry.lock
-    poetry_lock = lock_dir / "poetry.lock"
-    if poetry_lock.exists():
-        deps.extend(_parse_poetry_lock(poetry_lock))
-        return deps
-    
-    # Fallback: try requirements.txt in recipe root
-    req_txt = recipe_path / "requirements.txt"
-    if req_txt.exists():
-        deps.extend(_parse_requirements_lock(req_txt))
-    
-    return deps
+    """Get Python dependencies from the lockfile found by ``_find_lockfile``.
+
+    Uses the same lookup as the audit report (``lock/`` then recipe root), so
+    the lockfile that is reported is also the one that is parsed.
+    """
+    lockfile = _find_lockfile(recipe_path)
+    if lockfile is None:
+        # Fallback: requirements.txt in recipe root
+        req_txt = recipe_path / "requirements.txt"
+        return _parse_requirements_lock(req_txt) if req_txt.exists() else []
+    if lockfile.name == "uv.lock":
+        return _parse_uv_lock(lockfile)
+    if lockfile.name == "poetry.lock":
+        return _parse_poetry_lock(lockfile)
+    return _parse_requirements_lock(lockfile)
 
 
-def _parse_uv_lock(path: Path) -> List[Dict[str, str]]:
-    """Parse uv.lock file."""
-    deps = []
+def _parse_toml_lock(path: Path) -> List[Dict[str, str]]:
+    """Parse a TOML lockfile (uv.lock / poetry.lock).
+
+    Raises :class:`LockfileError` when the file cannot be read or parsed, so a
+    malformed lockfile is never mistaken for one with no dependencies.
+    """
     try:
         import tomllib
     except ImportError:
         import tomli as tomllib
-    
+
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
-        
-        for pkg in data.get("package", []):
-            deps.append({
-                "name": pkg.get("name", ""),
-                "version": pkg.get("version", ""),
-            })
-    except Exception:
-        pass
-    
-    return deps
+    except (OSError, ValueError) as exc:  # TOMLDecodeError subclasses ValueError
+        raise LockfileError(f"Could not parse lockfile {path}: {exc}") from exc
+
+    packages = data.get("package", [])
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        raise LockfileError(f"Malformed lockfile {path}: 'package' must be a list of tables")
+    return [{"name": p.get("name", ""), "version": p.get("version", "")} for p in packages]
+
+
+def _parse_uv_lock(path: Path) -> List[Dict[str, str]]:
+    """Parse uv.lock file. Raises LockfileError on bad content."""
+    return _parse_toml_lock(path)
 
 
 def _parse_requirements_lock(path: Path) -> List[Dict[str, str]]:
@@ -276,26 +272,8 @@ def _parse_requirements_lock(path: Path) -> List[Dict[str, str]]:
 
 
 def _parse_poetry_lock(path: Path) -> List[Dict[str, str]]:
-    """Parse poetry.lock file."""
-    deps = []
-    try:
-        import tomllib
-    except ImportError:
-        import tomli as tomllib
-    
-    try:
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-        
-        for pkg in data.get("package", []):
-            deps.append({
-                "name": pkg.get("name", ""),
-                "version": pkg.get("version", ""),
-            })
-    except Exception:
-        pass
-    
-    return deps
+    """Parse poetry.lock file. Raises LockfileError on bad content."""
+    return _parse_toml_lock(path)
 
 
 # ============================================================================
@@ -473,16 +451,24 @@ def audit_dependencies(
     else:
         report["warnings"].append("No lockfile found - dependencies may not be reproducible")
     
-    # Get dependencies
-    deps = _get_python_deps(recipe_path)
+    # Get dependencies. Fail CLOSED: a lockfile that exists but cannot be
+    # parsed must not be reported as a clean (empty) dependency set.
+    try:
+        deps = _get_python_deps(recipe_path)
+    except LockfileError as exc:
+        report["passed"] = False
+        report["warnings"].append(f"Vulnerability scan failed: {exc}")
+        return report
     report["dependencies"] = deps
     
     # Check for vulnerabilities using pip-audit if available
     if check_vulnerabilities and deps:
-        vulns = _check_vulnerabilities(deps)
+        vulns, scan_error = _check_vulnerabilities(deps)
         report["vulnerabilities"] = vulns
         if vulns:
             report["passed"] = False
+        if scan_error:
+            report["warnings"].append(f"Vulnerability scan incomplete: {scan_error}")
     
     # Check for outdated dependencies
     outdated = _check_outdated(deps)
@@ -515,32 +501,59 @@ def _find_lockfile(recipe_path: Path) -> Optional[Path]:
     return None
 
 
-def _check_vulnerabilities(deps: List[Dict[str, str]]) -> List[Dict[str, Any]]:
-    """Check dependencies for known vulnerabilities."""
-    vulns = []
-    
-    # Try using pip-audit
+def _check_vulnerabilities(
+    deps: List[Dict[str, str]],
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Check the given dependencies for known vulnerabilities with pip-audit.
+
+    Returns ``(vulns, error)``. ``error`` is set when the scan could not run,
+    so callers never mistake a skipped scan for a clean one.
+    """
+    pinned = [f"{d['name']}=={d['version']}" for d in deps if d.get("name") and d.get("version")]
+    if not pinned:
+        return [], "no pinned dependencies to scan"
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write("\n".join(pinned) + "\n")
+        req_path = f.name
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip_audit", "--format", "json"],
+            [sys.executable, "-m", "pip_audit", "--format", "json",
+             "--no-deps", "--disable-pip", "--requirement", req_path],
             capture_output=True,
             text=True,
             timeout=60,
         )
-        if result.returncode == 0:
-            audit_data = json.loads(result.stdout)
-            for vuln in audit_data.get("vulnerabilities", []):
-                vulns.append({
-                    "package": vuln.get("name"),
-                    "version": vuln.get("version"),
-                    "vulnerability_id": vuln.get("id"),
-                    "description": vuln.get("description"),
-                    "fix_versions": vuln.get("fix_versions", []),
-                })
-    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
-        pass
-    
-    return vulns
+    except subprocess.TimeoutExpired:
+        return [], "pip-audit timed out after 60s"
+    except FileNotFoundError:
+        return [], "Python interpreter not found"
+    finally:
+        os.unlink(req_path)
+
+    # pip-audit exits 1 when vulnerabilities are found, so parse stdout first
+    try:
+        audit_data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        if "No module named" in result.stderr:
+            return [], "pip-audit is not installed (pip install pip-audit)"
+        return [], f"pip-audit failed (exit {result.returncode}): {result.stderr.strip()[:200]}"
+
+    vulns = []
+    skipped = []
+    for dep in audit_data.get("dependencies", []):
+        if dep.get("skip_reason"):
+            skipped.append(f"{dep.get('name')}: {dep['skip_reason']}")
+        for vuln in dep.get("vulns", []):
+            vulns.append({
+                "package": dep.get("name"),
+                "version": dep.get("version"),
+                "vulnerability_id": vuln.get("id"),
+                "description": vuln.get("description"),
+                "fix_versions": vuln.get("fix_versions", []),
+            })
+    # Packages pip-audit could not check (e.g. private/not on PyPI) are not clean.
+    return vulns, ("skipped " + "; ".join(skipped)) if skipped else None
 
 
 def _check_outdated(deps: List[Dict[str, str]]) -> List[Dict[str, str]]:

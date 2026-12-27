@@ -8,17 +8,33 @@ events to bot channel message edits, enabling progressive response delivery.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING
+
+from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
 
 if TYPE_CHECKING:
     from praisonaiagents.streaming.events import StreamEvent
 
 logger = logging.getLogger(__name__)
+
+
+def _fit_prefix(text: str, limit: int, unit: str) -> str:
+    """Longest prefix of *text* within *limit* in *unit*; single O(limit) pass."""
+    if unit != "utf16":
+        return text[:limit]
+    used = 0
+    for i, ch in enumerate(text):
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > limit:
+            return text[:i]
+    return text
 
 
 # Matches <think>...</think> and <reasoning>...</reasoning> spans (case-insensitive,
@@ -192,9 +208,11 @@ def strip_reasoning_tags(text: str) -> str:
     """
     if not text:
         return text
-    cleaned = _REASONING_TAG_RE.sub("", text)
-    cleaned = _REASONING_OPEN_RE.sub("", cleaned)
-    return cleaned
+    try:
+        from praisonaiagents.utils.text_spans import remove_tag_spans
+    except ImportError:  # Compatible with older standalone Core releases.
+        return _REASONING_OPEN_RE.sub("", _REASONING_TAG_RE.sub("", text))
+    return remove_tag_spans(text, r"(?:think|reasoning)\b", drop_unclosed=True)
 
 
 class StreamingMode(Enum):
@@ -203,7 +221,7 @@ class StreamingMode(Enum):
     OFF = "off"           # Current behavior (single final message, chunked)
     DRAFT = "draft"       # Send placeholder, edit in place with growing content
     PROGRESS = "progress" # Show compact status, then replace with final answer
-    AUTO = "auto"         # Stream (DRAFT) where the channel can edit, else OFF
+    AUTO = "auto"         # DRAFT where the channel can edit, else status text, else OFF
 
 
 @dataclass
@@ -231,7 +249,14 @@ class StreamingConfig:
     # Empty/None => today's behaviour (renders "Running <tool>..."). Phrases are
     # the ONLY text surfaced; tool args/commands/URLs are never interpolated.
     activity_phrases: Optional[Dict[str, str]] = None
-    
+    show_todos: bool = False  # Show tasks added during this turn.
+    # DRAFT mode: hold the first post until this many answer characters exist,
+    # so fast turns send one final message and no empty "thinking" notification.
+    stream_min_initial_chars: int = 0
+    # Keep a posted preview visible at least this long before the final edit.
+    stream_min_preview_dwell_ms: int = 0
+    show_tool_progress: bool = True  # Render tool activity in progress mode.
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
         """Create config from dictionary (e.g., from YAML)."""
@@ -270,6 +295,10 @@ class StreamingConfig:
             max_interval=data.get("max_interval", 30.0),
             strip_reasoning_tags=data.get("strip_reasoning_tags", True),
             activity_phrases=activity_phrases,
+            show_todos=data.get("show_todos") is True,
+            stream_min_initial_chars=max(0, int(data.get("stream_min_initial_chars") or 0)),
+            stream_min_preview_dwell_ms=max(0, int(data.get("stream_min_preview_dwell_ms") or 0)),
+            show_tool_progress=data.get("show_tool_progress", True) is True,
         )
 
 
@@ -290,6 +319,47 @@ def build_streaming_config(config: Any) -> Optional["StreamingConfig"]:
         min_interval=interval_ms / 1000.0,
         min_delta=50,
     )
+
+
+def channel_streaming_defaults(
+    platform: str,
+    streaming: Any,
+    *,
+    display: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve the streaming defaults for a declared display tier."""
+    options = {} if streaming is None else streaming
+    if not isinstance(options, dict) or (display is None and "mode" in options):
+        return None
+
+    from ._registry import get_platform_descriptor
+
+    tier = getattr(get_platform_descriptor(platform), "display_tier", None)
+    if not isinstance(tier, str) or not tier:
+        return None
+
+    from praisonaiagents.bots.config import resolve_display_policy
+
+    # Older supported core versions only accept platform and config.
+    if "registered_tier" not in inspect.signature(resolve_display_policy).parameters:
+        return None
+
+    policy = resolve_display_policy(platform, display, registered_tier=tier)
+    return {"mode": policy.streaming, **options, "show_tool_progress": policy.tool_progress == "inline"}
+
+
+def configure_channel_streaming(
+    adapter: Any, platform: str, streaming: Any, bot_config: Any,
+) -> None:
+    """Apply explicit streaming options or the registered channel's default."""
+    if streaming is None and getattr(bot_config, "streaming", False):
+        return  # The adapter already received the legacy BotConfig streaming flag.
+
+    streaming = channel_streaming_defaults(platform, streaming) or streaming
+    if isinstance(streaming, dict):
+        streaming = StreamingConfig.from_dict(streaming)
+    if streaming is not None:
+        adapter.configure_streaming(streaming)
 
 
 class BotAdapter(Protocol):
@@ -343,9 +413,15 @@ class DraftStreamer:
         config: StreamingConfig,
         rate_limiter: Optional[Any] = None,
         platform: str = "",
+        *,
+        send_message: Optional[Callable[[str, str], Awaitable[Any]]] = None,
+        send_follow_on: Optional[Callable[[str, str], Awaitable[Any]]] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
+        self._send_override = send_message
+        # Sends the chunks after the first one of a long answer.
+        self._follow_on_override = send_follow_on
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
@@ -353,6 +429,9 @@ class DraftStreamer:
         # State
         self._message_id: Optional[str] = None
         self._content_buffer = ""
+        self._todo_labels: dict[int, str] = {}
+        self._todo_lines: list[str] = []
+        self._todo_dirty = False
         self._last_edit_time = 0.0
         self._last_content_length = 0
         self._current_tool: Optional[str] = None
@@ -365,7 +444,9 @@ class DraftStreamer:
         self._is_finalized = False
         self._update_task: Optional[asyncio.Task] = None
         self._pending_update = False
-        
+        self._deferred = False  # First post held back by stream_min_initial_chars
+        self._preview_shown_at = 0.0
+
         # Flood-control state for progressive edits
         self._fail_streak = 0
         self._progressive = True  # When False, fall back to a single final send
@@ -375,7 +456,10 @@ class DraftStreamer:
         self._can_edit = caps.get('live_edit', True)  # Assume true for backward compat
         self._text_limit = caps.get('text_limit', 0) or 0  # 0 = unlimited
         self._edit_rate_limit = caps.get('edit_rate_limit', 0) or 0
-        
+        # Telegram measures its cap in UTF-16 units; default to codepoints.
+        unit = getattr(getattr(adapter, 'platform_capabilities', None), 'length_unit', None)
+        self._length_unit = unit if unit in ("codepoints", "utf16") else "codepoints"
+
         # Per-stream runtime interval. Adaptive backoff mutates this, NOT the
         # shared config, so a flood in one stream never leaks into others.
         self._current_min_interval = self._config.min_interval
@@ -384,6 +468,24 @@ class DraftStreamer:
         if self._edit_rate_limit > 0:
             self._current_min_interval = max(self._current_min_interval, self._edit_rate_limit)
         
+        # Edit-less channels that declare ``supports_status_text`` (and back it
+        # with ``set_status_text``) get the curated activity line as a textual
+        # status instead of silence: degrade edit -> status-text -> off.
+        pcaps = getattr(adapter, 'platform_capabilities', None)
+        self._status_text_only = bool(
+            not self._can_edit
+            and self._config.mode in (StreamingMode.AUTO, StreamingMode.PROGRESS)
+            and getattr(pcaps, 'supports_status_text', False) is True
+            and callable(getattr(adapter, 'set_status_text', None))
+        )
+        self._last_status_text: Optional[str] = None
+        if self._status_text_only:
+            logger.info(
+                "Channel %s can't edit; routing streaming mode '%s' to status text",
+                channel_id, self._config.mode.value,
+            )
+            self._config = replace(self._config, mode=StreamingMode.PROGRESS)
+
         # Resolve AUTO to a concrete mode: stream where the channel can edit,
         # otherwise fall back to OFF. This makes "stream where supported" an
         # explicit, opt-in choice instead of every platform silently sitting on
@@ -402,7 +504,11 @@ class DraftStreamer:
 
         # Override config if channel doesn't support editing. Logged (not
         # silent) so operators can see why a channel isn't streaming.
-        if not self._can_edit and self._config.mode != StreamingMode.OFF:
+        if (
+            not self._can_edit
+            and not self._status_text_only
+            and self._config.mode != StreamingMode.OFF
+        ):
             logger.warning(
                 "Channel %s doesn't support live editing; degrading streaming "
                 "mode '%s' to 'off'",
@@ -419,18 +525,44 @@ class DraftStreamer:
         """Start streaming by sending initial placeholder message.
         
         Returns:
-            Message ID of the placeholder message
+            Message ID of the placeholder message ("" when there is no
+            placeholder: status-text mode or a deferred first post)
         """
         if self._config.mode == StreamingMode.OFF:
             raise ValueError("Cannot start streaming when mode is OFF")
         
+        if self._status_text_only:
+            # No placeholder message: the status line is the only live surface.
+            self._message_id = ""
+            self._last_edit_time = time.monotonic()
+            try:
+                await self._push_status_text(self._config.placeholder_text)
+            except Exception as e:  # noqa: BLE001 - status is advisory; never break the turn
+                self._handle_edit_failure(e)
+            return self._message_id
+
+        if self._config.mode == StreamingMode.DRAFT and self._config.stream_min_initial_chars > 0:
+            # Defer the first post until there is something to read.
+            self._deferred = True
+            self._message_id = ""
+            return self._message_id
+
+        await self._post_initial(self._config.placeholder_text)
+        logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
+        return self._message_id
+
+    async def _post_initial(self, content: str, *, buffer_length: int = 0) -> None:
+        """Send the first live message and record its id."""
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
-        
-        # Send placeholder
-        placeholder = self._config.placeholder_text
-        message_info = await self._adapter.send_message(self._channel_id, placeholder)
-        
+        from ._resilience import _sending_preview
+
+        token = _sending_preview.set(True)
+        try:
+            message_info = await self._send_message(content)
+        finally:
+            _sending_preview.reset(token)
+
         # Extract message ID - adapt to different bot adapter formats
         if hasattr(message_info, 'message_id'):
             self._message_id = message_info.message_id
@@ -441,16 +573,69 @@ class DraftStreamer:
         else:
             # Fallback - try to extract from string representation
             self._message_id = str(message_info)
-        
-        self._last_edit_time = time.monotonic()
-        logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
-        return self._message_id
-    
+
+        self._deferred = False
+        self._last_edit_time = self._preview_shown_at = time.monotonic()
+        self._last_content_length = buffer_length
+
+    async def _post_deferred(self) -> None:
+        """Background first post once the deferred threshold is reached."""
+        try:
+            content, rendered_todos = self._render_content(), self._todo_lines
+            if content is not None:
+                await self._post_initial(content, buffer_length=len(self._content_buffer))
+                self._todo_dirty = self._todo_lines != rendered_todos
+        except Exception as e:  # noqa: BLE001 - finalize still delivers via fresh send
+            self._handle_edit_failure(e)
+        finally:
+            self._pending_update = False
+
+    async def _stop_update_task(self) -> None:
+        """Stop background updates; let an in-flight first post land so it is not orphaned."""
+        task = self._update_task
+        if not task or task.done():
+            return
+        if self._deferred:
+            await asyncio.gather(task, return_exceptions=True)
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _send_message(self, content: str, *, follow_on: bool = False) -> Any:
+        override = (follow_on and self._follow_on_override) or self._send_override
+        return await (override or self._adapter.send_message)(self._channel_id, content)
+
+    async def _push_status_text(self, text: str) -> None:
+        """Push a textual status line; skips unchanged lines (no API cost).
+
+        Rate-limited like edits. Raises on adapter failure so callers apply the
+        shared flood-control backoff (``_handle_edit_failure``).
+        """
+        text = redact_outbound_text(text, self._adapter)
+        if text == self._last_status_text:
+            return
+        if self._rate_limiter:
+            await self._rate_limiter.acquire(self._channel_id)
+        await self._adapter.set_status_text(self._channel_id, text)
+        self._last_status_text = text
+
+    @property
+    def _active(self) -> bool:
+        """Whether a live surface (placeholder or status line) is in use."""
+        return self._message_id is not None and (
+            bool(self._message_id) or self._status_text_only or self._deferred
+        )
+
     @property
     def _feed_style(self) -> bool:
         """Whether the multi-line rolling progress feed is enabled."""
         return (
-            self._config.mode == StreamingMode.PROGRESS
+            not self._status_text_only
+            and self._config.mode == StreamingMode.PROGRESS
+            and self._config.show_tool_progress
             and self._config.progress_style == "feed"
         )
 
@@ -468,29 +653,57 @@ class DraftStreamer:
 
     async def on_event(self, event: "StreamEvent") -> None:
         """Stream event callback to handle progressive updates."""
-        if self._is_finalized or not self._message_id:
+        if self._is_finalized or not self._active:
             return
         
         # Import here to avoid circular imports
         from praisonaiagents.streaming.events import StreamEventType
         
-        if event.type == StreamEventType.DELTA_TEXT and event.content:
+        # Reasoning deltas are not answer text: never post them to the chat.
+        if event.type == StreamEventType.DELTA_TEXT and getattr(event, "is_reasoning", False):
+            return
+
+        if event.type == StreamEventType.TODO_UPDATED:
+            if not self._config.show_todos or self._config.activity_phrases:
+                return
+            tool_name = (event.tool_call or {}).get("name")
+            metadata = event.metadata or {}
+            todos = metadata.get("todos", [])
+            if tool_name not in ("todo_add", "todo_update") or not isinstance(todos, list):
+                return
+            if tool_name == "todo_add" and todos and isinstance(todos[-1], dict):
+                # TodoTools appends its new row under the store lock before emitting.
+                todo_id, task = todos[-1].get("id"), todos[-1].get("task")
+                if type(todo_id) is int and isinstance(task, str) and task:
+                    self._todo_labels[todo_id] = task
+            elif tool_name == "todo_update":
+                # Only the explicit rename belongs to this tool call; snapshot labels are shared.
+                update = metadata.get("task_update")
+                if isinstance(update, dict):
+                    todo_id, task = update.get("id"), update.get("task")
+                    if (
+                        type(todo_id) is int and todo_id in self._todo_labels
+                        and isinstance(task, str) and task
+                    ):
+                        self._todo_labels[todo_id] = task
+            icons = {"in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
+            lines = [
+                f"{icons.get(str(todo.get('status')), '◻️')} {self._todo_labels[todo['id']]}"
+                for todo in todos
+                if isinstance(todo, dict) and type(todo.get("id")) is int and todo["id"] in self._todo_labels
+            ]
+            if lines != self._todo_lines:
+                self._todo_lines = lines
+                self._todo_dirty = True
+                await self._schedule_update()
+
+        elif event.type == StreamEventType.DELTA_TEXT and event.content:
             self._content_buffer += event.content
             await self._schedule_update()
             
-        elif event.type == StreamEventType.DELTA_TOOL_CALL and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                # Update current tool for progress display
-                self._current_tool = tool_name
-                if self._feed_style:
-                    self._fold_progress_event(event)
-                await self._schedule_update()
-            
-        elif event.type == StreamEventType.TOOL_CALL_START and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                self._current_tool = tool_name
+        elif event.type in (StreamEventType.DELTA_TOOL_CALL, StreamEventType.TOOL_CALL_START) and event.tool_call:
+            if self._config.mode == StreamingMode.PROGRESS and self._config.show_tool_progress:
+                self._current_tool = event.tool_call.get("name", "unknown_tool")
                 if self._feed_style:
                     self._fold_progress_event(event)
                 await self._schedule_update()
@@ -514,20 +727,35 @@ class DraftStreamer:
     
     async def _schedule_update(self) -> None:
         """Schedule a throttled update if conditions are met."""
-        if not self._progressive:
-            return  # Progressive edits disabled after repeated flood failures
+        if (
+            self._is_finalized
+            or not self._active
+            or not self._progressive
+            or self._config.mode == StreamingMode.OFF
+        ):
+            return
         if self._pending_update:
             return  # Update already scheduled
-            
+
         now = time.monotonic()
         elapsed = now - self._last_edit_time
+        if self._deferred:
+            text = self._content_buffer
+            if self._config.strip_reasoning_tags:
+                text = strip_reasoning_tags(text)
+            if elapsed >= self._current_min_interval and (
+                len(text.strip()) >= self._config.stream_min_initial_chars or self._todo_dirty
+            ):
+                self._pending_update = True
+                self._update_task = asyncio.create_task(self._post_deferred())
+            return
         content_delta = len(self._content_buffer) - self._last_content_length
         
         # Check if we should update based on time and content thresholds
         should_update = (
             elapsed >= self._current_min_interval and
             content_delta >= self._config.min_delta
-        ) or (
+        ) or self._todo_dirty or (
             # Bypass throttling for progress mode only when the display actually
             # advanced: a new tool label (line style) or an unrendered feed change
             # (feed style). Without the dirty gate, every later text token would
@@ -553,10 +781,8 @@ class DraftStreamer:
                 await asyncio.sleep(delay)
             await self._perform_update()
             self._pending_update = False
-        
-        # Cancel existing update task if any
-        if self._update_task and not self._update_task.done():
-            self._update_task.cancel()
+            if self._todo_dirty:
+                await self._schedule_update()
         
         # Schedule new update task
         self._update_task = asyncio.create_task(_delayed_update())
@@ -607,6 +833,8 @@ class DraftStreamer:
                     content = self._config.placeholder_text
             elif self._current_tool:
                 content = self._activity_line(self._current_tool)
+            elif self._status_text_only:
+                content = self._config.placeholder_text
             elif buffer:
                 content = buffer
             else:
@@ -619,34 +847,47 @@ class DraftStreamer:
         # limit so a mask cannot be split across the truncation boundary. Passes
         # the adapter so an injected redactor / opt-out governs this seam too.
         content = redact_outbound_text(content, self._adapter)
-        
+        if self._todo_lines:
+            todos = redact_outbound_text("\n".join(self._todo_lines), self._adapter)
+            if self._text_limit > 0:
+                # Keep most of the message budget available for the answer.
+                todos = _fit_prefix(todos, max(0, self._text_limit // 2 - 2), self._length_unit)
+            if todos:
+                content = f"{todos}\n\n{content}"
+
         # Apply text limit if configured
-        if self._text_limit > 0 and len(content) > self._text_limit:
-            content = content[:self._text_limit - 3] + "..."
+        if self._text_limit > 0 and _calculate_length(content, self._length_unit) > self._text_limit:
+            content = _fit_prefix(content, max(1, self._text_limit - 3), self._length_unit) + "..."
         
         return content
     
     async def _perform_update(self) -> None:
         """Perform the actual message edit with flood-control handling."""
-        if not self._message_id or self._is_finalized or not self._progressive:
+        if not self._active or self._is_finalized or not self._progressive:
             return
         
         content = self._render_content()
         if content is None:
             return
-        
+        rendered_todos = self._todo_lines
+        rendered_length = len(self._content_buffer)
+
         try:
-            # Apply rate limiting
-            if self._rate_limiter:
-                await self._rate_limiter.acquire(self._channel_id)
-            
-            # Perform edit
-            await self._adapter.edit_message(self._channel_id, self._message_id, content)
+            if self._status_text_only:
+                # Same rate limiting and flood backoff as edits.
+                await self._push_status_text(content)
+            else:
+                # Apply rate limiting
+                if self._rate_limiter:
+                    await self._rate_limiter.acquire(self._channel_id)
+
+                # Perform edit
+                await self._adapter.edit_message(self._channel_id, self._message_id, content)
             
             # Success - reset failure streak and update state
             self._fail_streak = 0
-            self._last_edit_time = time.monotonic()
-            self._last_content_length = len(self._content_buffer)
+            self._last_edit_time = self._preview_shown_at = time.monotonic()
+            self._last_content_length = rendered_length
             self._progress_dirty = False
             
             logger.debug(
@@ -656,6 +897,8 @@ class DraftStreamer:
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
             self._handle_edit_failure(e)
+        finally:
+            self._todo_dirty = self._todo_lines != rendered_todos
     
     def _handle_edit_failure(self, err: Exception) -> None:
         """Adaptively back off on recoverable edit failures.
@@ -690,21 +933,30 @@ class DraftStreamer:
         else:
             logger.warning("DraftStreamer update failed (non-recoverable): %s", err)
     
-    async def finalize(self, final_content: str) -> None:
-        """Finalize with the complete response content."""
-        if self._is_finalized or not self._message_id:
+    async def abort(self) -> None:
+        """Stop pending updates and clear the draft without sending an answer."""
+        if self._is_finalized:
             return
+        self._is_finalized = True
+        await self._stop_update_task()
+        try:
+            if self._status_text_only and self._last_status_text:
+                await self._adapter.set_status_text(self._channel_id, "")
+            elif self._message_id and not self._status_text_only:
+                await self._adapter.delete_message(self._channel_id, self._message_id)
+        except Exception as exc:
+            logger.debug("DraftStreamer cleanup failed: %s", exc)
+
+    async def finalize(self, final_content: str) -> bool:
+        """Finalize the draft and report whether all answer chunks were delivered."""
+        if self._is_finalized or not self._active:
+            return False
         
         self._is_finalized = True
         
         # Cancel any pending updates
-        if self._update_task and not self._update_task.done():
-            self._update_task.cancel()
-            try:
-                await self._update_task
-            except asyncio.CancelledError:
-                pass
-        
+        await self._stop_update_task()
+
         # Strip reasoning tags from the final answer too
         if final_content and self._config.strip_reasoning_tags:
             final_content = strip_reasoning_tags(final_content)
@@ -715,43 +967,84 @@ class DraftStreamer:
         # still gets the safe-by-default guarantee. The adapter carries any
         # injected redactor / opt-out so one policy governs every outbound seam.
         final_content = redact_outbound_text(final_content, self._adapter)
-        
+
+        # Over-cap answers cannot be delivered as one edit/send (both fail with
+        # "message too long" and the reply is lost). Edit the placeholder with
+        # the first chunk and send the rest as follow-ons (Issue #6078).
+        chunks = [final_content]
+        if self._text_limit > 0 and _calculate_length(final_content, self._length_unit) > self._text_limit:
+            chunks = enforce_hard_cap(
+                chunk_message(final_content, self._text_limit, length_unit=self._length_unit),
+                self._text_limit, length_unit=self._length_unit,
+            )
+
+        # Keep a posted preview readable for the configured dwell before replacing it.
+        dwell = self._config.stream_min_preview_dwell_ms / 1000.0
+        if dwell > 0 and self._message_id and not self._status_text_only:
+            remaining = dwell - (time.monotonic() - self._preview_shown_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
-        
+
         # Primary delivery: when progressive edits are still healthy, edit the
         # existing placeholder in place. When they were disabled by flooding, a
         # fresh edit is likely to fail too, so try the placeholder edit first
         # (to avoid leaving a stale "🤔 Thinking..." draft) and fall back to a
         # new send below.
         delivered = False
-        try:
-            await self._adapter.edit_message(self._channel_id, self._message_id, final_content)
-            delivered = True
-        except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
-            logger.warning("DraftStreamer final edit failed: %s", e)
-        
+        # Status-text mode and a never-posted deferred draft have nothing to edit.
+        if self._message_id and not self._status_text_only:
+            try:
+                await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
+                delivered = True
+            except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
+                logger.warning("DraftStreamer final edit failed: %s", e)
+
         # Fallback: if the edit failed (or progressive editing was disabled by
         # flooding), deliver the full answer as a fresh send so the user ALWAYS
         # receives the completed answer regardless of the progressive path taken.
         if not delivered:
             try:
-                await self._adapter.send_message(self._channel_id, final_content)
+                await self._send_message(chunks[0])
                 delivered = True
             except Exception as send_exc:  # noqa: BLE001 - last-resort delivery fallback
                 logger.warning(
                     "DraftStreamer final send fallback also failed: %s", send_exc
                 )
-        
+
+        # Follow-on chunks: adapters' send_message already retries and parks
+        # exhausted sends in the DLQ, so do NOT wrap it again (a second retry
+        # layer would re-send a chunk that is already parked -> duplicates).
+        for chunk in chunks[1:]:
+            if self._rate_limiter:
+                await self._rate_limiter.acquire(self._channel_id)
+            try:
+                await self._send_message(chunk, follow_on=True)
+            except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
+                delivered = False
+                logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
+
+        # Clear the status line so a finished turn no longer looks busy. Runs
+        # after delivery so it can never delay or block the answer.
+        if self._status_text_only and self._last_status_text:
+            try:
+                await self._adapter.set_status_text(self._channel_id, "")
+                self._last_status_text = ""
+            except Exception as e:  # noqa: BLE001 - status is advisory
+                logger.debug("DraftStreamer status clear failed: %s", e)
+
         logger.debug(
             "DraftStreamer finalized message %s, final_length=%d, progressive=%s, delivered=%s",
             self._message_id, len(final_content), self._progressive, delivered
         )
+        return delivered
     
     @property
     def is_streaming(self) -> bool:
         """Check if streaming is active."""
-        return bool(self._message_id and not self._is_finalized)
+        return bool(self._active and not self._is_finalized)
     
     @property
     def has_content(self) -> bool:

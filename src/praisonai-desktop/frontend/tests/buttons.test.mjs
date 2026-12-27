@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -30,19 +31,24 @@ const SRV = createServer((req, res) => {
 await new Promise(r => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
-function makeFetch(calls) {
+function makeFetch(calls, { root = '/project' } = {}) {
   return async (url, opts = {}) => {
     calls.push(`${opts.method || 'GET'} ${String(url).replace(`http://127.0.0.1:${PORT}`, '')}`);
     const u = String(url);
     const body =
-      u.includes('/settings') ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+      u.includes('/settings') ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
                                   approval_mode: 'ask', approval_timeout: 300 }
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [
           { role: 'user', content: 'hi' }, { role: 'assistant', content: '**hello**' }] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
+      : u.includes('/workspace/list') ? { ok: true, path: '', entries: [
+          { name: 'README.md', path: 'README.md', dir: false }] }
+      : u.includes('/workspace/preview') ? { ok: true, text: '<b>example</b>' }
+      : u.includes('/workspace') ? { ok: true, root: opts.method === 'POST' ? '/project' : root }
       : u.includes('/logs')   ? { lines: ['12:00:00  turn start'] }
       : u.includes('/search') ? { hits: [{ id: 'c1', title: 'Hi', snippet: 'hi' }] }
       : u.includes('/mcp')    ? { servers: [{ name: 'fs', command: 'npx x', enabled: false }] }
@@ -53,13 +59,14 @@ function makeFetch(calls) {
   };
 }
 
-async function boot() {
+async function boot({ root, terminal = async () => null } = {}) {
   const calls = [];
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously', resources: 'usable', url: ORIGIN + '/',
     beforeParse(w) {
-      w.__TAURI__ = { core: { invoke: async () => ({ state: 'ready', port: PORT, python: '/py' }) } };
-      w.fetch = makeFetch(calls);
+      w.__TAURI__ = { core: { invoke: async (cmd, args) => cmd === 'open_workspace_terminal'
+        ? terminal(args) : { state: 'ready', port: PORT, python: '/py' } } };
+      w.fetch = makeFetch(calls, { root });
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       w.navigator.clipboard = { writeText: async () => {} };
       w.confirm = () => true;
@@ -73,16 +80,12 @@ async function boot() {
     },
   });
   const { window } = dom;
-  // wait for the module script's top-level await (engine_status) to settle
-  for (let i = 0; i < 60 && !window.document.getElementById('p')?.disabled === false; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   return { window, doc: window.document, calls };
 }
 
 const click = (el) => el.dispatchEvent(new el.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const settle = () => new Promise((r) => setTimeout(r, 120));
+const settle = quiet;
 
 test('the composer enables once the engine reports ready', async () => {
   const { doc } = await boot();
@@ -108,6 +111,64 @@ test('Sidebar toggle hides and restores the sidebar', async () => {
   assert.notEqual(side.classList.contains('hidden'), before, 'toggle did nothing');
   click(doc.getElementById('toggle'));
   assert.equal(side.classList.contains('hidden'), before, 'toggle not reversible');
+});
+
+test('workspace previews a file as text and inserts the selected preview', async (t) => {
+  const { doc, window, calls } = await boot();
+  t.after(() => window.close());
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  const file = doc.querySelector('#wsTree [role="treeitem"]');
+  assert.equal(file.textContent.trim(), 'README.md');
+  click(file);
+  await settle();
+  const preview = doc.getElementById('wsPreview');
+  assert.equal(preview.textContent, '<b>example</b>');
+  assert.equal(preview.children.length, 0);
+  window.getSelection().selectAllChildren(preview);
+  click(doc.getElementById('wsInsert'));
+  assert.ok(doc.getElementById('p').value.includes('<b>example</b>'));
+  assert.ok(calls.includes('GET /workspace/preview?path=README.md'));
+});
+
+test('the terminal button waits for a folder, then asks the shell for a terminal', async (t) => {
+  const opened = [];
+  const { doc, window } = await boot({ root: '', terminal: async (args) => { opened.push(args); } });
+  t.after(() => window.close());
+  const button = doc.getElementById('wsTerminal');
+  assert.equal(button.textContent, 'Open terminal here');
+  assert.equal(button.disabled, true, 'enabled before the pane was opened');
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  assert.equal(button.disabled, true, 'enabled without a folder');
+  button.click();
+  await settle();
+  assert.equal(opened.length, 0, 'a disabled button opened a terminal');
+
+  click(doc.getElementById('wsOpen'));
+  await settle();
+  doc.querySelector('.confirm-back .txt').value = '/project';
+  click(doc.querySelector('.confirm-back .ok'));
+  await settle();
+  assert.equal(button.disabled, false, 'still disabled with a folder open');
+  assert.equal(opened.length, 0, 'opening a folder must not open a terminal');
+  button.click();
+  await settle();
+  // The page passes no path: the shell reads the folder itself.
+  assert.deepEqual(opened, [undefined]);
+});
+
+test('a terminal that cannot be opened is reported', async (t) => {
+  // A Rust `Err(String)` rejects with a plain string.
+  const { doc, window } = await boot({ terminal: () => Promise.reject('No terminal program was found.') });
+  t.after(() => window.close());
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  const button = doc.getElementById('wsTerminal');
+  assert.equal(button.disabled, false, 'disabled although a folder was open already');
+  button.click();
+  await settle();
+  assert.equal(doc.getElementById('toast').textContent, 'No terminal program was found.');
 });
 
 test('Tools button toggles its own state', async () => {
@@ -262,7 +323,7 @@ async function bootStreaming() {
             read: () => held.then(() => ({ done: true })), cancel: async () => {} }) } };
         }
         return { ok: true, json: async () => ({ chats: [], lines: [], hits: [],
-          model: 'gpt-4o-mini', theme: 'system' }), text: async () => '' };
+          model: 'gpt-6-luna', theme: 'system' }), text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       w.navigator.clipboard = { writeText: async () => {} };
@@ -271,10 +332,7 @@ async function bootStreaming() {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   return { doc: window.document, window, calls, releaseStream };
 }
 
@@ -336,7 +394,7 @@ test('the queue drains when the turn finishes', async () => {
   send(doc, window, 'queued one'); await settle();
   const before = calls.filter((c) => c.includes('/chat')).length;
   releaseStream();
-  await new Promise((r) => setTimeout(r, 400));
+  await quiet();
   assert.ok(calls.filter((c) => c.includes('/chat')).length > before,
     'the queued message never sent after the turn ended');
   assert.equal(doc.querySelectorAll('.qrow').length, 0, 'the queue row was not cleared');
@@ -349,7 +407,7 @@ test('Stop discards the queue rather than silently starting the next turn', asyn
   send(doc, window, 'should not run'); await settle();
   assert.equal(doc.querySelectorAll('.qrow').length, 1);
   click(doc.getElementById('stop'));
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   assert.equal(doc.querySelectorAll('.qrow').length, 0,
     'stopping a turn left the queue armed, so the next prompt runs unasked');
 });
@@ -377,7 +435,7 @@ async function bootWithDelete(deleteOk) {
               { role: 'user', content: 'hi' },
               { role: 'assistant', content: '**hello**' }] }
           : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
-          : { ok: true, model: 'gpt-4o-mini', theme: 'system' };
+          : { ok: true, model: 'gpt-6-luna', theme: 'system' };
         return { ok: true, status: 200, json: async () => body, text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
@@ -387,10 +445,7 @@ async function bootWithDelete(deleteOk) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   // The confirm dialog is a custom overlay, not window.confirm; auto-accept it.
   window.askConfirm = async () => true;
   return { doc: window.document, window, calls };
@@ -422,6 +477,31 @@ test('a successful DELETE clears the open transcript', async () => {
     'a successful delete left the deleted conversation on screen');
 });
 
+// ---- forgetting remembered facts ----------------------------------------
+async function forget(deleteOk) {
+  const booted = await bootWithDelete(deleteOk);
+  const { doc } = booted;
+  click(doc.getElementById('settings'));
+  await settle();
+  click([...doc.querySelectorAll('#setside button')].find((b) => b.textContent.includes('Data')));
+  await settle();
+  click(doc.querySelector('#setting-clear_memory button'));
+  await settle();
+  return booted;
+}
+
+test('Forget what it remembers sends DELETE /memory and says so', async () => {
+  const { doc, calls } = await forget(true);
+  assert.equal(calls.filter((c) => c === 'DELETE /memory').length, 1, `got ${calls}`);
+  assert.match(doc.getElementById('toast').textContent, /Remembered facts deleted/);
+});
+
+test('a refused DELETE /memory is reported, not called done', async () => {
+  const { doc, calls } = await forget(false);
+  assert.ok(calls.includes('DELETE /memory'), `got ${calls}`);
+  assert.match(doc.getElementById('toast').textContent, /That did not run/);
+});
+
 // ---- Clear-all with a partial failure ------------------------------------
 // The open transcript must follow storage, not the batch result: if the active
 // conversation was deleted but another one failed, the transcript must still be
@@ -449,7 +529,7 @@ async function bootWithClear(failIds) {
           : u.includes('/chats')  ? { chats: [
               { id: 'c1', title: 'One', updated: 2, count: 2, project: '' },
               { id: 'c2', title: 'Two', updated: 1, count: 2, project: '' }] }
-          : { ok: true, model: 'gpt-4o-mini', theme: 'system' };
+          : { ok: true, model: 'gpt-6-luna', theme: 'system' };
         return { ok: true, status: 200, json: async () => body, text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
@@ -459,10 +539,7 @@ async function bootWithClear(failIds) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   window.askConfirm = async () => true;
   return { doc: window.document, window, calls };
 }

@@ -8,6 +8,9 @@ import shutil
 import tempfile
 import uuid
 
+import pytest
+
+from praisonaiagents.config.loader import clear_config_cache
 from praisonaiagents.plugins.plugin import (
     Plugin,
     PluginHook,
@@ -18,6 +21,25 @@ from praisonaiagents.plugins.manager import (
     PluginManager,
     get_plugin_manager,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_developer_config(tmp_path, monkeypatch):
+    # A developer's ~/.praisonai/config.toml with [plugins] enabled=[...] is
+    # found by the global lookup and by the upward walk from a cwd under $HOME.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    clear_config_cache()
+    # Plugin auto-enable runs once per process: the first Agent built by any
+    # earlier test may already have applied that config. Start from scratch.
+    import praisonaiagents.plugins as plugins_mod
+    import praisonaiagents.plugins.manager as manager_mod
+    monkeypatch.setattr(plugins_mod, "_auto_enable_attempted", False)
+    monkeypatch.setattr(plugins_mod, "_plugins_enabled", False)
+    monkeypatch.setattr(plugins_mod, "_enabled_plugin_names", None)
+    monkeypatch.setattr(manager_mod, "_default_manager", None)
+    yield
+    clear_config_cache()
 
 
 class TestPluginHook:

@@ -215,7 +215,8 @@ class LSPClient:
             await self._send_request("shutdown", None)
             await self._send_notification("exit", None)
         except Exception:
-            pass
+            logger.debug("LSP shutdown request failed for %s", self.config.command,
+                         exc_info=True)
         
         if self._reader_task:
             self._reader_task.cancel()
@@ -458,17 +459,10 @@ class LSPClient:
         """
         if not self._initialized:
             return []
-        
-        uri = path_to_uri(file_path)
-        
-        result = await self._send_request("textDocument/documentSymbol", {
-            "textDocument": {"uri": uri}
-        })
-        
-        if not result:
-            return []
-        
-        return result if isinstance(result, list) else []
+
+        return await self._request_list("textDocument/documentSymbol", {
+            "textDocument": {"uri": path_to_uri(file_path)}
+        }, raise_errors=True)
     
     async def get_workspace_symbols(self, query: str) -> List[Dict[str, Any]]:
         """
@@ -481,17 +475,7 @@ class LSPClient:
             List of symbol dicts (name, kind, location) as returned by the
             language server, or an empty list when unavailable.
         """
-        if not self._initialized:
-            return []
-        
-        result = await self._send_request("workspace/symbol", {
-            "query": query
-        })
-        
-        if not result:
-            return []
-        
-        return result if isinstance(result, list) else []
+        return await self._request_list("workspace/symbol", {"query": query}, raise_errors=True)
     
     async def get_implementations(
         self,
@@ -560,21 +544,10 @@ class LSPClient:
         if not self._initialized:
             return []
 
-        uri = path_to_uri(file_path)
-
-        try:
-            result = await self._send_request(
-                "textDocument/prepareCallHierarchy", {
-                    "textDocument": {"uri": uri},
-                    "position": {"line": line, "character": character}
-                })
-        except RuntimeError:
-            return []
-
-        if not result:
-            return []
-
-        return result if isinstance(result, list) else []
+        return await self._request_list("textDocument/prepareCallHierarchy", {
+            "textDocument": {"uri": path_to_uri(file_path)},
+            "position": {"line": line, "character": character}
+        })
 
     async def get_incoming_calls(
         self,
@@ -593,20 +566,7 @@ class LSPClient:
             List of ``CallHierarchyIncomingCall`` dicts as returned by the
             server, or an empty list when unavailable.
         """
-        if not self._initialized:
-            return []
-
-        try:
-            result = await self._send_request("callHierarchy/incomingCalls", {
-                "item": item
-            })
-        except RuntimeError:
-            return []
-
-        if not result:
-            return []
-
-        return result if isinstance(result, list) else []
+        return await self._request_list("callHierarchy/incomingCalls", {"item": item})
 
     async def get_outgoing_calls(
         self,
@@ -625,17 +585,18 @@ class LSPClient:
             List of ``CallHierarchyOutgoingCall`` dicts as returned by the
             server, or an empty list when unavailable.
         """
+        return await self._request_list("callHierarchy/outgoingCalls", {"item": item})
+
+    async def _request_list(self, method: str, params: Any, raise_errors: bool = False) -> List[Dict[str, Any]]:
+        """Send a request whose answer is a list. Without one, and on a server error unless *raise_errors*, return []."""
         if not self._initialized:
             return []
 
         try:
-            result = await self._send_request("callHierarchy/outgoingCalls", {
-                "item": item
-            })
+            result = await self._send_request(method, params)
         except RuntimeError:
-            return []
-
-        if not result:
+            if raise_errors:
+                raise
             return []
 
         return result if isinstance(result, list) else []
@@ -718,7 +679,9 @@ class LSPClient:
                     continue
                 
                 # Read content
-                content = await self._process.stdout.read(content_length)
+                # read(n) returns whatever is buffered (<= n); a body larger than one
+                # pipe read would be cut short and desync the stream
+                content = await self._process.stdout.readexactly(content_length)
                 message = json.loads(content.decode())
                 
                 await self._handle_message(message)

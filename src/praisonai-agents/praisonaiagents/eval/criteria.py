@@ -8,9 +8,10 @@ import os
 from praisonaiagents._logging import get_logger
 from typing import Callable, Literal, Optional, Union, TYPE_CHECKING
 
-from .base import BaseEvaluator
+from .base import BaseEvaluator, agent_output
 from .results import CriteriaResult, CriteriaScore
-from .grader import parse_score_reasoning
+from .grader import _normalize_litellm_params, parse_score_reasoning
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -52,7 +53,7 @@ class CriteriaEvaluator(BaseEvaluator):
             scoring_type: "numeric" (1-10 scale) or "binary" (pass/fail)
             threshold: Score threshold for passing (numeric mode only)
             num_iterations: Number of evaluation iterations
-            model: LLM model to use for judging (defaults to gpt-4o-mini)
+            model: LLM model to use for judging (defaults to gpt-6-luna)
             on_fail: Callback function called when evaluation fails
             name: Name for this evaluation
             save_results_path: Path to save results
@@ -67,7 +68,7 @@ class CriteriaEvaluator(BaseEvaluator):
         self.scoring_type = scoring_type
         self.threshold = threshold
         self.num_iterations = num_iterations
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
         self.on_fail = on_fail
     
     def _get_output(self) -> str:
@@ -78,15 +79,7 @@ class CriteriaEvaluator(BaseEvaluator):
         if self.agent is None:
             raise ValueError("Either 'agent' or 'func' must be provided")
         
-        if hasattr(self.agent, 'chat'):
-            return str(self.agent.chat(self.input_text))
-        elif hasattr(self.agent, 'start'):
-            result = self.agent.start(self.input_text)
-            if hasattr(result, 'raw'):
-                return str(result.raw)
-            return str(result)
-        else:
-            raise ValueError("Agent must have 'chat' or 'start' method")
+        return agent_output(self.agent, self.input_text)
     
     def _judge_output(self, output: str) -> CriteriaScore:
         """
@@ -138,10 +131,12 @@ REASONING: [brief explanation]"""
 
         # Use litellm for unified multi-provider support
         response = litellm.completion(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=200
+            **_normalize_litellm_params({
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": 200,
+            })
         )
         
         response_text = response.choices[0].message.content or ""
@@ -240,14 +235,7 @@ REASONING: [brief explanation]"""
         Returns:
             CriteriaResult with all evaluation scores
         """
-        await self.async_before_run()
-        result = self.run(print_summary=False)
-        await self.async_after_run(result)
-        
-        if print_summary:
-            result.print_summary()
-        
-        return result
+        return await self._run_sync_with_async_hooks(print_summary)
     
     def evaluate_output(self, output: str, print_summary: bool = False) -> CriteriaResult:
         """

@@ -99,11 +99,11 @@ See `multi-telegram-hermes-workforce.yaml` for a complete example.
    agents:
      cfo:
        instructions: "You are a CFO agent. Help with financial analysis..."
-       model: gpt-4o-mini
+       model: gpt-6-luna
      
      ops:
        instructions: "You are an ops agent. Help with system monitoring..."
-       model: gpt-4o-mini
+       model: gpt-6-luna
    ```
 
 ## Validation with Doctor
@@ -136,7 +136,7 @@ praisonai gateway status
 ### Verify Setup
 
 1. **Check health**: `curl http://127.0.0.1:8765/health`
-2. **View dashboard**: `praisonai claw` → http://127.0.0.1:8082
+2. **View dashboard**: `praisonai dashboard` → http://127.0.0.1:8082
 3. **Test bots**: Send messages to each bot to verify routing
 
 ## Common Patterns

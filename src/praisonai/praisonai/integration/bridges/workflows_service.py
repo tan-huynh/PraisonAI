@@ -43,8 +43,12 @@ def run_workflow(
         }
 
     try:
-        from praisonaiagents import Agent, AgentFlow
+        from praisonai._approval_spec import workflow_with_permissions
+        from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
+        from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
+        check_file_model_addresses(config)
         flow_steps = []
         for i, step in enumerate(steps):
             if isinstance(step, str):
@@ -52,13 +56,14 @@ def run_workflow(
                     Agent(
                         name=f"step_{i + 1}",
                         instructions=step,
-                        llm=config.get("model", "gpt-4o-mini"),
+                        llm=config.get("model", DEFAULT_MODEL),
                     )
                 )
             else:
                 flow_steps.append(step)
 
-        flow = AgentFlow(steps=flow_steps, name=config.get("name", "Workflow"))
+        flow = workflow_with_permissions(
+            steps=flow_steps, name=config.get("name", "Workflow"), permissions=config.get("permissions"))
         result = flow.run(input_text)
         return {
             "id": run_id,

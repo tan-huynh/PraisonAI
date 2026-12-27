@@ -349,7 +349,7 @@ class TestAutoAgents:
         with patch.object(AutoAgents, '_create_agents_and_tasks') as mock_create, \
              patch.object(AutoAgents, '_display_agents_and_tasks') as mock_display, \
              patch('praisonaiagents.agents.agents.Agents.__init__') as mock_super_init, \
-             patch('logging.warning') as mock_warning:
+             patch('praisonaiagents.agents.autoagents.logger.warning') as mock_warning:
             
             # Mock the return value of _create_agents_and_tasks
             mock_create.return_value = ([], [])  # Empty agents and tasks lists
@@ -507,7 +507,7 @@ class TestAutoAgents:
         with patch.object(AutoAgents, '_create_agents_and_tasks') as mock_create, \
              patch.object(AutoAgents, '_display_agents_and_tasks') as mock_display, \
              patch('praisonaiagents.agents.agents.Agents.__init__') as mock_super_init, \
-             patch('logging.warning') as mock_warning:
+             patch('praisonaiagents.agents.autoagents.logger.warning') as mock_warning:
             
             # Mock the return value of _create_agents_and_tasks
             mock_agents = [Mock()]
@@ -603,9 +603,10 @@ class TestAutoAgents:
             mock_create.assert_called_once_with(sample_valid_config)
     
     @patch('praisonaiagents.llm.supports_structured_outputs')
+    @patch('praisonaiagents.agents.autoagents.OpenAIClient')
     @patch('praisonaiagents.agents.autoagents.get_openai_client')
     @patch('json.dumps')
-    def test_custom_api_key_and_base_url(self, mock_json_dumps, mock_get_client, mock_supports_structured, sample_valid_config):
+    def test_custom_api_key_and_base_url(self, mock_json_dumps, mock_get_client, mock_client_class, mock_supports_structured, sample_valid_config):
         """Test that API key and base URL parameters are stored correctly"""
         # Mock support for structured outputs
         mock_supports_structured.return_value = True
@@ -616,8 +617,8 @@ class TestAutoAgents:
         # Mock OpenAI client instance
         mock_client = Mock(spec=OpenAIClient)
         mock_client.parse_structured_output.return_value = sample_valid_config
-        mock_get_client.return_value = mock_client
-        
+        mock_client_class.return_value = mock_client
+
         custom_api_key = "custom-api-key"
         custom_base_url = "https://custom.api.url"
         
@@ -645,5 +646,8 @@ class TestAutoAgents:
             assert auto_agents.api_key == custom_api_key
             assert auto_agents.base_url == custom_base_url
             
-            # Verify get_openai_client was called (current behavior)
-            mock_get_client.assert_called_once()
+            # The planning call uses a private client for the configured endpoint,
+            # and leaves the process-wide client alone.
+            mock_client_class.assert_called_once_with(api_key=custom_api_key, base_url=custom_base_url)
+            mock_get_client.assert_not_called()
+            mock_client.parse_structured_output.assert_called_once()

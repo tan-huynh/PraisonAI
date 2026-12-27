@@ -10,7 +10,7 @@ Install: pip install pymongo  # or pip install azure-cosmos
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +57,9 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         self.database_name = database
         self.collection_name = collection
         self.index_name = index_name
-        self.embedding_field = embedding_field
-        self.text_field = text_field
+        # Written into SQL API query text as ``c.<field>``.
+        self.embedding_field = validate_identifier(embedding_field, "embedding_field")
+        self.text_field = validate_identifier(text_field, "text_field")
         self.embedding_dim = embedding_dim
         self.api_mode = api_mode
         
@@ -177,31 +178,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Insert documents."""
-        self._init_client()
-        
-        coll = self._db[collection] if self.api_mode == "mongodb" else self._db.get_container_client(collection)
-        ids = []
-        
-        for doc in documents:
-            item = {
-                "_id" if self.api_mode == "mongodb" else "id": doc.id,
-                self.text_field: doc.content,
-                self.embedding_field: doc.embedding,
-                "metadata": doc.metadata or {},
-                "content_hash": doc.content_hash,
-                "created_at": doc.created_at,
-            }
-            
-            try:
-                if self.api_mode == "mongodb":
-                    coll.insert_one(item)
-                else:
-                    coll.create_item(item)
-                ids.append(doc.id)
-            except Exception as e:
-                logger.warning(f"Failed to insert {doc.id}: {e}")
-        
-        return ids
+        return self._write(collection, documents, "insert")
     
     def upsert(
         self,
@@ -209,9 +186,16 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Upsert documents."""
+        return self._write(collection, documents, "upsert")
+    
+    def _open(self, collection: str) -> Any:
+        """Return the MongoDB collection or SQL container of that name."""
         self._init_client()
-        
-        coll = self._db[collection] if self.api_mode == "mongodb" else self._db.get_container_client(collection)
+        return self._db[collection] if self.api_mode == "mongodb" else self._db.get_container_client(collection)
+    
+    def _write(self, collection: str, documents: List[KnowledgeDocument], action: str) -> List[str]:
+        """Insert or upsert documents and return the ids that were written."""
+        coll = self._open(collection)
         ids = []
         
         for doc in documents:
@@ -226,14 +210,41 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
             
             try:
                 if self.api_mode == "mongodb":
-                    coll.replace_one({"_id": doc.id}, item, upsert=True)
+                    if action == "insert":
+                        coll.insert_one(item)
+                    else:
+                        coll.replace_one({"_id": doc.id}, item, upsert=True)
+                elif action == "insert":
+                    coll.create_item(item)
                 else:
                     coll.upsert_item(item)
                 ids.append(doc.id)
             except Exception as e:
-                logger.warning(f"Failed to upsert {doc.id}: {e}")
+                logger.warning(f"Failed to {action} {doc.id}: {e}")
         
         return ids
+    
+    def _to_document(self, item: Dict[str, Any], **fields: Any) -> KnowledgeDocument:
+        """Build a document from a stored item and the fields that depend on the query."""
+        return KnowledgeDocument(
+            id=str(item.get("_id" if self.api_mode == "mongodb" else "id", "")),
+            content=item.get(self.text_field, ""),
+            content_hash=item.get("content_hash"),
+            created_at=item.get("created_at", 0),
+            **fields,
+        )
+    
+    def _scored_documents(
+        self, items: List[Dict[str, Any]], score_field: str, score_threshold: Optional[float]
+    ) -> List[KnowledgeDocument]:
+        """Build documents from search hits, without those below the threshold."""
+        documents = []
+        for item in items:
+            score = item.get(score_field, 0)
+            if score_threshold and score < score_threshold:
+                continue
+            documents.append(self._to_document(item, metadata={**(item.get("metadata") or {}), "score": score}))
+        return documents
     
     def search(
         self,
@@ -289,22 +300,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         
         try:
             results = list(coll.aggregate(pipeline))
-            
-            documents = []
-            for doc in results:
-                score = doc.get("similarityScore", 0)
-                if score_threshold and score < score_threshold:
-                    continue
-                
-                documents.append(KnowledgeDocument(
-                    id=str(doc.get("_id", "")),
-                    content=doc.get(self.text_field, ""),
-                    metadata={**(doc.get("metadata") or {}), "score": score},
-                    content_hash=doc.get("content_hash"),
-                    created_at=doc.get("created_at", 0)
-                ))
-            
-            return documents
+            return self._scored_documents(results, "similarityScore", score_threshold)
         except Exception as e:
             logger.error(f"Vector search failed: {e}")
             return []
@@ -321,6 +317,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         coll = self._db.get_container_client(collection)
         
         # SQL API uses VectorDistance function
+        limit = validate_dimension(limit, name="limit")
         query = f"""
             SELECT TOP {limit} c.id, c.{self.text_field}, c.metadata, c.content_hash, c.created_at,
                    VectorDistance(c.{self.embedding_field}, @embedding) AS score
@@ -334,22 +331,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
                 parameters=[{"name": "@embedding", "value": query_embedding}],
                 enable_cross_partition_query=True
             ))
-            
-            documents = []
-            for doc in results:
-                score = doc.get("score", 0)
-                if score_threshold and score < score_threshold:
-                    continue
-                
-                documents.append(KnowledgeDocument(
-                    id=doc.get("id", ""),
-                    content=doc.get(self.text_field, ""),
-                    metadata={**(doc.get("metadata") or {}), "score": score},
-                    content_hash=doc.get("content_hash"),
-                    created_at=doc.get("created_at", 0)
-                ))
-            
-            return documents
+            return self._scored_documents(results, "score", score_threshold)
         except Exception as e:
             logger.error(f"Vector search failed: {e}")
             return []
@@ -360,9 +342,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         ids: List[str]
     ) -> List[KnowledgeDocument]:
         """Get documents by IDs."""
-        self._init_client()
-        
-        coll = self._db[collection] if self.api_mode == "mongodb" else self._db.get_container_client(collection)
+        coll = self._open(collection)
         documents = []
         
         for doc_id in ids:
@@ -373,13 +353,8 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
                     doc = coll.read_item(item=doc_id, partition_key=doc_id)
                 
                 if doc:
-                    documents.append(KnowledgeDocument(
-                        id=str(doc.get("_id" if self.api_mode == "mongodb" else "id", "")),
-                        content=doc.get(self.text_field, ""),
-                        embedding=doc.get(self.embedding_field),
-                        metadata=doc.get("metadata"),
-                        content_hash=doc.get("content_hash"),
-                        created_at=doc.get("created_at", 0)
+                    documents.append(self._to_document(
+                        doc, embedding=doc.get(self.embedding_field), metadata=doc.get("metadata")
                     ))
             except Exception as e:
                 logger.warning(f"Failed to get {doc_id}: {e}")
@@ -393,9 +368,7 @@ class CosmosDBVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
-        self._init_client()
-        
-        coll = self._db[collection] if self.api_mode == "mongodb" else self._db.get_container_client(collection)
+        coll = self._open(collection)
         
         if ids:
             count = 0

@@ -21,7 +21,9 @@
  * 8. BM25 is inlined -- no new dependency -- with a substring fallback.
  */
 
-import { ToolSearchConfig } from '../../config';
+import type { ToolSearchConfig } from '../../config';
+
+export { resolveToolSearch, resolveUnderlyingCall } from './tool-search-option';
 
 /** An OpenAI function schema, as the Agent stores them. */
 export type ToolDef = Record<string, any>;
@@ -134,9 +136,34 @@ function catalogOf(deferrable: readonly ToolDef[]): CatalogEntry[] {
   return catalog;
 }
 
+// Han ideographs, Hiragana/Katakana and Hangul (syllables and jamo).
+const CJK_RUN = /[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]+/gu;
+
+function normalizeText(text: string): string {
+  return text.toLowerCase().normalize('NFC');
+}
+
+/**
+ * Normalize Unicode words and split Han, kana and Hangul into overlapping
+ * bigrams so that unspaced text and Korean words with particles match.
+ */
 function tokenize(text: string): string[] {
   if (!text) return [];
-  return text.toLowerCase().match(/\b[a-z0-9_]+\b/g) ?? [];
+  const tokens: string[] = [];
+  for (const word of normalizeText(text).match(/[\p{L}\p{N}_]+/gu) ?? []) {
+    const runs = word.match(CJK_RUN);
+    if (!runs) {
+      tokens.push(word);
+      continue;
+    }
+    for (const part of word.split(CJK_RUN)) if (part) tokens.push(part);
+    for (const run of runs) {
+      const chars = Array.from(run);
+      if (chars.length === 1) tokens.push(run);
+      else for (let i = 0; i < chars.length - 1; i++) tokens.push(chars[i] + chars[i + 1]);
+    }
+  }
+  return tokens;
 }
 
 /**
@@ -154,6 +181,7 @@ export class BM25ToolSearcher {
     let totalLength = 0;
     for (const item of catalog) {
       const tokens = tokenize(`${item.name} ${item.description}`);
+      if (item.name.includes('_')) tokens.push(...tokenize(item.name.replace(/_/g, ' ')));
       const tf = new Map<string, number>();
       for (const token of tokens) tf.set(token, (tf.get(token) ?? 0) + 1);
       this.termFrequencies.push(tf);
@@ -180,7 +208,7 @@ export class BM25ToolSearcher {
         const termFreq = tf.get(token);
         if (termFreq === undefined) continue;
         const df = this.docFrequencies.get(token) ?? 0;
-        const idf = Math.log((this.totalDocs - df + 0.5) / (df + 0.5));
+        const idf = Math.log1p((this.totalDocs - df + 0.5) / (df + 0.5));
         score += idf * (termFreq * (k1 + 1)) / (termFreq + k1 * (1 - b + b * (docLength / this.avgDocLength)));
       }
       if (score > 0) scored.push({ score, item: this.catalog[i] });
@@ -200,15 +228,15 @@ export function searchCatalog(
   const catalog = catalogOf(deferrable);
   if (catalog.length === 0) return [];
 
-  if (query.trim().length >= 3) {
+  const queryLower = normalizeText(query);
+  if (queryLower.trim().length >= 3) {
     const results = new BM25ToolSearcher(catalog).search(query, limit);
     if (results.length > 0) return results;
   }
 
-  const queryLower = query.toLowerCase();
   const matches: CatalogEntry[] = [];
   for (const item of catalog) {
-    if (item.name.toLowerCase().includes(queryLower) || item.description.toLowerCase().includes(queryLower)) {
+    if (normalizeText(item.name).includes(queryLower) || normalizeText(item.description).includes(queryLower)) {
       matches.push(item);
       if (matches.length >= limit) break;
     }
@@ -338,44 +366,4 @@ export function dispatchToolDescribe(
     error: `Tool '${toolName}' not found in available tools`,
     found: false,
   };
-}
-
-/**
- * Unwrap a `tool_call` bridge invocation into the real call
- * (Python `resolve_underlying_call`). Anything else is returned unchanged.
- */
-export function resolveUnderlyingCall(
-  toolName: string,
-  toolArgs: Record<string, unknown>
-): { name: string; args: Record<string, unknown> } {
-  if (toolName !== 'tool_call') return { name: toolName, args: toolArgs };
-  if (toolArgs === null || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) {
-    throw new TypeError(
-      'tool_call expects an object for tool_args. Ensure the model output is properly formatted.'
-    );
-  }
-  const realName = toolArgs.tool_name;
-  if (typeof realName !== 'string' || realName.length === 0) {
-    throw new Error("tool_call requires a 'tool_name' parameter");
-  }
-  const realArgs = toolArgs.tool_args;
-  return {
-    name: realName,
-    args: realArgs !== null && typeof realArgs === 'object' && !Array.isArray(realArgs)
-      ? (realArgs as Record<string, unknown>)
-      : {},
-  };
-}
-
-/**
- * Resolve the constructor option into a config, or `undefined` when tool
- * search is off. Mirrors `ToolSearchConfig.fromRaw` plus the `false` fast path.
- */
-export function resolveToolSearch(
-  input: boolean | string | Record<string, unknown> | undefined | null
-): ToolSearchConfig | undefined {
-  if (input === undefined || input === null || input === false) return undefined;
-  const config = ToolSearchConfig.fromRaw(input);
-  if (config.enabled === 'off' || config.enabled === false) return undefined;
-  return config;
 }

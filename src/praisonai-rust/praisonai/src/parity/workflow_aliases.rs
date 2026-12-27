@@ -120,23 +120,18 @@ where
 /// Alias for route (matches Python SDK naming)
 ///
 /// Creates a conditional routing step.
-pub fn when<F>(
-    condition: F,
-    if_true: Arc<crate::agent::Agent>,
-    if_false: Option<Arc<crate::agent::Agent>>,
-) -> crate::workflows::FlowStep
-where
-    F: Fn(&str) -> bool + Send + Sync + 'static,
-{
-    route(condition, if_true, if_false)
-}
+#[doc(inline)]
+pub use self::route as when;
 
 // =============================================================================
 // Handoff Functions
 // =============================================================================
 
 /// Handoff configuration for agent-to-agent transfers
-#[derive(Debug, Clone, Default)]
+///
+/// Only a description: no code in this crate acts on it. The working types are
+/// in [`crate::handoff`].
+#[derive(Debug, Clone)]
 pub struct HandoffConfig {
     /// Target agent name
     pub target: String,
@@ -146,6 +141,12 @@ pub struct HandoffConfig {
     pub include_history: bool,
     /// Custom metadata
     pub metadata: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for HandoffConfig {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl HandoffConfig {
@@ -211,7 +212,8 @@ pub enum HandoffFilter {
     DenyList,
 }
 
-/// Handoff filter configuration
+/// Handoff filter configuration. Nothing in this crate applies it. To limit
+/// handoffs, give an agent only the handoffs that it may make.
 #[derive(Debug, Clone, Default)]
 pub struct HandoffFilters {
     /// Filter type
@@ -279,6 +281,9 @@ pub fn handoff_filters() -> HandoffFilters {
 ///
 /// Creates a system prompt that includes instructions for handing off
 /// to other agents when appropriate.
+///
+/// The caller has to look for `HANDOFF:` in the answer and act on it: no code in
+/// this crate does.
 ///
 /// # Arguments
 /// * `base_prompt` - The base system prompt

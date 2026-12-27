@@ -19,6 +19,16 @@ Usage::
     agent = Agent(name="assistant", instructions="Be helpful")
     BotOS(agent=agent, platforms=["local"]).run()   # chat in your terminal
 
+Tests / CI (no channel token) — pass any file-like streams to drive the real
+hook → command → session → send path and assert the reply. The agent still
+calls its own model, so use a mocked/local LLM for a fully offline run::
+
+    import asyncio, io
+    out = io.StringIO()
+    bot = LocalBot(agent=agent, stdin=io.StringIO("What's 2+2?\n"), stdout=out)
+    asyncio.run(bot.start())       # returns at EOF
+    assert "4" in out.getvalue()
+
 Or alongside remote channels in one process::
 
     # gateway.yaml
@@ -40,7 +50,7 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -50,7 +60,6 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 
 logger = logging.getLogger(__name__)
@@ -84,7 +93,7 @@ class LocalDescriptor:
     )
 
 
-class LocalBot(ChatCommandMixin, MessageHookMixin):
+class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Terminal (stdin/stdout) channel for PraisonAI agents.
 
     Owner-trusted, token-free. Shares the gateway's session manager, identity
@@ -109,6 +118,8 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
         agent: Optional["Agent"] = None,
         config: Optional[BotConfig] = None,
         prompt: str = "you> ",
+        stdin: Optional[Any] = None,
+        stdout: Optional[Any] = None,
         **kwargs: Any,
     ):
         # ``token`` is accepted for parity with the generic Bot adapter wiring
@@ -117,6 +128,10 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
         self._agent = agent
         self.config = config or BotConfig(token="", mode="polling")
         self._prompt = prompt or "you> "
+        # Optional file-like streams (default: the process stdin/stdout, looked
+        # up per call) so tests/CI can drive a full turn in-process.
+        self._stdin = stdin
+        self._stdout = stdout
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -140,7 +155,7 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
 
         self._command_handlers: Dict[str, Callable] = {}
         self._command_info: Dict[str, Dict[str, Any]] = {}
-        self._register_builtins()
+        self._register_builtins("_session", user_id=_LOCAL_USER_ID)
 
     # ── Capabilities ────────────────────────────────────────────────
 
@@ -160,45 +175,11 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
             supports_media=False,
         )
 
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help, /stop commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "local", self._started_at, self._is_running)
-
-        async def _new(msg):
-            self._session.reset(_LOCAL_USER_ID)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "local", extra or None)
-
-        async def _stop(msg):
-            return handle_stop_command(self._session, _LOCAL_USER_ID)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
-
     # ── Properties ──────────────────────────────────────────────────
-
-    @property
-    def is_running(self) -> bool:
-        return self._is_running
 
     @property
     def platform(self) -> str:
         return "local"
-
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
 
     @property
     def supervised_inbound(self) -> bool:
@@ -210,19 +191,7 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
         """
         return False
 
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         def decorator(func: Callable) -> Callable:
@@ -279,12 +248,13 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
 
     def _read_line(self) -> Optional[str]:
         """Blocking stdin read (run in an executor). Returns None on EOF."""
+        out = self._stdout if self._stdout is not None else sys.stdout
         try:
-            sys.stdout.write(self._prompt)
-            sys.stdout.flush()
+            out.write(self._prompt)
+            out.flush()
         except Exception:  # noqa: BLE001 — prompt is cosmetic
             pass
-        line = sys.stdin.readline()
+        line = (self._stdin if self._stdin is not None else sys.stdin).readline()
         if line == "":
             return None
         return line
@@ -396,9 +366,10 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
         threads/replies have no meaning in a TTY and are ignored.
         """
         text = content if isinstance(content, str) else str(content)
+        out = self._stdout if self._stdout is not None else sys.stdout
         try:
-            sys.stdout.write(text + "\n")
-            sys.stdout.flush()
+            out.write(text + "\n")
+            out.flush()
         except Exception as e:  # noqa: BLE001
             # Propagate: a failed terminal write means the message was NOT
             # delivered. Swallowing it here would make the shared DeliveryRouter
@@ -433,7 +404,10 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
             platform="local",
             elapsed_ms=0.0,
             bot_username="local",
-            details={"tty": bool(getattr(sys.stdin, "isatty", lambda: False)())},
+            details={"tty": bool(getattr(
+                self._stdin if self._stdin is not None else sys.stdin,
+                "isatty", lambda: False,
+            )())},
         )
 
     async def health(self):

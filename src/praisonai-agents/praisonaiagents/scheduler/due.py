@@ -9,8 +9,9 @@ definition of "is this job due now?" rather than duplicating it.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -122,10 +123,16 @@ def scheduled_instant(
         except ImportError:
             return None
         try:
-            base_datetime = datetime.fromtimestamp(
-                now, resolve_schedule_timezone(sched.tz or default_timezone)
-            )
-            return croniter(sched.cron_expr, base_datetime).get_prev(datetime).timestamp()
+            zone = resolve_schedule_timezone(sched.tz or default_timezone)
+            base_utc = datetime.fromtimestamp(now, timezone.utc)
+            if not base_utc.microsecond:
+                # get_prev is strict. Accept the shifted lookup only if it
+                # finds this tick, since the shift can alter DST fold handling.
+                after_tick = (base_utc + timedelta(microseconds=1)).astimezone(zone)
+                tick = croniter(sched.cron_expr, after_tick).get_prev(datetime).timestamp()
+                if tick == now:
+                    return tick
+            return croniter(sched.cron_expr, base_utc.astimezone(zone)).get_prev(datetime).timestamp()
         except (ValueError, KeyError, TypeError):
             return None
     return None
@@ -222,10 +229,69 @@ def quota_hold_from_failure(
     # Honour the provider's full reset window (unlike in-tick backoff, which caps
     # at 5 minutes) so a long quota window parks the job instead of re-firing —
     # but bound it to 24h so a bogus/huge value can't park a job indefinitely.
-    retry_after = extract_retry_after(exc, cap_seconds=_MAX_HOLD_SECONDS)
+    # The core wraps the provider's error, and only that one has the header.
+    chain = [exc]
+    while chain[-1].__cause__ is not None and chain[-1].__cause__ not in chain:
+        chain.append(chain[-1].__cause__)
+    retry_after = None
+    for link in reversed(chain):
+        headers = getattr(link, "litellm_response_headers", None)  # LiteLLM keeps them here
+        for source in ((SimpleNamespace(headers=headers), link) if headers else (link,)):
+            retry_after = retry_after or extract_retry_after(source, cap_seconds=_MAX_HOLD_SECONDS)
     if not retry_after or retry_after <= 0:
         return None
     return now + float(retry_after) + max(float(slack_seconds), 0.0)
+
+
+def past_until(job: Any, now: float, default_timezone: str | None = None) -> bool:
+    """Return ``True`` when ``now`` is at or past the job's ``until`` end instant."""
+    until = getattr(job, "until", None)
+    if until is None:
+        return False
+    try:
+        until_ts = localize_wall_clock(
+            datetime.fromisoformat(until),
+            job.schedule.tz or default_timezone,
+        ).timestamp()
+    except (ValueError, TypeError):
+        # Fail safe: a stop bound that cannot be parsed must NOT let the
+        # job run past it forever. Treat it as elapsed; the claim path then
+        # retires it via ``ScheduleJob.should_retire`` (which returns True
+        # for an unparseable ``until``) rather than firing it.
+        logger.warning("Invalid 'until' timestamp for job %s: %s", job.id, until)
+        return True
+    return now >= until_ts
+
+
+DEFAULT_IDLE_THRESHOLD_SECONDS = 60.0
+
+
+def is_session_idle(job: Any, probe: Any) -> bool:
+    """Return ``False`` when an ``idle_only`` job's target session is active.
+
+    A session is active when a turn is in flight or the last activity was
+    less than ``idle_threshold_seconds`` ago (default 60s). An explicit main
+    session requires observed inactivity. Legacy jobs still use the delivery
+    session and run if the probe has no activity information.
+    """
+    if not getattr(job, "idle_only", False):
+        return True
+    explicit_session = (
+        getattr(job, "session_id", None) if getattr(job, "session_target", None) == "main" else None
+    )
+    if probe is None:
+        return not explicit_session
+    delivery = getattr(job, "delivery", None)
+    session_id = getattr(job, "execution_session_id", None) or getattr(delivery, "session_id", None)
+    if not session_id:
+        return True
+    if probe.is_session_busy(session_id):
+        return False
+    gap = probe.seconds_since_activity(session_id)
+    threshold = getattr(job, "idle_threshold_seconds", None)
+    if threshold is None:
+        threshold = DEFAULT_IDLE_THRESHOLD_SECONDS
+    return not explicit_session if gap is None else gap >= threshold
 
 
 def is_due(
@@ -264,22 +330,8 @@ def is_due(
     if hold_until is not None and now < hold_until:
         return False
 
-    until = getattr(job, "until", None)
-    if until is not None:
-        try:
-            until_ts = localize_wall_clock(
-                datetime.fromisoformat(until),
-                sched.tz or default_timezone,
-            ).timestamp()
-        except (ValueError, TypeError):
-            # Fail safe: a stop bound that cannot be parsed must NOT let the
-            # job run past it forever. Treat the job as not-due; the claim path
-            # then retires it via ``ScheduleJob.should_retire`` (which returns
-            # True for an unparseable ``until``) rather than firing it.
-            logger.warning("Invalid 'until' timestamp for job %s: %s", job.id, until)
-            return False
-        if now >= until_ts:
-            return False
+    if past_until(job, now, default_timezone):
+        return False
 
     if sched.kind == "every":
         if sched.every_seconds is None:
@@ -341,3 +393,26 @@ def is_due(
         return now >= next_run
 
     return False
+
+
+def lease_state(job: Any, now: float, owner_id: str) -> str | None:
+    """Classify a job's claim lease for an atomic ``claim_due``.
+
+    Returns:
+        ``"busy"`` when another owner holds an unexpired lease, or this owner
+        still holds one on a spent (retiring) job whose run is in flight;
+        ``"abandoned"`` when a lease expired without ``complete`` — the run
+        crashed or the process died mid-run; ``"done"`` when a spent job's
+        run finished (lease released) but it was not removed yet; ``None``
+        when the job is free to be evaluated for due-ness.
+    """
+    lease_until = getattr(job, "_lease_until", 0.0) or 0.0
+    lease_owner = getattr(job, "_lease_owner", None)
+    retiring = getattr(job, "_retiring", 0)
+    if lease_owner is not None and lease_until > now:
+        if lease_owner != owner_id or retiring:
+            return "busy"
+        return None
+    if lease_owner is not None:
+        return "abandoned"
+    return "done" if retiring else None

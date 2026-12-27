@@ -74,7 +74,18 @@ class AgentSchedulerHandler:
         
         # Parse arguments
         name = unknown_args[0]
-        
+
+        # Validate the name BEFORE launching any daemon: save_state rejects an
+        # unsafe name, and launching first would orphan a running daemon with no
+        # state file the CLI could use to stop it.
+        from praisonai.scheduler.state_manager import _validate_name
+        try:
+            _validate_name(name)
+        except ValueError:
+            print(f"❌ Error: Invalid scheduler name {name!r}")
+            print("   Use letters, digits, '_', '-', '.' (max 128 chars, no '..').")
+            return 1
+
         # Check for --recipe flag in unknown_args
         recipe_name = None
         task = None
@@ -88,6 +99,15 @@ class AgentSchedulerHandler:
         if not task and not recipe_name:
             print("❌ Error: Please provide a task or --recipe <name>")
             return 1
+
+        # The daemon treats a name it cannot resolve as a prompt, so check first.
+        if recipe_name:
+            from praisonai.recipe.bridge import resolve
+            try:
+                resolve(recipe_name)
+            except Exception as e:
+                print(f"❌ Error: {e}")
+                return 1
         
         # Get options
         interval = getattr(args, 'schedule_interval', None) or 'hourly'
@@ -96,9 +116,13 @@ class AgentSchedulerHandler:
         max_cost = getattr(args, 'max_cost', None)
         deliver = getattr(args, 'schedule_deliver', None) or ''
         
-        # Check if name already exists
+        # Check if name already exists. Use is_process_alive with the recorded
+        # start_time (not a PID-only probe) so a stale state whose PID was reused
+        # by an unrelated process does not falsely block a fresh start.
         existing = state_manager.load_state(name)
-        if existing and daemon_manager.get_status(existing.get('pid', 0))['is_alive']:
+        if existing and state_manager.is_process_alive(
+            existing.get('pid', 0), existing.get('start_time')
+        ):
             print(f"❌ Error: Scheduler '{name}' is already running (PID: {existing['pid']})")
             print(f"   Use 'praisonai schedule stop {name}' to stop it first")
             return 1
@@ -177,9 +201,9 @@ class AgentSchedulerHandler:
         for state in states:
             name = state.get('name', 'unknown')[:20]
             pid = state.get('pid', 0)
-            status = "running" if state_manager.is_process_alive(pid) else "stopped"
+            status = "running" if state_manager.is_process_alive(pid, state.get('start_time')) else "stopped"
             interval = state.get('interval', 'unknown')[:12]
-            task = state.get('task', '')[:40]
+            task = (state.get('task') or state.get('recipe_name') or '')[:40]
             
             status_icon = "🟢" if status == "running" else "🔴"
             print(f"{name:<20} {status_icon} {status:<8} {pid:<8} {interval:<12} {task:<40}")
@@ -261,7 +285,7 @@ class AgentSchedulerHandler:
             pid = state['pid']
             
             try:
-                if daemon_manager.stop_daemon(pid):
+                if daemon_manager.stop_daemon(pid, expected_start_time=state.get('start_time')):
                     state_manager.delete_state(name)
                     print(f"✅ Stopped '{name}' (PID: {pid})")
                     stopped += 1
@@ -298,7 +322,7 @@ class AgentSchedulerHandler:
         
         print(f"🛑 Stopping scheduler '{name}' (PID: {pid})...")
         
-        success = daemon_manager.stop_daemon(pid)
+        success = daemon_manager.stop_daemon(pid, expected_start_time=state.get('start_time'))
         
         if success:
             state['status'] = 'stopped'
@@ -365,8 +389,9 @@ class AgentSchedulerHandler:
         
         # Stop if running
         pid = state.get('pid')
-        if pid and state_manager.is_process_alive(pid):
-            daemon_manager.stop_daemon(pid)
+        start_time = state.get('start_time')
+        if pid and state_manager.is_process_alive(pid, start_time):
+            daemon_manager.stop_daemon(pid, expected_start_time=start_time)
             time.sleep(1)
         
         # Start again
@@ -384,6 +409,7 @@ class AgentSchedulerHandler:
         state['pid'] = new_pid
         state['status'] = 'running'
         state['started_at'] = datetime.now().isoformat()
+        state.pop('start_time', None)  # let save_state record the new process's identity
         state_manager.save_state(name, state)
         
         print(f"✅ Scheduler '{name}' restarted (PID: {new_pid})")
@@ -426,7 +452,7 @@ class AgentSchedulerHandler:
         
         # Get process status
         pid = state.get('pid', 0)
-        is_alive = state_manager.is_process_alive(pid)
+        is_alive = state_manager.is_process_alive(pid, state.get('start_time'))
         status = "🟢 running" if is_alive else "🔴 stopped"
         
         # Calculate uptime
@@ -449,7 +475,7 @@ class AgentSchedulerHandler:
         print(f"Status:       {status}")
         print(f"PID:          {pid}")
         print(f"Uptime:       {uptime}")
-        print(f"Task:         {state.get('task', 'N/A')}")
+        print(f"Task:         {state.get('task') or state.get('recipe_name') or 'N/A'}")
         print(f"Interval:     {state.get('interval', 'N/A')}")
         print(f"Max Retries:  {state.get('max_retries', 'N/A')}")
         
@@ -628,21 +654,22 @@ class AgentSchedulerHandler:
                     role="Task Executor",
                     goal=task,
                     instructions=task,
-                    verbose=True  # Enable verbose to see output in logs
+                    output="verbose"  # See output in logs
                 )
                 
                 # Create scheduler
                 scheduler = AgentScheduler(
                     agent=agent,
                     task=task,
-                    timeout=timeout_override,
-                    max_cost=max_cost_override,
+                    timeout=timeout_override or 300,  # Same defaults as a recipe
+                    max_cost=1.00 if max_cost_override is None else max_cost_override,
                     deliver=deliver_override
                 )
 
             # A CLI --deliver overrides any target resolved from YAML/recipe.
-            if deliver_override:
+            if deliver_override and deliver_override != scheduler.deliver:
                 scheduler.deliver = deliver_override
+                scheduler._build_delivery()  # replaces the one made for the YAML target
 
             # Get configuration
             interval = interval_override
@@ -659,6 +686,8 @@ class AgentSchedulerHandler:
                 print(f"Timeout: {scheduler.timeout}s")
             if scheduler.max_cost:
                 print(f"Budget: ${scheduler.max_cost}")
+            if scheduler.deliver:
+                print(f"Deliver to: {scheduler.deliver}")
             print(f"{'='*60}\n")
             
             # Start scheduler

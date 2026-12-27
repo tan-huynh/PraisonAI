@@ -8,12 +8,20 @@ This directory contains adapters for benchmarking PraisonAI on **Terminal-Bench 
 
 ## Setup
 
-Install Harbor and PraisonAI into **one venv** and run from the repo root with `PYTHONPATH=.` so the adapter import path resolves:
+Install Harbor (0.22+, which needs Python 3.12+) and PraisonAI into **one venv** and run from the repo root with `PYTHONPATH=.` so the adapter import path resolves:
 
 ```bash
-pip install harbor
+pip install "harbor>=0.22"
 pip install -e src/praisonai-agents -e src/praisonai
+pip install -e src/praisonai-code   # only needed for the `praisonai code` adapter
 export PYTHONPATH=.
+```
+
+The job files (`job*.yaml`) use the Harbor 0.22 registry id `terminal-bench/terminal-bench-2-1` and namespaced task slugs (e.g. `terminal-bench/build-pmars`). The integration tests also need `PYTHONPATH=.` plus `pytest` and `pytest-asyncio`:
+
+```bash
+pip install pytest pytest-asyncio
+PYTHONPATH=. python -m pytest examples/terminal_bench/test_integration.py -q
 ```
 
 ## Integration Types
@@ -25,7 +33,7 @@ export PYTHONPATH=.
   ```bash
   PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
     --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \
-    -m openai/gpt-4o-mini \
+    -m openai/gpt-6-luna \
     --ae OPENAI_API_KEY=$OPENAI_API_KEY \
     -n 4
   ```
@@ -69,7 +77,7 @@ harbor run -d terminal-bench/terminal-bench-2-1 -a oracle
 # Run PraisonAI external agent (uses direct Agent() class)
 PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
   --agent "examples.terminal_bench.praisonai_external_agent:PraisonAIExternalAgent" \
-  --model openai/gpt-4o-mini \
+  --model openai/gpt-6-luna \
   --ae OPENAI_API_KEY=$OPENAI_API_KEY \
   -n 4
 ```
@@ -80,7 +88,7 @@ PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
 # Run PraisonAI wrapper agent (uses `praisonai "TASK"` CLI pattern)
 PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
   --agent "examples.terminal_bench.praisonai_wrapper_agent:PraisonAIWrapperAgent" \
-  --model openai/gpt-4o-mini \
+  --model openai/gpt-6-luna \
   --ae OPENAI_API_KEY=$OPENAI_API_KEY \
   -n 4
 ```
@@ -90,7 +98,7 @@ PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
 ```bash
 PYTHONPATH=. harbor run -d terminal-bench/terminal-bench-2-1 \
   --agent "examples.terminal_bench.praisonai_external_agent:PraisonAIExternalAgent" \
-  --model openai/gpt-4o-mini \
+  --model openai/gpt-6-luna \
   --env daytona -n 32 \
   --ae OPENAI_API_KEY=$OPENAI_API_KEY
 ```

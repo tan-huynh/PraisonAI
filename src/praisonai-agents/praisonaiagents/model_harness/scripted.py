@@ -49,11 +49,15 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from ..llm._model_middleware import around_completion
 from ..llm.llm import LLM
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ScriptedModelError",
@@ -543,6 +547,7 @@ class ScriptedModel(LLM):
         chunks[-1].choices[0].finish_reason = reply.resolved_finish_reason
         return chunks
 
+    @around_completion
     def _completion_with_retry(self, **completion_params: Any) -> Any:
         """Answer from the script instead of calling a provider (sync)."""
         request = self._record(completion_params)
@@ -554,9 +559,11 @@ class ScriptedModel(LLM):
             try:
                 self._track_token_usage(response, self.model)
             except Exception:  # pragma: no cover - accounting must never fail a test
-                pass
+                logger.debug("Scripted token accounting failed for model %s", self.model,
+                             exc_info=True)
         return response
 
+    @around_completion
     async def _acompletion_with_retry(self, **completion_params: Any) -> Any:
         """Answer from the script instead of calling a provider (async)."""
         request = self._record(completion_params)
@@ -568,7 +575,8 @@ class ScriptedModel(LLM):
             try:
                 self._track_token_usage(response, self.model)
             except Exception:  # pragma: no cover - accounting must never fail a test
-                pass
+                logger.debug("Scripted token accounting failed for model %s", self.model,
+                             exc_info=True)
         return response
 
     async def _astream_chunks(self, reply: ScriptedReply) -> Any:

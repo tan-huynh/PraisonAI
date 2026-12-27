@@ -22,7 +22,10 @@ Alternative (explicit provider - call before creating the agent):
 
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from dataclasses import dataclass, field
+import logging
 import time
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -216,8 +219,8 @@ class _LazyObsModule:
                             if not os.environ.get(key):
                                 os.environ[key] = value
             except Exception:
-                # Silently fail if config file can't be read
-                pass
+                # Never fail auto-detection on an unreadable config file.
+                _logger.debug("Could not load %s", config_file, exc_info=True)
         
         # Check for common provider env vars
         provider_env_map = {
@@ -279,7 +282,13 @@ _sys.modules[__name__].__class__ = _CallableObsModule
 
 __all__ = [
     "ObservabilityAdapter",
+    "ObservabilityAdapterProtocol",
     "Span",
     "Trace",
     "obs",
 ]
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+ObservabilityAdapterProtocol = ObservabilityAdapter

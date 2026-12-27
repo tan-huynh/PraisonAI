@@ -5,6 +5,7 @@ Provides concrete implementations of RerankerProtocol:
 - LLMReranker: Uses LLM to rerank documents
 - CrossEncoderReranker: Uses sentence-transformers cross-encoder
 - CohereReranker: Uses Cohere rerank API
+- AssetFeedReranker: Uses the AssetFeed rerank API
 """
 
 import asyncio
@@ -36,7 +37,30 @@ def _check_cohere():
     return _COHERE_AVAILABLE
 
 
-class LLMReranker:
+class _ThreadedReranker:
+    """Async reranking for rerankers that have a blocking ``rerank``."""
+    
+    async def arerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Async rerank — never blocks the caller's event loop.
+
+        The underlying rerank() makes synchronous blocking calls (Cohere
+        HTTP / torch inference / LLM call), so it is handed to
+        asyncio.to_thread rather than run on the loop thread. Providers
+        with a native async API (e.g. cohere.AsyncClient) should override
+        this to await it directly.
+        """
+        return await asyncio.to_thread(
+            self.rerank, query, documents, top_k, **kwargs
+        )
+
+
+class LLMReranker(_ThreadedReranker):
     """
     LLM-based reranker.
     
@@ -53,7 +77,7 @@ class LLMReranker:
         **kwargs
     ):
         self.llm = llm
-        self.model = model or "gpt-4o-mini"
+        self.model = model or "gpt-6-luna"
         self.batch_size = batch_size
         self._client = None
     
@@ -88,25 +112,6 @@ class LLMReranker:
             results = results[:top_k]
         
         return results
-    
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
-
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
     
     def _score_batch(self, query: str, documents: List[str], start_idx: int = 0) -> List[Any]:
         """Score a batch of documents."""
@@ -144,14 +149,15 @@ Relevance score (0-10):"""
                 response = client.chat(prompt)
             else:
                 # Use litellm for unified multi-provider support
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm
+                from praisonai.capabilities._openai_params import prepare_chat_options
                 
-                # litellm handles model-specific quirks automatically
-                completion = litellm.completion(
+                completion = litellm.completion(**prepare_chat_options(dict(
                     model=self.model,
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=10
-                )
+                )))
                 response = completion.choices[0].message.content
             
             # Parse score
@@ -167,7 +173,7 @@ Relevance score (0-10):"""
         return 0.5  # Default score
 
 
-class CrossEncoderReranker:
+class CrossEncoderReranker(_ThreadedReranker):
     """
     Cross-encoder reranker using sentence-transformers.
     
@@ -222,28 +228,9 @@ class CrossEncoderReranker:
             results = results[:top_k]
         
         return results
-    
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
-
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
 
 
-class CohereReranker:
+class CohereReranker(_ThreadedReranker):
     """
     Cohere reranker using Cohere's rerank API.
     """
@@ -298,25 +285,133 @@ class CohereReranker:
             ))
         
         return results
-    
-    async def arerank(
+
+
+class AssetFeedReranker(_ThreadedReranker):
+    """
+    AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
+
+    The API accepts up to 100 documents per request. Larger candidate lists are
+    scored in batches and ``top_k`` applies to the merged ranking.
+
+    The service receives the query and candidate documents. AssetFeed may
+    retain requests paid for with free-plan credits for up to 24 months and
+    use them for model training. See https://assetfeed.com/inference-data-policy.
+
+    Entry point (the adapter is registered by ``register_default_adapters``)::
+
+        from praisonai.adapters import register_default_adapters
+        from praisonaiagents.knowledge.rerankers import get_reranker_registry
+
+        register_default_adapters()
+        reranker = get_reranker_registry().get("assetfeed")  # reads ASSETFEED_API_KEY
+        hits = reranker.rerank("query", documents, top_k=5)
+    """
+
+    name: str = "assetfeed"
+
+    API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
+    MAX_DOCUMENTS = 100
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "assetfeed/assetfeed-rerank-v1",
+        timeout: float = 60.0,
+        **kwargs
+    ):
+        import os
+
+        self.api_key = api_key or os.environ.get("ASSETFEED_API_KEY")
+        if not self.api_key:
+            raise ValueError("ASSETFEED_API_KEY environment variable or api_key parameter required")
+
+        self.model = model
+        self.timeout = timeout
+
+    def rerank(
         self,
         query: str,
         documents: List[str],
         top_k: Optional[int] = None,
         **kwargs
     ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
+        """Rerank documents using the AssetFeed API."""
+        from praisonaiagents.knowledge.rerankers import RerankResult
 
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
+        if not documents or (top_k is not None and top_k <= 0):
+            return []
+        scored = []
+        for start in range(0, len(documents), self.MAX_DOCUMENTS):
+            batch = documents[start:start + self.MAX_DOCUMENTS]
+            for index, score in self._rerank_batch(query, batch, top_k):
+                scored.append((start + index, score))
+        # Scores of one model and query are comparable across batches.
+        scored.sort(key=lambda x: x[1], reverse=True)
+        if top_k:
+            scored = scored[:top_k]
+        return [
+            RerankResult(text=documents[i], score=score, original_index=i)
+            for i, score in scored
+        ]
+
+    def _rerank_batch(
+        self, query: str, documents: List[str], top_k: Optional[int]
+    ) -> list[tuple[int, float]]:
+        """One API request for at most MAX_DOCUMENTS documents."""
+        import math
+        from praisonaiagents.tools.url_safety import safe_fetch
+
+        top_n = min(top_k, len(documents)) if top_k is not None else len(documents)
+        payload = {
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "top_n": top_n,
+        }
+        response = safe_fetch(
+            self.API_URL,
+            method="POST",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "application/json",
+                "User-Agent": "praisonai-assetfeed-reranker",
+            },
+            timeout=self.timeout,
+            allow_local=False,
+            max_redirects=0,
         )
+        if not response.is_success:
+            hint = {
+                401: "invalid or missing API key (https://assetfeed.com/api-keys)",
+                402: "not enough credits (https://assetfeed.com/pricing)",
+                429: "rate limit exceeded, retry later",
+            }.get(response.status_code, response.reason_phrase)
+            raise RuntimeError(f"AssetFeed rerank failed (HTTP {response.status_code}): {hint}")
+        try:
+            body = response.json()
+        except ValueError as e:
+            raise RuntimeError("AssetFeed rerank returned invalid JSON") from e
+
+        results = body.get("results") if isinstance(body, dict) else None
+        if not isinstance(results, list) or len(results) != top_n:
+            raise RuntimeError(f"AssetFeed rerank expected {top_n} results for a batch")
+
+        seen_indices: set[int] = set()
+        ranked = []
+        for result in results:
+            if not isinstance(result, dict):
+                raise RuntimeError("AssetFeed rerank returned an invalid result")
+            index = result.get("index")
+            if type(index) is not int or not 0 <= index < len(documents) or index in seen_indices:
+                raise RuntimeError("AssetFeed rerank returned an invalid or duplicate batch index")
+            score = result.get("relevance_score")
+            if type(score) not in (int, float) or (isinstance(score, float) and not math.isfinite(score)):
+                raise RuntimeError("AssetFeed rerank returned an invalid relevance score")
+            seen_indices.add(index)
+            ranked.append((index, score))
+        return ranked
 
 
 def register_default_rerankers():
@@ -342,6 +437,10 @@ def register_default_rerankers():
     # Cohere if available
     if "cohere" not in existing and _check_cohere():
         registry.register("cohere", CohereReranker)
+
+    # AssetFeed needs no optional dependency
+    if "assetfeed" not in existing:
+        registry.register("assetfeed", AssetFeedReranker)
 
     logger.debug("Registered default rerankers")
 

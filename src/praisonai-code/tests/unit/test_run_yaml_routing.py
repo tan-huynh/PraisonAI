@@ -12,6 +12,8 @@ This drives the real router and asserts a YAML file first token is handed to
 the modern Typer agent runner while genuine job verbs still reach jobs.
 """
 
+import re
+
 import pytest
 
 
@@ -249,6 +251,104 @@ def test_modern_run_delegation_preserves_resolved_agent_file(monkeypatch, tmp_pa
     assert result == "READY"
 
 
+@pytest.mark.parametrize("previous", [None, "already-running"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_profiled_yaml_run_sets_and_restores_modern_run_sentinel(
+    monkeypatch, tmp_path, previous, raises
+):
+    """The profiled YAML path must guard against legacy re-dispatch recursion.
+
+    ``_run_from_file_profiled`` delegates to the legacy ``PraisonAI.run()`` just
+    like the non-profiled ``_run_from_file`` does. Without the
+    ``PRAISONAI_IN_MODERN_RUN`` sentinel the legacy dispatcher would re-enter the
+    modern Typer ``run`` app and recurse. This asserts the sentinel is set while
+    the legacy ``run()`` executes and the prior value is restored afterwards so
+    the suppression never leaks into a later in-process invocation.
+    """
+    import os
+
+    import praisonai_code.cli.commands.run as run_mod
+
+    observed = {"in_run": None}
+
+    class _FakePraisonAI:
+        config_list = [{"model": None}]
+
+        def __init__(self, *a, **k):
+            """Accept the legacy engine constructor arguments."""
+            pass
+
+        def run(self):
+            """Observe routing state and optionally simulate execution failure."""
+            observed["in_run"] = os.environ.get("PRAISONAI_IN_MODERN_RUN")
+            if raises:
+                raise RuntimeError("execution failed")
+            return "DONE"
+
+    import praisonai_code.cli.main as main_mod
+
+    monkeypatch.setattr(main_mod, "PraisonAI", _FakePraisonAI)
+    if previous is None:
+        monkeypatch.delenv("PRAISONAI_IN_MODERN_RUN", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_IN_MODERN_RUN", previous)
+
+    yaml_path = tmp_path / "agents.yaml"
+    yaml_path.write_text("framework: praisonai\nroles: {}\n")
+
+    if raises:
+        with pytest.raises(RuntimeError, match="execution failed"):
+            run_mod._run_from_file_profiled(str(yaml_path), no_save=True)
+    else:
+        run_mod._run_from_file_profiled(str(yaml_path), no_save=True)
+
+    # The sentinel was active for the duration of the legacy run...
+    assert observed["in_run"] == "1"
+    # ...and restored afterwards, including when legacy execution fails.
+    assert os.environ.get("PRAISONAI_IN_MODERN_RUN") == previous
+
+
+@pytest.mark.parametrize("previous", [None, "already-running"])
+@pytest.mark.parametrize("boundary", ["mark_exec_start", "mark_exec_end"])
+def test_profiled_yaml_restores_sentinel_when_profiler_raises(
+    monkeypatch, tmp_path, previous, boundary
+):
+    """Profiler bookkeeping must not leak routing suppression into later runs."""
+    import os
+
+    import praisonai_code.cli.commands.run as run_mod
+    import praisonai_code.cli.main as main_mod
+    from praisonai_code.cli.features.cli_profiler import CLIProfiler
+
+    class _Engine:
+        """Execute without provider calls while retaining the real profiler."""
+
+        def __init__(self, *args, **kwargs):
+            """Accept the engine's normal initialization parameters."""
+
+        def run(self):
+            """Verify routing suppression is active during execution."""
+            assert os.environ["PRAISONAI_IN_MODERN_RUN"] == "1"
+            return "DONE"
+
+    def fail_boundary(self):
+        """Simulate an instrumentation failure at the selected boundary."""
+        raise RuntimeError("profiler boundary failed")
+
+    monkeypatch.setattr(main_mod, "PraisonAI", _Engine)
+    monkeypatch.setattr(CLIProfiler, boundary, fail_boundary)
+    if previous is None:
+        monkeypatch.delenv("PRAISONAI_IN_MODERN_RUN", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_IN_MODERN_RUN", previous)
+    yaml_path = tmp_path / "agents.yaml"
+    yaml_path.write_text("framework: praisonai\nroles: {}\n")
+
+    with pytest.raises(RuntimeError, match="profiler boundary failed"):
+        run_mod._run_from_file_profiled(str(yaml_path), no_save=True)
+    assert os.environ.get("PRAISONAI_IN_MODERN_RUN") == previous
+
+
 def _run_from_file_with_broken_import(monkeypatch, tmp_path):
     """Drive ``_run_from_file`` with the ``PraisonAI`` import forced to fail.
 
@@ -315,3 +415,111 @@ def test_run_from_file_import_failure_exits_one_preserves_sentinel(
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _run_yaml_for_real(monkeypatch, tmp_path, options):
+    """Run ``run <options> agents.yaml`` with only the agent engine replaced.
+
+    ``PraisonAI.run()`` reads ``sys.argv`` a second time with the legacy parser,
+    so the real argv is set and that parser runs.
+    """
+    import sys
+    from typer.testing import CliRunner
+
+    import praisonai_code.cli.commands.run as run_mod
+    from praisonai_code.cli.output import console
+
+    pa = _load_module()
+    _require_wrapper_argparse()
+    seen = {}
+
+    class FakeGenerator:
+        def __init__(self, agent_file, framework, config_list, cli_config=None, **_kw):
+            seen.update(framework=framework, cli_config=cli_config)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def generate_crew_and_kickoff(self):
+            seen["mode"] = console.get_output_controller().mode
+            return "the answer"
+
+    (tmp_path / "agents.yaml").write_text(
+        "framework: praisonai\ntopic: t\nagents:\n  a: {role: R, goal: G, instructions: Hi}\n"
+    )
+    argv = ["--no-save", "--no-checkpoint", *options, "agents.yaml"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(pa, "_get_agents_generator", lambda: FakeGenerator)
+    monkeypatch.setattr(sys, "argv", ["praisonai", "run", *argv])
+    controller = console.OutputController()
+    monkeypatch.setattr(run_mod, "get_output_controller", lambda: controller)
+    monkeypatch.setattr(console, "get_output_controller", lambda: controller)
+    result = CliRunner().invoke(run_mod.app, argv)
+    assert sys.argv == ["praisonai", "run", *argv]
+    return result, seen, controller
+
+
+@pytest.mark.parametrize("options", [
+    ["--output", "verbose"],
+    ["--output=actions"],
+    ["-f", "praisonai"],
+    ["-fpraisonai"],
+    ["-f", "praisonai", "--profile"],
+])
+def test_run_yaml_options_survive_the_legacy_parser(monkeypatch, tmp_path, options):
+    result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, options)
+
+    assert result.exit_code == 0, result.output
+    assert seen["framework"] == "praisonai"
+
+
+@pytest.mark.parametrize("options", [[], ["--profile"], ["--output", "json"]])
+def test_run_yaml_refuses_plan(monkeypatch, tmp_path, options):
+    """The YAML path has no read-only planning mode, so nothing may run."""
+    result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, ["--plan", *options])
+
+    assert result.exit_code == 2
+    # CI forces colors, which split the option name.
+    message = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert "--plan" in message and "YAML" in message
+    assert seen == {}
+
+
+@pytest.mark.parametrize("options", [[], ["--profile"]])
+def test_run_yaml_stream_json_prints_only_events(monkeypatch, tmp_path, options):
+    import json
+
+    from praisonai_code.cli.output.console import OutputMode
+
+    result, seen, controller = _run_yaml_for_real(
+        monkeypatch, tmp_path, ["--output", "stream-json", *options]
+    )
+
+    assert result.exit_code == 0, result.output
+    events = [json.loads(line)["event"] for line in result.stdout.splitlines()]
+    assert events[:2] == ["start", "run.start"]
+    assert "the answer" in result.stderr
+    assert seen["mode"] == OutputMode.STREAM_JSON
+    assert seen["cli_config"]["output"] == "stream-json"
+    # The controller is process-wide: the next run must start neutral again.
+    assert controller.mode == OutputMode.TEXT
+    assert controller.event_stream is None
+
+
+def test_run_yaml_session_id_is_not_read_as_save(monkeypatch):
+    import sys
+
+    import praisonai_code.cli.commands.run as run_mod
+
+    argv = ["praisonai", "run", "-s", "abc", "--session=x", "a.yaml", "--", "-f", "x"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with run_mod._legacy_argv():
+        assert sys.argv == [
+            "praisonai", "run", "--session=x", "a.yaml", "--", "-f", "x",
+        ]
+    assert sys.argv is argv

@@ -1,6 +1,10 @@
 /**
  * N8N Integration - Webhook triggers and workflow export for n8n
  */
+import { redactError } from '../../observability/redact';
+import { isLoopbackRequest, requireBindToken, tokenMatches } from '../../utils/bind-guard';
+import { setHidden } from '../../utils/hidden';
+import { jsonResponse, readAnyJsonBody, toNodeHandler } from '../../utils/web-server';
 
 export interface N8NConfig {
   baseUrl?: string;
@@ -45,11 +49,12 @@ export class N8NIntegration {
 
   constructor(config: N8NConfig = {}) {
     this.config = {
+      ...config,
       baseUrl: config.baseUrl || process.env.N8N_BASE_URL || 'http://localhost:5678',
       apiKey: config.apiKey || process.env.N8N_API_KEY,
-      webhookPath: config.webhookPath || '/webhook',
-      ...config
+      webhookPath: config.webhookPath || '/webhook'
     };
+    setHidden(this, { config: this.config });
   }
 
   /**
@@ -292,38 +297,60 @@ return input;
   }
 
   /**
-   * Create a webhook listener (for local development)
+   * Create a webhook listener (for local development). Binds 127.0.0.1 by
+   * default; a non-loopback `host` requires `token`, which every request must
+   * send as `Authorization: Bearer <token>` or `X-Auth-Token`. Without a token
+   * it answers only requests that call it by a name of this machine, such as
+   * `localhost`, and no web page of another site. A body may have 10 MB.
+   * When `handler` throws, the caller gets a 500 and the log the reason: return
+   * what the caller should read.
    */
   async createWebhookListener(
     port: number,
-    handler: (payload: N8NWebhookPayload) => Promise<any>
+    handler: (payload: N8NWebhookPayload) => Promise<any>,
+    options: { host?: string; token?: string } = {}
   ): Promise<{ close: () => void }> {
+    const host = options.host ?? '127.0.0.1';
+    const token = options.token;
+    requireBindToken(host, token, {
+      server: 'N8N webhook listener', hint: 'Pass { token }',
+    });
     const http = await import('http');
 
-    const server = http.createServer(async (req, res) => {
+    const answer = toNodeHandler(async (request) => {
+      const payload: N8NWebhookPayload = await readAnyJsonBody(request);
+      try {
+        // A step of n8n takes an object, so a handler that returns nothing answers `{}`.
+        const result = JSON.stringify(await handler(payload)) ?? '{}';
+        return new Response(result, { headers: { 'Content-Type': 'application/json' } });
+      } catch (error) {
+        console.error('N8N webhook listener: the handler failed:', redactError(error));
+        return jsonResponse({ error: 'Internal server error' }, 500);
+      }
+    });
+    const server = http.createServer((req, res) => {
+      if (!token && !isLoopbackRequest(req)) {
+        res.writeHead(403);
+        res.end('Refused: without a token this listener answers only localhost. '
+          + 'Pass { token } to createWebhookListener() and send it as Authorization: Bearer <token>.');
+        return;
+      }
       if (req.method !== 'POST') {
         res.writeHead(405);
         res.end('Method not allowed');
         return;
       }
-
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', async () => {
-        try {
-          const payload = JSON.parse(body) as N8NWebhookPayload;
-          const result = await handler(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-        } catch (error: any) {
-          res.writeHead(500);
-          res.end(JSON.stringify({ error: error.message }));
-        }
-      });
+      const bearer = req.headers.authorization?.replace(/^Bearer /, '');
+      if (token && !tokenMatches(bearer, token) && !tokenMatches(req.headers['x-auth-token'], token)) {
+        res.writeHead(401);
+        res.end('Unauthorized');
+        return;
+      }
+      void answer(req, res);
     });
 
-    server.listen(port);
-    console.log(`N8N webhook listener started on port ${port}`);
+    server.listen(port, host);
+    console.log(`N8N webhook listener started on ${host}:${port}`);
 
     return {
       close: () => server.close()

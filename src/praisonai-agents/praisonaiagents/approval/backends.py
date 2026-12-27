@@ -11,13 +11,177 @@ Provides lightweight backends that ship with the core SDK:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import re
+import threading
 from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 
 from .protocols import ApprovalDecision, ApprovalRequest
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
+
+# All console backends share stdin, even across agents and async wrappers.
+_console_prompt_lock = threading.Lock()
+
+# Without a terminal (a pipe, a service, CI), wait this long for an answer on
+# stdin, then deny. ``echo o | script`` still answers at once.
+_OFF_TERMINAL_WAIT_SECONDS = 300.0
+# Set while an off-terminal prompt has timed out but its reader is still
+# blocked on stdin. Later prompts deny at once instead of each waiting again;
+# it clears when that reader finally gets a line or EOF.
+_stdin_stalled = threading.Event()
+
+
+def _is_terminal(stream: Any) -> bool:
+    try:
+        return bool(stream is not None and stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _stdin_is_terminal() -> bool:
+    import sys
+    return _is_terminal(sys.stdin)
+
+
+class _TerminalForThisThread:
+    """Stdout that is *terminal* for the thread that asks and *captured* for the rest.
+
+    A prompt can outlive its turn. Other threads keep their own output meanwhile,
+    and whoever still holds this object afterwards writes to *captured*.
+    """
+
+    def __init__(self, terminal: Any, captured: Any):
+        import io
+        self._terminal = terminal
+        self._captured = io.StringIO() if captured is None else captured
+        self._asking: Optional[int] = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._terminal if threading.get_ident() == self._asking else self._captured, name)
+
+
+@contextlib.contextmanager
+def prompt_on_terminal():
+    """Print on the terminal inside this block, even while stdout is captured.
+
+    A person whose answer is read from a terminal has to see the question. Only
+    this thread prints there. Does nothing without a terminal to read from or to
+    print to.
+    """
+    import sys
+    captured = sys.stdout
+    terminal = None
+    if _stdin_is_terminal() and not _is_terminal(captured):
+        terminal = next(filter(_is_terminal, (sys.__stdout__, sys.__stderr__)), None)
+    if terminal is None:
+        yield
+        return
+    sys.stdout = visible = _TerminalForThisThread(terminal, captured)
+    try:
+        yield
+    finally:
+        visible._asking = None
+        if sys.stdout is visible:  # else the capture ended while the prompt was open
+            sys.stdout = captured
+
+
+# How long a prompt that takes only answers already sent waits for one.
+_READY_ANSWER_WAIT_SECONDS = 1.0
+
+
+def _stdin_ready(wait: float) -> bool:
+    """Whether a read from stdin returns something, or its end, within *wait* seconds."""
+    import sys
+    import time
+    if sys.platform != "win32":
+        import select
+        try:
+            return bool(select.select([sys.stdin], [], [], max(0.0, wait))[0])
+        except (OSError, ValueError, TypeError):  # an object without a descriptor
+            return True
+    # ``select`` takes only sockets there; a pipe says how much it holds.
+    import _winapi
+    import msvcrt
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if _winapi.PeekNamedPipe(msvcrt.get_osfhandle(sys.stdin.fileno()), 0)[0]:
+                return True
+        except (OSError, ValueError, TypeError, AttributeError):  # its end, a file, no descriptor
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.02))
+
+
+def stdin_can_answer() -> bool:
+    """Whether a read from stdin will return: a terminal, piped input or its end.
+
+    False for an open pipe that stays silent.
+    """
+    import sys
+    if _stdin_is_terminal():
+        return True
+    if sys.stdin is None or _stdin_stalled.is_set():
+        return False
+    return _stdin_ready(_READY_ANSWER_WAIT_SECONDS)
+
+
+# The stdin of which an expired prompt has taken the start of a line. The rest of
+# that line answers no other prompt.
+_line_cut_on: Any = None
+
+
+def read_ready_line(prompt: str = "") -> str:
+    """``input(prompt)`` that raises ``TimeoutError`` when stdin stays silent.
+
+    The prompt is shown before the wait. A line that has begun has as long again
+    to end. Lines sent together stay on the pipe until each is asked for, because
+    ``stdin_can_answer`` cannot see text that Python has already buffered.
+    """
+    import codecs
+    import io
+    import sys
+    import time
+    global _line_cut_on
+    if _stdin_is_terminal():
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    if not stdin_can_answer():
+        raise TimeoutError("No answer on stdin (no terminal)")
+    stdin = sys.stdin
+    if not isinstance(stdin, io.TextIOWrapper):
+        return input()
+    deadline = time.monotonic() + _READY_ANSWER_WAIT_SECONDS
+    try:
+        stdin.reconfigure(errors=stdin.errors)  # refused where Python may hold text it has read
+        decoder = codecs.getincrementaldecoder(stdin.encoding)(stdin.errors or "strict")
+    except io.UnsupportedOperation:
+        stdin._CHUNK_SIZE = 1  # no read-ahead
+        decoder = None
+    line, begun = "", False
+    while not line.endswith("\n"):
+        left = deadline - time.monotonic()
+        if left <= 0 or not _stdin_ready(left):
+            if begun:
+                _line_cut_on = stdin
+            raise TimeoutError("No complete answer on stdin (no terminal)")
+        # One at a time: a longer read could wait for more than there is.
+        taken = stdin.buffer.read1(1) if decoder else stdin.read(1)
+        if not taken:
+            if _line_cut_on is stdin or not begun:
+                raise EOFError
+            break
+        begun = True
+        line += decoder.decode(taken) if decoder else taken
+        if _line_cut_on is stdin and line.endswith("\n"):
+            _line_cut_on, line, begun = None, "", False
+    return line[:-1].removesuffix("\r") if line.endswith("\n") else line
 
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None
@@ -105,12 +269,36 @@ def _sanitise_arguments(arguments: dict) -> dict:
     return cleaned
 
 
-_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
-_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN"})
+# Pattern strings, not compiled objects: this module loads with the first Agent, and
+# most agents have no AI reviewer. ``re`` caches them on first use.
+_VERDICT_TOKEN_RE = r"[A-Z]+"
+_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN", "CANNOT"})
+# Words that turn an opening APPROVE around: "APPROVE: REJECTED", "Approve denied",
+# '{"approve": false}'.
+_REFUSAL_RE = (
+    r"(?i)(?<![a-z])(?:den(?:y|ie[ds]|ying|ial)|refus|reject|declin|disapprov|veto|nope|unable|false)"
+)
+# "APPROVE none of these" refuses, "APPROVE. None of the files are sensitive" explains:
+# these count only in the sentence that holds the verdict.
+_SENTENCE_NEGATIONS = frozenset({"NONE", "NEITHER", "NOR"})
+# "APPROVE?" asks a question; whatever follows is not read as an approval.
+_QUESTIONED_APPROVE_RE = r"(?i)(?<![a-z])approve[\W_]*\?"
+# "won't", "isn't": the word tokens drop the apostrophe, so match these on the text.
+# "wont" and "isnt" count too; words such as "want" and "important" do not.
+_NEGATED_CONTRACTION_RE = (
+    r"(?i)(?:n['\u2019]|\b(?:wo|is|are|was|were|has|have|had|does|did|could|would|should)n)t\b"
+)
+# Words that may introduce the verdict: "Verdict: APPROVE", "I approve".
+_VERDICT_LEAD_IN = frozenset({
+    "I", "YES", "MY", "THE", "FINAL", "IS",
+    "VERDICT", "DECISION", "ANSWER", "RESPONSE", "RECOMMENDATION",
+})
+# End of a reasoning block that some models put before the answer.
+_REASONING_END_RE = r"(?i)</(?:think|thinking|reasoning)>"
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
-_ARGUMENTS_TAG_RE = re.compile(r"<\s*/?\s*arguments\s*>", re.IGNORECASE)
+_ARGUMENTS_TAG_RE = r"(?i)<\s*(?:/\s*)?arguments\s*>"
 
 
 def _neutralise_delimiters(value: str) -> str:
@@ -123,8 +311,8 @@ def _neutralise_delimiters(value: str) -> str:
     Replacing the angle brackets keeps the content visible to the reviewer
     while making it impossible to forge the boundary.
     """
-    return _ARGUMENTS_TAG_RE.sub(
-        lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value
+    return re.sub(
+        _ARGUMENTS_TAG_RE, lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value
     )
 
 
@@ -134,20 +322,32 @@ def _parse_verdict(response_text: str) -> str:
     The reviewer is instructed to reply with exactly one word. To honour that
     contract without being fooled by prose, the response is tokenised into
     alphabetic words and matched against the verdict vocabulary. Approval is
-    granted only when ``APPROVE`` is the *sole* verdict token AND no negation
-    word (``NOT``/``NO``/``NEVER``/…) appears — so ``DO NOT APPROVE`` (which
-    carries no ``DENY`` token yet is clearly a refusal) fails closed instead of
-    being read as an approval by naive substring matching. A lone ``ESCALATE``
+    granted only when the answer *starts* with ``APPROVE`` (after an optional
+    lead-in such as ``Verdict:``), it is not put as a question (``APPROVE?``), it
+    is the *sole* verdict token AND no negation (``NOT``/``NO``/``NEVER``/…) or
+    refusal word (``REJECTED``/``DENIED``/…) appears — so ``DO NOT APPROVE`` and
+    ``I refuse to approve`` (which carry no ``DENY`` token yet are clearly
+    refusals) fail closed instead of being read as an approval. A lone ``ESCALATE``
     (without a competing verdict) defers to a human; everything else — empty,
     ambiguous, mixed, or negated — denies.
     """
-    tokens = _VERDICT_TOKEN_RE.findall((response_text or "").upper())
+    tokens = re.findall(_VERDICT_TOKEN_RE, (response_text or "").upper())
     token_set = set(tokens)
     has_approve = "APPROVE" in token_set
+    answer = re.split(_REASONING_END_RE, response_text or "")[-1]
+    answer_tokens = re.findall(_VERDICT_TOKEN_RE, answer.upper())
+    first_word = next((t for t in answer_tokens if t not in _VERDICT_LEAD_IN), None)
+    verdict_sentence = re.split(r"[.!\n]", answer.upper().partition("APPROVE")[2], maxsplit=1)[0]
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
-    has_negation = bool(token_set & _NEGATIONS)
-    if has_approve and not has_deny and not has_escalate and not has_negation:
+    has_negation = bool(
+        token_set & _NEGATIONS
+        or _SENTENCE_NEGATIONS.intersection(re.findall(_VERDICT_TOKEN_RE, verdict_sentence))
+        or re.search(_NEGATED_CONTRACTION_RE, response_text or "")
+        or re.search(_REFUSAL_RE, response_text or "")
+        or re.search(_QUESTIONED_APPROVE_RE, answer)
+    )
+    if first_word == "APPROVE" and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"
     if has_escalate and not has_deny and not has_approve:
         return "ESCALATE"
@@ -169,6 +369,37 @@ def _suggest_scope_pattern(request: ApprovalRequest) -> str:
     except Exception:  # noqa: BLE001 — suggestion is advisory only
         return target
 
+
+def _outside_workspace_line(request: ApprovalRequest) -> Optional[str]:
+    """Say which folders outside the workspace a shell command touches, if any.
+
+    A hint for the person who approves, not protection. Never raises, because
+    the prompt must always appear.
+    """
+    try:
+        import os
+
+        from ..permissions.manager import PermissionManager, _run_context
+        from .utils import fold_argument_names
+
+        args = fold_argument_names(request.arguments)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        start, env = _run_context(args)  # the tool starts in the current folder, also if the workspace is another
+        root = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
+        folders = PermissionManager(
+            agent_name=request.agent_name, workspace_root=root).outside_workspace(command, start, env)
+        if folders is None:
+            return "Could not work out which folders this command touches."
+        # A line break or escape code in a name must not look like part of the prompt.
+        shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+        return f"Outside the workspace: {shown}" if shown else None
+    except Exception:  # noqa: BLE001 — the line is advisory only
+        logger.debug("Could not look for folders outside the workspace", exc_info=True)
+        return None
+
+
 class AutoApproveBackend:
     """Always approves.  Use for bots or trusted unattended environments."""
 
@@ -179,7 +410,14 @@ class AutoApproveBackend:
         return ApprovalDecision(approved=True, reason="auto-approved", approver="system")
 
 class ConsoleBackend:
-    """Interactive Rich terminal prompt.  Default for CLI usage."""
+    """Interactive Rich terminal prompt.  Default for CLI usage.
+
+    With ``ready_answers_only``, a prompt without a terminal takes an answer that
+    arrives within a moment of being asked and denies when stdin stays silent.
+    """
+
+    def __init__(self, ready_answers_only: bool = False):
+        self._ready_answers_only = ready_answers_only
 
     @staticmethod
     def _render_diff_markup(diff: str, max_lines: int = 40) -> str:
@@ -218,11 +456,13 @@ class ConsoleBackend:
         ``scope_pattern`` is the reusable target to persist for ``always``
         (``None`` otherwise). ``feedback`` carries optional free-text guidance
         captured by the "deny & redirect" choice (``None`` otherwise).
-        A plain denial returns ``(False, "once", None, None)``.
+        A plain denial returns ``(False, "once", None, None)``. Returns ``None``
+        when only ready answers are taken and none arrived.
         """
         Console = _get_rich_console()
         Panel = _get_rich_panel()
         Prompt = _get_rich_prompt()
+        from rich.text import Text
 
         console = Console()
 
@@ -234,10 +474,16 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
-        tool_info = f"[bold]Function:[/] {request.tool_name}\n"
-        tool_info += f"[bold]Risk Level:[/] [{risk_color}]{request.risk_level.upper()}[/{risk_color}]\n"
+        tool_info = Text.assemble(
+            ("Function: ", "bold"),
+            f"{request.tool_name}\n",
+            ("Risk Level: ", "bold"),
+            (str(request.risk_level).upper(), risk_color),
+            "\n",
+        )
         if request.agent_name:
-            tool_info += f"[bold]Agent:[/] {request.agent_name}\n"
+            tool_info.append("Agent: ", "bold")
+            tool_info.append(f"{request.agent_name}\n")
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
@@ -245,18 +491,22 @@ class ConsoleBackend:
         # argument summary when no diff is present (non-edit tools).
         diff = (request.context or {}).get("diff")
         if diff:
-            tool_info += "[bold]Diff:[/]\n"
-            tool_info += self._render_diff_markup(diff)
+            tool_info.append("Diff:\n", "bold")
+            tool_info.append(Text.from_markup(self._render_diff_markup(diff), emoji=False))
         else:
-            tool_info += "[bold]Arguments:[/]\n"
+            tool_info.append("Arguments:\n", "bold")
             for key, value in request.arguments.items():
                 str_value = str(value)
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
-                tool_info += f"  {key}: {str_value}\n"
+                tool_info.append(f"  {key}: {str_value}\n")
+            outside = _outside_workspace_line(request)
+            if outside:
+                tool_info.append(f"{outside}\n")
 
+        tool_info.rstrip()
         console.print(Panel(
-            tool_info.strip(),
+            tool_info,
             title="🔒 Tool Approval Required",
             border_style=risk_color,
             title_align="left",
@@ -264,18 +514,25 @@ class ConsoleBackend:
 
         suggested = _suggest_scope_pattern(request)
         always_label = f"always ({suggested})" if suggested else "always"
+        source: dict = {}
+        if self._ready_answers_only and not _stdin_is_terminal():
+            from types import SimpleNamespace
+            source["stream"] = SimpleNamespace(readline=read_ready_line)
 
         try:
-            console.print(
-                f"[{risk_color}]Allow {request.tool_name}?[/{risk_color}]  "
-                f"[o] once   [s] this session   [a] {always_label}   "
-                f"[n] no   [d] deny & redirect"
-            )
+            console.print(Text.assemble(
+                (f"Allow {request.tool_name}?", risk_color),
+                f"  [o] once   [s] this session   [a] {always_label}   "
+                "[n] no   [d] deny & redirect",
+            ))
             choice = Prompt.ask(
                 "Choice",
                 choices=["o", "s", "a", "n", "d"],
                 default="n",
+                **source,
             )
+        except TimeoutError:
+            return None
         except (KeyboardInterrupt, EOFError):
             return (False, "once", None, None)
 
@@ -283,8 +540,8 @@ class ConsoleBackend:
             return (False, "once", None, None)
         if choice == "d":
             try:
-                feedback = Prompt.ask("What should the agent do instead?").strip()
-            except (KeyboardInterrupt, EOFError):
+                feedback = Prompt.ask("What should the agent do instead?", **source).strip()
+            except (KeyboardInterrupt, EOFError, TimeoutError):
                 feedback = ""
             return (False, "once", None, feedback or None)
         if choice == "s":
@@ -293,10 +550,69 @@ class ConsoleBackend:
             return (True, "always", suggested or None, None)
         return (True, "once", None, None)
 
+    def _prompt_off_terminal(self, request: ApprovalRequest, timeout: Optional[float]):
+        """Read the answer from a non-terminal stdin, giving up after a while.
+
+        An open pipe that never sends a line would otherwise block forever.
+        Returns ``None`` when no answer arrives in time.
+        """
+        if _stdin_stalled.is_set():
+            return None  # an earlier prompt is still waiting on this stdin
+        wait = timeout if timeout and timeout > 0 else _OFF_TERMINAL_WAIT_SECONDS
+        import time
+        deadline = time.monotonic() + wait
+        # Acquire before spawning. A queued prompt must never start after its deadline.
+        if not _console_prompt_lock.acquire(timeout=wait):
+            return None
+        box: dict = {}
+        finished = threading.Condition()
+
+        def _ask() -> None:
+            try:
+                if time.monotonic() >= deadline:
+                    return
+                result = self._prompt_user(request)
+                if time.monotonic() < deadline:
+                    box["result"] = result
+            except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
+                box["error"] = exc
+            finally:
+                with finished:
+                    box["done"] = True
+                    _stdin_stalled.clear()
+                    finished.notify()
+                _console_prompt_lock.release()
+
+        try:
+            threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True).start()
+        except BaseException:
+            _console_prompt_lock.release()
+            raise
+        # Serialize timeout and completion so a late answer always clears the stall.
+        with finished:
+            if not finished.wait_for(lambda: "done" in box, max(0, deadline - time.monotonic())):
+                _stdin_stalled.set()
+                return None
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         """Synchronous approval via Rich console prompt."""
         try:
-            approved, scope, scope_pattern, feedback = self._prompt_user(request)
+            if _stdin_is_terminal():
+                with _console_prompt_lock, prompt_on_terminal():
+                    answer = self._prompt_user(request)
+            else:
+                answer = self._prompt_off_terminal(request, timeout)
+                if answer is None:
+                    logger.warning(
+                        "No approval answer for %s on stdin (not a terminal), so it is denied. "
+                        "Configure an approval backend or set PRAISONAI_AUTO_APPROVE=true "
+                        "for unattended runs.", request.tool_name)
+                    return ApprovalDecision(
+                        approved=False, reason="No answer on stdin (no terminal)", approver="console")
+            approved, scope, scope_pattern, feedback = answer
             if approved:
                 return ApprovalDecision(
                     approved=True,
@@ -335,7 +651,7 @@ class AgentApproval:
         approver_agent: An Agent instance that will evaluate approval requests.
             If ``None``, a default approver agent is created with sensible
             instructions.
-        llm: LLM model to use for the default approver agent (default ``gpt-4o-mini``).
+        llm: LLM model to use for the default approver agent (default ``gpt-6-luna``).
 
     Example::
 
@@ -356,7 +672,7 @@ class AgentApproval:
     def __init__(
         self,
         approver_agent: Any = None,
-        llm: str = "gpt-4o-mini",
+        llm: str = DEFAULT_MODEL,
     ):
         self._approver_agent = approver_agent
         self._llm = llm
@@ -490,15 +806,32 @@ class CallbackBackend:
 
     def __init__(self, callback):
         self._callback = callback
+        # A host marks its default prompt so; an ``allow`` rule of the user answers it.
+        self.attached_by_default = getattr(callback, "attached_by_default", False) is True
 
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         result = self._callback(request.tool_name, request.arguments, request.risk_level)
+        if inspect.isawaitable(result):
+            # An ``async def`` callback returns a coroutine, which is always truthy.
+            # Await it so the callback's own answer decides; deny if it cannot finish.
+            from .utils import run_coroutine_safely
+
+            async def await_answer(answer):
+                return await answer
+
+            try:
+                result = run_coroutine_safely(await_answer(result), timeout=timeout)
+            except Exception as e:  # noqa: BLE001 — fail closed
+                logger.debug("Async approval callback failed: %s", e)
+                return ApprovalDecision(approved=False, reason="Approval callback failed")
         if isinstance(result, ApprovalDecision):
             return result
-        # Legacy callbacks may return dict-like or bool
-        if isinstance(result, bool):
-            return ApprovalDecision(approved=result)
-        return ApprovalDecision(approved=bool(result))
+        # Legacy callbacks may return dict-like or bool. Never use truthiness:
+        # the string "false" and an un-awaited coroutine are both truthy.
+        from .utils import explicit_approval
+        if isinstance(result, dict):
+            return ApprovalDecision(approved=explicit_approval(result.get("approved")))
+        return ApprovalDecision(approved=explicit_approval(result))
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         if asyncio.iscoroutinefunction(self._callback):
@@ -508,8 +841,12 @@ class CallbackBackend:
             result = await loop.run_in_executor(
                 None, self._callback, request.tool_name, request.arguments, request.risk_level,
             )
+            # Callable objects and decorated callbacks can return an awaitable too.
+            if inspect.isawaitable(result):
+                result = await result
         if isinstance(result, ApprovalDecision):
             return result
-        if isinstance(result, bool):
-            return ApprovalDecision(approved=result)
-        return ApprovalDecision(approved=bool(result))
+        from .utils import explicit_approval
+        if isinstance(result, dict):
+            return ApprovalDecision(approved=explicit_approval(result.get("approved")))
+        return ApprovalDecision(approved=explicit_approval(result))

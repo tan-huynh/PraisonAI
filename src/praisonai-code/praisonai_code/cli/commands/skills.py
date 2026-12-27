@@ -95,16 +95,17 @@ def bundle_show(
 
 @app.command("list")
 def skills_list(
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed info"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show skill descriptions (also shown by default)"),
 ):
     """List available skills."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['skills', 'list']
-    if verbose:
-        argv.append('--verbose')
-    
-    run_wrapper_command(argv, feature="skills")
+    try:
+        from praisonai_code.cli.features.skills import SkillsHandler
+
+        handler = SkillsHandler(verbose=True)
+        handler.list_skills(include_defaults=True)
+    except Exception as e:  # noqa: BLE001 - surface a friendly message
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
 
 
 @app.command("validate")
@@ -114,7 +115,7 @@ def skills_validate(
     """Validate a skill."""
     from praisonai_code._wrapper_bridge import run_wrapper_command
     
-    argv = ['skills', 'validate', path]
+    argv = ['skills', 'validate', f'--path={path}']
     
     run_wrapper_command(argv, feature="skills")
 
@@ -126,7 +127,7 @@ def skills_create(
     """Create a new skill."""
     from praisonai_code._wrapper_bridge import run_wrapper_command
     
-    argv = ['skills', 'create', name]
+    argv = ['skills', 'create', f'--name={name}']
     
     run_wrapper_command(argv, feature="skills")
 
@@ -273,6 +274,8 @@ def skills_sync(
     Syncs remote skills into a versioned cache under ~/.praisonai/cache so that
     ``discover_skills`` (and every agent) picks up the latest without a manual
     ``skills install``. Offline-safe: keeps the last-good cache on failure.
+    On Windows, Developer Mode is optional. Sync stages a local copy when
+    it cannot create a symlink.
 
     Examples:
         praisonai skills sync https://github.com/org/skills-repo
@@ -341,7 +344,7 @@ def _load_configured_skill_sources():
         if not path.exists():
             return []
         try:
-            data = yaml.safe_load(path.read_text()) or {}
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception:
             return []
         skills_cfg = data.get("skills") or {}
@@ -440,7 +443,7 @@ def skills_search(
             if skill.path:
                 skill_md = skill.path / "SKILL.md"
                 if skill_md.exists():
-                    content = skill_md.read_text()
+                    content = skill_md.read_text(encoding="utf-8")
                     if pattern.search(content):
                         matches.append(skill)
         

@@ -13,6 +13,9 @@
  * lifecycle, not a terminal outcome, so its values are incompatible and it is
  * not reused.
  */
+import type { AgentCostSummary } from './features/budget';
+import type { RunStep } from './loop/types';
+import type { AgentMessage, StopReason } from './simple';
 
 // ============================================================================
 // RunStatus / TerminationReason (praisonaiagents/run_outcome.py)
@@ -316,7 +319,12 @@ export type TerminalReason =
   | 'cancelled'
   | 'aborted'
   | 'failed'
+  /** The provider's filter withheld a part of the answer. The rest is in `text`. */
   | 'content_filtered'
+  /**
+   * There is no answer that can be used, because the model or the provider's filter refused: the error
+   * code is `REFUSED`. A refusal in words, where no schema was asked for, is an answer: `completed`.
+   */
   | 'refused'
   | 'length_truncated';
 
@@ -351,12 +359,20 @@ export const TERMINAL_REASON_PRECEDENCE: Readonly<Record<TerminalReason, number>
  * Constructor fields of `RunOutcome`.
  * Python parity: praisonaiagents/agent/run_outcome.py:65-67
  */
-export interface RunOutcomeInit {
+export interface RunOutcomeInit<T = string> {
   reason: TerminalReason;
-  /** Partial or final text, if any. */
-  output?: string;
-  /** Redacted message when `reason === "failed"`. */
+  /** Partial or final text, if any; the typed value of a run with an `output` schema. */
+  output?: T;
+  /** What went wrong. */
   error?: string;
+  // What `returnOutcome` adds:
+  text?: string;
+  cause?: unknown;
+  steps?: readonly RunStep[];
+  messages?: readonly AgentMessage[];
+  usage?: AgentCostSummary;
+  stopReason?: StopReason | null;
+  durationMs?: number;
 }
 
 /** Lower-cased error name substrings that classify an exception. */
@@ -390,16 +406,50 @@ function nameMatches(exc: unknown, needles: readonly string[]): boolean {
  * Closed, canonical description of how an agent run ended. Instances are
  * frozen (Python: `@dataclass(frozen=True)`).
  * Python parity: praisonaiagents/agent/run_outcome.py:55-117 (`RunOutcome`)
+ *
+ * `agent.run(prompt, { returnOutcome: true })` resolves to one, which also says
+ * what the run did. An outcome that was made by hand has only the first three fields.
  */
-export class RunOutcome {
+export class RunOutcome<T = string> {
+  /** How the run ended. A run that was stopped by `maxIterations` and still answered is `'completed'`: see `stopReason`. */
   readonly reason: TerminalReason;
-  readonly output?: string;
+  /** The answer: the text, or the typed value of a run with an `output` schema. */
+  readonly output?: T;
+  /** What went wrong, in words. */
   readonly error?: string;
+  /** The answer as text; when the run did not get to its end, the part of it that had arrived. */
+  readonly text: string;
+  /** The error that the run would have thrown. */
+  readonly cause?: unknown;
+  /**
+   * Each answer of the model with the tools it led to, oldest first, also one that `reflection` had
+   * written again or that broke off. A request that failed before any text came is not among them, and
+   * what is asked beside the answer (a plan, a critique, the verdict of a judge) only counts in `usage`.
+   */
+  readonly steps: readonly RunStep[];
+  /** What the run added, or would have added, to the conversation. */
+  readonly messages: readonly AgentMessage[];
+  /**
+   * Tokens, USD and model calls of this run alone, those of the agents it handed
+   * work to included. `NaN` where that cannot be known: runs of one agent that
+   * overlap in a browser, which has no `AsyncLocalStorage`.
+   */
+  readonly usage: AgentCostSummary;
+  /** As `agent.lastStopReason`, but of this run. */
+  readonly stopReason: StopReason | null;
+  readonly durationMs: number;
 
-  constructor(init: RunOutcomeInit) {
+  constructor(init: RunOutcomeInit<T>) {
     this.reason = init.reason;
     this.output = init.output;
     this.error = init.error;
+    this.text = init.text ?? (typeof init.output === 'string' ? init.output : '');
+    this.cause = init.cause;
+    this.steps = init.steps ?? [];
+    this.messages = init.messages ?? [];
+    this.usage = init.usage ?? { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 };
+    this.stopReason = init.stopReason ?? null;
+    this.durationMs = init.durationMs ?? 0;
     Object.freeze(this);
   }
 
@@ -423,7 +473,7 @@ export class RunOutcome {
    * Python parity: praisonaiagents/agent/run_outcome.py:86-117 (`RunOutcome.from_exception`)
    */
   static fromException(exc: unknown, output?: string): RunOutcome {
-    if (nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
+    if ((exc as { code?: unknown } | null | undefined)?.code === 'TIME_LIMIT' || nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
       return new RunOutcome({ reason: 'hard_timeout', output });
     }
     if (nameMatches(exc, ['aborterror']) || nameMatches(exc, CANCELLED_NEEDLES)) {
@@ -436,6 +486,12 @@ export class RunOutcome {
     return new RunOutcome({ reason: 'failed', output, error: message });
   }
 }
+
+/** What `returnOutcome` resolves to. Once `succeeded` is checked, `output` is there. */
+export type EndedRun<T = string> = RunOutcome<T> & (
+  | { readonly succeeded: true; readonly output: T }
+  | { readonly succeeded: false }
+);
 
 /**
  * Map a provider `finish_reason`/refusal signal to a terminal reason.
@@ -457,4 +513,171 @@ export function classifyFinishReason(
   if (fr.includes('refus')) return 'refused';
   if (fr === 'length' || fr.includes('max_tokens') || fr.includes('truncat')) return 'length_truncated';
   return undefined;
+}
+
+// ============================================================================
+// Canonical terminal-outcome contract (praisonaiagents/run_outcome.py:319-453)
+//
+// A gateway run can end for several reasons that observe the run concurrently
+// (idle timeout, run-budget timeout, external /stop, provider error, supersede
+// by a newer turn, normal completion). `RunTerminal` is the single closed
+// discriminated union for "how a run ended". `mergeRunTerminal` folds racing
+// terminal observations into one authoritative outcome with a fixed,
+// deterministic precedence so a deliberate cancellation or a hard timeout is
+// never silently overwritten by a late, generic provider error. `collapse`
+// projects back onto the existing `AgentRunStatus` vocabulary so nothing
+// downstream breaks.
+// ============================================================================
+
+/**
+ * How a run ended, in order of increasing attribution strength. `merge` may
+ * only refine toward a stronger kind; it never downgrades.
+ * Python parity: praisonaiagents/run_outcome.py:335 (`TerminalKind`)
+ */
+export type TerminalKind = 'ok' | 'failed' | 'timeout' | 'aborted';
+
+/**
+ * What observed the run ending.
+ * Python parity: praisonaiagents/run_outcome.py:338-345 (`TerminalSource`)
+ */
+export type TerminalSource =
+  | 'completion' // normal completion
+  | 'idle' // idle timeout
+  | 'run_budget' // run-budget / hard timeout
+  | 'external' // external /stop (deliberate user cancellation)
+  | 'provider' // provider error
+  | 'superseded'; // superseded by a newer turn
+
+/**
+ * Precedence rank per kind: higher wins a merge. A weaker later observation
+ * never downgrades a stronger recorded one.
+ * Python parity: praisonaiagents/run_outcome.py:349-354 (`_TERMINAL_KIND_RANK`)
+ */
+const TERMINAL_KIND_RANK: Readonly<Record<TerminalKind, number>> = Object.freeze({
+  ok: 0,
+  failed: 1,
+  timeout: 2,
+  aborted: 3,
+});
+
+/**
+ * Sticky sources: once recorded, they can never be overwritten by a later
+ * observation of a different (or weaker) kind. A deliberate cancellation, a
+ * hard run-budget timeout, and a supersede are all intentional terminals.
+ * Python parity: praisonaiagents/run_outcome.py:359 (`_STICKY_SOURCES`)
+ */
+const STICKY_SOURCES: ReadonlySet<TerminalSource> = new Set<TerminalSource>([
+  'external',
+  'run_budget',
+  'superseded',
+]);
+
+/**
+ * Project each terminal kind onto the existing `AgentRunStatus` vocabulary.
+ * Python parity: praisonaiagents/run_outcome.py:362-367 (`_TERMINAL_KIND_TO_RUN_STATUS`)
+ */
+const TERMINAL_KIND_TO_RUN_STATUS: Readonly<Record<TerminalKind, AgentRunStatus>> = Object.freeze({
+  ok: 'success',
+  failed: 'failure',
+  timeout: 'timeout',
+  aborted: 'cancelled',
+});
+
+/**
+ * Constructor fields of `RunTerminal`.
+ * Python parity: praisonaiagents/run_outcome.py:380-382 (dataclass fields)
+ */
+export interface RunTerminalInit {
+  kind: TerminalKind;
+  source: TerminalSource;
+  detail?: string;
+}
+
+/**
+ * One authoritative way a run ended — a closed discriminated union.
+ *
+ * `kind` is the collapsed terminal category; `source` records which observer
+ * produced it (used to decide stickiness). Instances are frozen so a recorded
+ * outcome is immutable — refinement happens by producing a new instance via
+ * {@link mergeRunTerminal}, never by mutation (Python: `@dataclass(frozen=True)`).
+ * Python parity: praisonaiagents/run_outcome.py:370-395 (`RunTerminal`)
+ */
+export class RunTerminal {
+  readonly kind: TerminalKind;
+  readonly source: TerminalSource;
+  readonly detail?: string;
+
+  constructor(init: RunTerminalInit) {
+    this.kind = init.kind;
+    this.source = init.source;
+    this.detail = init.detail;
+    Object.freeze(this);
+  }
+
+  /**
+   * Serialise to a plain object (JSON friendly, round-trippable). Keys match
+   * Python's `to_dict()`; an absent `detail` is `null`.
+   */
+  toDict(): { kind: TerminalKind; source: TerminalSource; detail: string | null } {
+    return { kind: this.kind, source: this.source, detail: this.detail ?? null };
+  }
+
+  /** Rehydrate from a plain object produced by {@link toDict}. */
+  static fromDict(data: { kind: TerminalKind; source: TerminalSource; detail?: string | null }): RunTerminal {
+    return new RunTerminal({ kind: data.kind, source: data.source, detail: data.detail ?? undefined });
+  }
+}
+
+/**
+ * Whether `outcome` can never be overwritten by a later observation.
+ *
+ * Deliberate cancellations (`external`), hard run-budget timeouts
+ * (`run_budget`), and supersedes (`superseded`) are intentional terminals:
+ * once recorded they are authoritative.
+ * Python parity: praisonaiagents/run_outcome.py:398-405 (`is_sticky`)
+ */
+export function isSticky(outcome: RunTerminal): boolean {
+  return STICKY_SOURCES.has(outcome.source);
+}
+
+/**
+ * Fold a newly-observed terminal into the current one (refine-only).
+ *
+ * Pure, deterministic and order-independent: folding the same set of
+ * observations always yields the same authoritative outcome regardless of the
+ * sequence in which they arrive. A later, weaker observation never overwrites
+ * a stronger one, and a sticky terminal always wins over an equally-ranked
+ * non-sticky one no matter which was observed first.
+ * Python parity: praisonaiagents/run_outcome.py:408-444 (`merge_run_terminal`)
+ */
+export function mergeRunTerminal(
+  current: RunTerminal | null | undefined,
+  observed: RunTerminal
+): RunTerminal {
+  if (current === null || current === undefined) {
+    return observed;
+  }
+  if (isSticky(current)) {
+    return current;
+  }
+  const currentRank = TERMINAL_KIND_RANK[current.kind] ?? 0;
+  const observedRank = TERMINAL_KIND_RANK[observed.kind] ?? 0;
+  if (observedRank > currentRank) {
+    return observed;
+  }
+  if (observedRank === currentRank && isSticky(observed)) {
+    return observed;
+  }
+  return current;
+}
+
+/**
+ * Project a `RunTerminal` onto the existing `AgentRunStatus` vocabulary.
+ *
+ * Collapses to exactly one of `success`/`timeout`/`cancelled`/`failure` for
+ * all downstream consumers.
+ * Python parity: praisonaiagents/run_outcome.py:447-453 (`collapse`)
+ */
+export function collapse(outcome: RunTerminal): AgentRunStatus {
+  return TERMINAL_KIND_TO_RUN_STATUS[outcome.kind] ?? 'failure';
 }

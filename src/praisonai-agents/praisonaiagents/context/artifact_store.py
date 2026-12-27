@@ -22,7 +22,15 @@ from .artifacts import (
     GrepMatch,
     compute_checksum,
     generate_summary,
+    redact_content,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_segment(value: Any) -> str:
+    """Sanitise an id for use as a single path segment under the store root."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(value)).lstrip(".") or "_"
 
 
 class FileSystemArtifactStore:
@@ -56,13 +64,6 @@ class FileSystemArtifactStore:
         
         self.retention_days = retention_days
         self.redact_secrets = redact_secrets
-        self._secret_patterns = [
-            r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-            r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        ]
         
         # Ensure base directory exists
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -82,8 +83,18 @@ class FileSystemArtifactStore:
         Returns:
             ArtifactRef pointing to the stored artifact
         """
-        # Serialize content and prepare for redaction
-        if isinstance(content, (str, bytes)):
+        is_text = isinstance(content, (str, bytes))
+
+        # Redact before serializing, so that structured data stays loadable
+        if self.redact_secrets and isinstance(content, bytes):
+            try:
+                content = redact_content(content.decode("utf-8")).encode("utf-8")
+            except UnicodeDecodeError:
+                pass  # binary data is stored as it is
+        elif self.redact_secrets:
+            content = redact_content(content)
+        
+        if is_text:
             content_str = content if isinstance(content, str) else None
             content_bytes = content.encode("utf-8") if isinstance(content, str) else content
             mime_type = "text/plain"
@@ -93,12 +104,6 @@ class FileSystemArtifactStore:
             content_bytes = content_str.encode("utf-8")
             mime_type = "application/json"
         
-        # Redact secrets if enabled (for text and JSON content)
-        if self.redact_secrets and content_str:
-            for pattern in self._secret_patterns:
-                content_str = re.sub(pattern, "[REDACTED]", content_str)
-            content_bytes = content_str.encode("utf-8")
-        
         # Compute checksum
         checksum = compute_checksum(content_bytes)
         
@@ -106,7 +111,7 @@ class FileSystemArtifactStore:
         artifact_id = f"{checksum[:12]}_{uuid.uuid4().hex[:8]}"
         
         # Create directory structure
-        artifact_dir = self.base_dir / metadata.agent_id / metadata.run_id
+        artifact_dir = self.base_dir / _safe_segment(metadata.agent_id) / _safe_segment(metadata.run_id)
         artifact_dir.mkdir(parents=True, exist_ok=True)
         
         # Write content to file
@@ -124,6 +129,8 @@ class FileSystemArtifactStore:
         
         # Generate summary (use redacted content if available)
         summary_source = content_str if content_str else str(content)
+        if content_str is None and self.redact_secrets:
+            summary_source = redact_content(summary_source)
         summary = generate_summary(summary_source, max_chars=200)
         
         # Create and return reference
@@ -141,7 +148,7 @@ class FileSystemArtifactStore:
             turn_id=metadata.turn_id,
         )
         
-        logging.debug(f"Stored artifact {artifact_id} ({len(content_bytes)} bytes) at {artifact_path}")
+        logger.debug(f"Stored artifact {artifact_id} ({len(content_bytes)} bytes) at {artifact_path}")
         
         return ref
     
@@ -209,6 +216,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if lines <= 0:
+            return ""
         
         content = path.read_text(encoding="utf-8", errors="replace")
         content_lines = content.splitlines()
@@ -232,6 +241,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if lines <= 0:
+            return ""
         
         content = path.read_text(encoding="utf-8", errors="replace")
         content_lines = content.splitlines()
@@ -263,6 +274,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if max_matches <= 0:
+            return []
         
         content = path.read_text(encoding="utf-8", errors="replace")
         lines = content.splitlines()
@@ -360,30 +373,19 @@ class FileSystemArtifactStore:
             List of matching ArtifactRef objects
         """
         artifacts = []
-        
-        # Determine search path based on filters
-        if agent_id and run_id:
-            search_path = self.base_dir / agent_id / run_id
-            if search_path.exists():
-                search_paths = [search_path]
-            else:
-                search_paths = []
-        elif agent_id:
-            agent_path = self.base_dir / agent_id
-            if agent_path.exists():
-                search_paths = [p for p in agent_path.iterdir() if p.is_dir()]
-            else:
-                search_paths = []
-        else:
-            # Search all - but respect run_id filter if provided
-            search_paths = []
-            for agent_dir in self.base_dir.iterdir():
-                if agent_dir.is_dir():
-                    for run_dir in agent_dir.iterdir():
-                        if run_dir.is_dir():
-                            # If run_id filter provided, only include matching runs
-                            if run_id is None or run_dir.name == run_id:
-                                search_paths.append(run_dir)
+
+        def _dirs(parents: List[Path], value: Optional[str]) -> List[Path]:
+            if not value:
+                return [d for p in parents if p.is_dir() for d in p.iterdir() if d.is_dir()]
+            names = {_safe_segment(value)}
+            raw = str(value)
+            if raw not in (".", "..") and not re.search(r"[/\\:\x00]", raw):
+                names.add(raw)  # legacy, pre-sanitisation directory name
+            return [p / n for p in parents for n in names if (p / n).is_dir()]
+
+        # Sanitised names can collide (e.g. "a/b" and "a_b"), so the stored
+        # metadata is the source of truth for the agent/run filters below.
+        search_paths = _dirs(_dirs([self.base_dir], agent_id), run_id)
         
         # Search for artifacts
         for dir_path in search_paths:
@@ -391,6 +393,10 @@ class FileSystemArtifactStore:
                 try:
                     meta_data = json.loads(meta_file.read_text())
                     
+                    if agent_id and meta_data.get("agent_id") != agent_id:
+                        continue
+                    if run_id and meta_data.get("run_id") != run_id:
+                        continue
                     # Apply tool_name filter if specified
                     if tool_name and meta_data.get("tool_name") != tool_name:
                         continue
@@ -416,7 +422,7 @@ class FileSystemArtifactStore:
                     )
                     artifacts.append(ref)
                 except Exception as e:
-                    logging.debug(f"Error loading artifact metadata from {meta_file}: {e}")
+                    logger.debug(f"Error loading artifact metadata from {meta_file}: {e}")
         
         # Sort by creation time (newest first)
         artifacts.sort(key=lambda x: x.created_at, reverse=True)
@@ -441,6 +447,6 @@ class FileSystemArtifactStore:
             if artifact.created_at < cutoff_time:
                 if self.delete(artifact):
                     deleted_count += 1
-                    logging.debug(f"Deleted old artifact {artifact.artifact_id}")
+                    logger.debug(f"Deleted old artifact {artifact.artifact_id}")
         
         return deleted_count

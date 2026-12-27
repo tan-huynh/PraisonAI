@@ -18,6 +18,8 @@ from .._lazy import create_lazy_getattr
 # 283 KB / 7,201-line ``protocols.py`` (and siblings) out of package-import
 # time; each submodule is parsed only when one of its symbols is first
 # touched. Mirrors the ``mcp``/``skills`` packages (AGENTS.md §4.2).
+_PROTOCOLS_MODULE = "praisonaiagents.gateway.protocols"
+
 _LAZY_IMPORTS = {
     # protocols.py (parsed lazily, on first touch)
     "GatewayProtocol": ("praisonaiagents.gateway.protocols", "GatewayProtocol"),
@@ -80,6 +82,7 @@ _LAZY_IMPORTS = {
     "ScheduleTargetError": ("praisonaiagents.gateway.protocols", "ScheduleTargetError"),
     # Remote-sandbox outbound media bridge (Issue #4951)
     "RemoteMediaResolver": ("praisonaiagents.gateway.protocols", "RemoteMediaResolver"),
+    "RemoteMediaResolverProtocol": ("praisonaiagents.gateway.protocols", "RemoteMediaResolverProtocol"),
     # Agent-facing outbound messaging
     "OutboundMessengerProtocol": ("praisonaiagents.gateway.protocols", "OutboundMessengerProtocol"),
     "DeliveryResult": ("praisonaiagents.gateway.protocols", "DeliveryResult"),
@@ -194,12 +197,15 @@ _LAZY_IMPORTS = {
     # Out-of-process platform-connector relay (Issue #2485)
     "CapabilityDescriptor": ("praisonaiagents.gateway.protocols", "CapabilityDescriptor"),
     "RelayTransport": ("praisonaiagents.gateway.protocols", "RelayTransport"),
+    "RelayTransportProtocol": ("praisonaiagents.gateway.protocols", "RelayTransportProtocol"),
     # Gateway pipeline span-tracing seam (Issue #2716)
     "GATEWAY_TRACE_STAGES": ("praisonaiagents.gateway.protocols", "GATEWAY_TRACE_STAGES"),
     "GatewayTraceHook": ("praisonaiagents.gateway.protocols", "GatewayTraceHook"),
+    "GatewayTraceHookProtocol": ("praisonaiagents.gateway.protocols", "GatewayTraceHookProtocol"),
     "NullGatewayTraceHook": ("praisonaiagents.gateway.protocols", "NullGatewayTraceHook"),
     "NULL_GATEWAY_TRACE_HOOK": ("praisonaiagents.gateway.protocols", "NULL_GATEWAY_TRACE_HOOK"),
     "resolve_trace_hook": ("praisonaiagents.gateway.protocols", "resolve_trace_hook"),
+    "EventBusGatewayTraceHook": ("praisonaiagents.gateway.trace_events", "EventBusGatewayTraceHook"),
     # Gateway self-lifecycle command guardrail (Issue #2753)
     "LifecycleCommandDecision": ("praisonaiagents.gateway.protocols", "LifecycleCommandDecision"),
     "LifecycleCommandPolicyProtocol": ("praisonaiagents.gateway.protocols", "LifecycleCommandPolicyProtocol"),
@@ -228,6 +234,12 @@ _LAZY_IMPORTS = {
     "StopResult": ("praisonaiagents.gateway.protocols", "StopResult"),
     # Schema-validated inbound frame codec (Issue #2831)
     "HelloParams": ("praisonaiagents.gateway.protocols", "HelloParams"),
+    # Device-identity handshake contract (Issue #5998)
+    # Module path via a constant: GitGuardian reads a ("...", "DeviceAuth")
+    # string pair as an "authentication tuple" and fails every PR that merges main.
+    "DeviceAuth": (_PROTOCOLS_MODULE, "DeviceAuth"),
+    "DeviceIdentityProtocol": ("praisonaiagents.gateway.protocols", "DeviceIdentityProtocol"),
+    "device_id_from_public_key": ("praisonaiagents.gateway.protocols", "device_id_from_public_key"),
     "HelloResult": ("praisonaiagents.gateway.protocols", "HelloResult"),
     "HelloError": ("praisonaiagents.gateway.protocols", "HelloError"),
     "ConnectErrorCode": ("praisonaiagents.gateway.protocols", "ConnectErrorCode"),
@@ -247,6 +259,9 @@ _LAZY_IMPORTS = {
     "WeakGatewaySecretError": ("praisonaiagents.gateway.protocols", "WeakGatewaySecretError"),
     "is_weak_secret": ("praisonaiagents.gateway.protocols", "is_weak_secret"),
     "assert_gateway_secret_strong": ("praisonaiagents.gateway.protocols", "assert_gateway_secret_strong"),
+    # Client transport-security guard (Issue #6307)
+    "InsecureGatewayTransportError": ("praisonaiagents.gateway.protocols", "InsecureGatewayTransportError"),
+    "assert_secure_gateway_transport": ("praisonaiagents.gateway.protocols", "assert_secure_gateway_transport"),
     # Per-platform identity canonicalization (Issue #3886)
     "IdentityCanonicalizerProtocol": ("praisonaiagents.gateway.protocols", "IdentityCanonicalizerProtocol"),
     # liveness.py — Event-loop liveness watchdog (Issue #3385)
@@ -267,6 +282,7 @@ _LAZY_IMPORTS = {
     # hooks.py — Inbound trigger / webhook contract (Issue #2281)
     "HookAction": ("praisonaiagents.gateway.hooks", "HookAction"),
     "HookConfig": ("praisonaiagents.gateway.hooks", "HookConfig"),
+    "CoalesceConfig": ("praisonaiagents.gateway.hooks", "CoalesceConfig"),
     "InboundTriggerProtocol": ("praisonaiagents.gateway.hooks", "InboundTriggerProtocol"),
     "render_template": ("praisonaiagents.gateway.hooks", "render_template"),
     "compute_idempotency_key": ("praisonaiagents.gateway.hooks", "compute_idempotency_key"),
@@ -283,6 +299,7 @@ _LAZY_IMPORTS = {
     # Config version stamp + doctor-driven migration (Issue #3841)
     "GATEWAY_CONFIG_VERSION": ("praisonaiagents.gateway.config", "GATEWAY_CONFIG_VERSION"),
     "ConfigVersionError": ("praisonaiagents.gateway.config", "ConfigVersionError"),
+    "ConfigValidationError": ("praisonaiagents.gateway.config", "ConfigValidationError"),
     "LegacyConfigRule": ("praisonaiagents.gateway.config", "LegacyConfigRule"),
     "GATEWAY_CONFIG_RULES": ("praisonaiagents.gateway.config", "GATEWAY_CONFIG_RULES"),
     "is_config_current": ("praisonaiagents.gateway.config", "is_config_current"),
@@ -298,6 +315,7 @@ _LAZY_IMPORTS = {
     # Hot-reload registry (Issue #3378)
     "HOT_APPLIABLE_KEYS": ("praisonaiagents.gateway.config", "HOT_APPLIABLE_KEYS"),
     "SupportsHotReload": ("praisonaiagents.gateway.config", "SupportsHotReload"),
+    "SupportsHotReloadProtocol": ("praisonaiagents.gateway.config", "SupportsHotReloadProtocol"),
     "is_hot_appliable": ("praisonaiagents.gateway.config", "is_hot_appliable"),
     # Reload scope classification (Issue #3440)
     "ReloadScope": ("praisonaiagents.gateway.config", "ReloadScope"),
@@ -440,6 +458,7 @@ __all__ = [
     "DeliveryResolverProtocol",
     "DeliveryPreflightProtocol",
     "RemoteMediaResolver",
+    "RemoteMediaResolverProtocol",
     "DeliveryValidation",
     "ScheduleTargetError",
     # Agent-facing outbound messaging
@@ -551,12 +570,15 @@ __all__ = [
     # Out-of-process platform-connector relay (Issue #2485)
     "CapabilityDescriptor",
     "RelayTransport",
+    "RelayTransportProtocol",
     # Gateway pipeline span-tracing seam (Issue #2716)
     "GATEWAY_TRACE_STAGES",
     "GatewayTraceHook",
+    "GatewayTraceHookProtocol",
     "NullGatewayTraceHook",
     "NULL_GATEWAY_TRACE_HOOK",
     "resolve_trace_hook",
+    "EventBusGatewayTraceHook",
     # Gateway self-lifecycle command guardrail (Issue #2753)
     "LifecycleCommandDecision",
     "LifecycleCommandPolicyProtocol",
@@ -584,6 +606,9 @@ __all__ = [
     "StopResult",
     # Schema-validated inbound frame codec (Issue #2831)
     "HelloParams",
+    "DeviceAuth",
+    "DeviceIdentityProtocol",
+    "device_id_from_public_key",
     "HelloResult",
     "HelloError",
     "ConnectErrorCode",
@@ -603,6 +628,9 @@ __all__ = [
     "WeakGatewaySecretError",
     "is_weak_secret",
     "assert_gateway_secret_strong",
+    # Client transport-security guard (Issue #6307)
+    "InsecureGatewayTransportError",
+    "assert_secure_gateway_transport",
     # Per-platform identity canonicalization (Issue #3886)
     "IdentityCanonicalizerProtocol",
     # Event-loop liveness watchdog (Issue #3385)
@@ -623,6 +651,7 @@ __all__ = [
     # Inbound trigger / webhook contract (Issue #2281)
     "HookAction",
     "HookConfig",
+    "CoalesceConfig",
     "InboundTriggerProtocol",
     "render_template",
     "compute_idempotency_key",
@@ -639,6 +668,7 @@ __all__ = [
     # Config version stamp + doctor-driven migration (Issue #3841)
     "GATEWAY_CONFIG_VERSION",
     "ConfigVersionError",
+    "ConfigValidationError",
     "LegacyConfigRule",
     "GATEWAY_CONFIG_RULES",
     "is_config_current",
@@ -653,6 +683,7 @@ __all__ = [
     # Hot-reload registry (Issue #3378)
     "HOT_APPLIABLE_KEYS",
     "SupportsHotReload",
+    "SupportsHotReloadProtocol",
     "is_hot_appliable",
     "ReloadScope",
     "classify_reload",

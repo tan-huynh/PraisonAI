@@ -78,6 +78,7 @@ __all__ = [
     "ContextConfig",
     # Token estimation
     "estimate_tokens_heuristic",
+    "estimate_image_tokens",
     "estimate_messages_tokens",
     "estimate_tool_schema_tokens",
     "TokenEstimatorImpl",
@@ -85,6 +86,10 @@ __all__ = [
     # Budgeting
     "ContextBudgeter",
     "get_model_limit",
+    "resolved_model_limit",
+    "context_window_usage",
+    "occupancy_tokens",
+    "compaction_context_payload",
     "get_output_reserve",
     # Ledger
     "ContextLedgerManager",
@@ -102,6 +107,7 @@ __all__ = [
     "LLMSummarizeOptimizer",
     "ConversationOptimizer",
     "SmartOptimizer",
+    "evict_old_images",
     "get_optimizer",
     "get_effective_history",
     # Monitoring
@@ -131,6 +137,8 @@ __all__ = [
     # Protocols (NEW)
     "ContextView",
     "ContextMutator",
+    "ContextViewProtocol",
+    "ContextMutatorProtocol",
     "ContextMessage",
     "MessageMetadata",
     "MessageRole",
@@ -204,13 +212,16 @@ def __getattr__(name: str):
         return getattr(models, name)
     
     # Token estimation
-    if name in ("estimate_tokens_heuristic", "estimate_messages_tokens",
+    if name in ("estimate_tokens_heuristic", "estimate_image_tokens",
+                "estimate_messages_tokens",
                 "estimate_tool_schema_tokens", "TokenEstimatorImpl", "get_estimator"):
         from . import tokens
         return getattr(tokens, name)
     
     # Budgeting
-    if name in ("ContextBudgeter", "get_model_limit", "get_output_reserve"):
+    if name in ("ContextBudgeter", "get_model_limit", "resolved_model_limit",
+                "context_window_usage", "occupancy_tokens",
+                "compaction_context_payload", "get_output_reserve"):
         from . import budgeter
         return getattr(budgeter, name)
     
@@ -227,7 +238,8 @@ def __getattr__(name: str):
     # Optimization
     if name in ("BaseOptimizer", "TruncateOptimizer", "SlidingWindowOptimizer",
                 "PruneToolsOptimizer", "NonDestructiveOptimizer", "SummarizeOptimizer",
-                "LLMSummarizeOptimizer", "ConversationOptimizer", "SmartOptimizer", "get_optimizer"):
+                "LLMSummarizeOptimizer", "ConversationOptimizer", "SmartOptimizer",
+                "evict_old_images", "get_optimizer"):
         from . import optimizer
         return getattr(optimizer, name)
     
@@ -248,7 +260,8 @@ def __getattr__(name: str):
         return getattr(manager, name)
     
     # Protocols
-    if name in ("ContextView", "ContextMutator", "ContextMessage",
+    if name in ("ContextView", "ContextMutator",
+                "ContextViewProtocol", "ContextMutatorProtocol", "ContextMessage",
                 "MessageMetadata", "MessageRole", "validate_message_schema",
                 "cleanup_orphaned_parents", "ConversationContext", 
                 "ConversationAnalyzerProtocol", "ConversationCompactorProtocol",

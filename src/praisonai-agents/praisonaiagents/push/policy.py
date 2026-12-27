@@ -26,10 +26,13 @@ imports and is trivially testable.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from enum import Enum
 from typing import Optional, Set
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "NotificationCategory",
@@ -201,12 +204,13 @@ def _localised_time(now: Optional[datetime], tz_name: str) -> time:
     the naive time rather than raising.
     """
     if now is None:
-        now = datetime.now()
+        now = datetime.now().astimezone()
     if now.tzinfo is not None:
         try:
             from zoneinfo import ZoneInfo
 
             now = now.astimezone(ZoneInfo(tz_name))
         except Exception:
-            pass
+            logger.debug("Unknown time zone %r; using the naive time", tz_name,
+                         exc_info=True)
     return now.timetz().replace(tzinfo=None) if now.tzinfo else now.time()

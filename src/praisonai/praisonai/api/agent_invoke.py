@@ -7,7 +7,9 @@ enabling bidirectional n8n ↔ PraisonAI integration.
 
 from typing import Any, Dict, Optional, Union
 import inspect
+import json
 import logging
+from uuid import uuid4
 
 try:
     from fastapi import APIRouter, HTTPException, Depends, Header, Request
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 # Authentication
 import os
 import warnings
+
+from praisonai.api._callers import Caller, CallerConfigError, load_callers, seconds_to_wait
 
 _LOCALHOST_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 
@@ -58,10 +62,14 @@ def _configured_bind_host() -> Optional[str]:
 async def verify_token(
     request: Request, 
     authorization: Optional[str] = Header(None)
-) -> None:
-    """Verify API token for authentication."""
+) -> Optional[Caller]:
+    """Verify API token for authentication.
+
+    Returns the named caller the token belongs to (``PRAISONAI_CALL_CALLERS``),
+    or None, which means full access: the shared token, or authentication disabled.
+    """
     if not FASTAPI_AVAILABLE:
-        return
+        return None
     if _call_auth_disabled():
         bind_host = _configured_bind_host()
         if bind_host is None or bind_host not in _LOCALHOST_HOSTS:
@@ -78,9 +86,13 @@ async def verify_token(
             DeprecationWarning,
             stacklevel=2,
         )
-        return
+        return None
     expected = _call_server_token()
-    if not expected:
+    try:
+        callers = load_callers(expected)
+    except CallerConfigError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    if not expected and not callers:
         raise HTTPException(
             status_code=503,
             detail="CALL_SERVER_TOKEN is not configured. Set CALL_SERVER_TOKEN to enable authentication.",
@@ -108,9 +120,31 @@ async def verify_token(
         token = request.query_params.get("token")
     
     # Constant-time comparison to avoid a token-recovery timing side channel.
-    import hmac
-    if not token or not hmac.compare_digest(token, expected):
+    # Every key is compared, so the time does not show which one matched.
+    from praisonaiagents.agent.launch_security import token_matches
+    caller = None
+    for key, candidate in callers.items():
+        if token_matches(token, key):
+            caller = candidate
+    if not token_matches(token, expected) and caller is None:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    return caller
+
+
+def _authorize(caller: Any, agent_id: Optional[str] = None) -> Optional[Caller]:
+    """Return the named caller of a request, or None for full access.
+
+    Anything but a ``Caller`` (the shared token, a dependency override, a direct
+    call) has full access. A named caller gets a 403 unless ``agent_id`` is in its
+    list; without an ``agent_id`` the route is closed to every named caller. The
+    answer is the same whether or not the agent exists.
+    """
+    if not isinstance(caller, Caller):
+        return None
+    if agent_id is None or not caller.may_use(agent_id):
+        raise HTTPException(status_code=403, detail="Not allowed for this caller")
+    return caller
+
 
 # Request/Response Models
 if FASTAPI_AVAILABLE:
@@ -156,6 +190,7 @@ else:
 
 # Agent Registry
 import threading
+from praisonai._errors import _WrapperError
 
 
 class AgentRegistry:
@@ -166,9 +201,11 @@ class AgentRegistry:
     isolated registry, and so concurrent unregisters are race-free.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, idempotency_namespace: Optional[str] = None) -> None:
+        """Use a stable tenant namespace to deduplicate across worker restarts."""
         self._agents: Dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._idempotency_namespace = idempotency_namespace or uuid4().hex
 
     def register(self, agent_id: str, agent: Any) -> None:
         with self._lock:
@@ -205,6 +242,9 @@ def _registry_dependency() -> AgentRegistry:
     ``app.dependency_overrides[_registry_dependency] = ...`` so an ``AgentOS`` /
     ``serve`` host can bind its own registry per app instance and get real
     per-tenant isolation through the router (not just the free functions).
+    An overridden registry scopes keyed invokes to its own namespace. Give the
+    registry a stable tenant namespace when the tenant spans multiple workers
+    or requires deduplication across restarts.
     """
     return _default_registry
 
@@ -364,7 +404,7 @@ _APPLYABLE_OVERRIDES = frozenset({
 })
 
 
-class AgentConfigError(ValueError):
+class AgentConfigError(_WrapperError, ValueError):
     """Raised when an agent_config override is unsupported or cannot be applied."""
 
 
@@ -492,6 +532,39 @@ async def _safe_close_agent(agent: Any) -> None:
         logger.exception("Agent cleanup failed")
 
 
+_invoke_idempotency_store: Any = None
+_invoke_idempotency_lock = threading.Lock()
+_INVOKE_IDEMPOTENCY_TTL_SECONDS = 86_400.0  # 24h retention window
+
+
+def _get_invoke_idempotency_store() -> Any:
+    """Lazily build the durable store that dedups keyed invoke submissions.
+
+    Uses the gateway's restart-safe ``SqliteIdempotencyStore`` directly under
+    ``$PRAISONAI_HOME/state`` (falling back to ``~/.praisonai``), so a client
+    retry carrying the same ``Idempotency-Key`` never starts a second agent run.
+    Built directly rather than via ``build_idempotency_store`` so an unusable
+    database raises (the route answers 503) instead of silently degrading to a
+    per-process in-memory store, and so it never touches the gateway's
+    durability-degraded health facts. The in-flight lease equals the TTL so a
+    long-running agent never loses its reservation to a retry.
+    """
+    global _invoke_idempotency_store
+    with _invoke_idempotency_lock:
+        if _invoke_idempotency_store is None:
+            from pathlib import Path
+            from praisonai_bot.bots._idempotency import SqliteIdempotencyStore
+
+            base = os.environ.get("PRAISONAI_HOME")
+            home = Path(base) if base else Path.home() / ".praisonai"
+            _invoke_idempotency_store = SqliteIdempotencyStore(
+                home / "state" / "invoke_idempotency.db",
+                ttl_seconds=_INVOKE_IDEMPOTENCY_TTL_SECONDS,
+                inflight_lease_seconds=_INVOKE_IDEMPOTENCY_TTL_SECONDS,
+            )
+        return _invoke_idempotency_store
+
+
 def _supports_async_start(agent: Any) -> bool:
     """Return True if agent.astart is a coroutine function."""
     astart = getattr(agent, "astart", None)
@@ -512,8 +585,9 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
     async def invoke_agent(
         agent_id: str,
         request: AgentInvokeRequest,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
+        idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     ) -> Union[AgentInvokeResponse, ErrorResponse]:
         """
         Invoke a PraisonAI agent with a message.
@@ -529,8 +603,14 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             Agent response with result and session information
             
         Raises:
-            HTTPException: If agent not found or execution fails
-            
+            HTTPException: If agent not found or execution fails, or 409 when
+                an ``Idempotency-Key`` was already submitted (in flight or
+                completed within the retention window) — the agent is not
+                re-run. A failed run frees its key so the client can retry,
+                unless a limit or a cancel cut it: its tools may have run.
+                A named caller gets 403 for an agent outside its list and 429
+                with ``Retry-After`` above its rate.
+
         Example n8n HTTP Request Node configuration:
         ```json
         {
@@ -543,11 +623,25 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         }
         ```
         """
+        caller = _authorize(caller, agent_id)
+        bound_session_id = request.session_id
+        if caller:
+            wait = seconds_to_wait(caller)
+            if wait is not None:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded; retry later",
+                    headers={"Retry-After": str(wait)},
+                )
+            if bound_session_id:
+                # Callers that pick the same session id must not share a history.
+                bound_session_id = caller.session_id(bound_session_id)
+
         # Resolve a per-session isolated agent view so concurrent callers never
         # share mutable chat_history. A provided session_id gives continuity via
         # the shared session store; its absence yields an ephemeral conversation.
         try:
-            agent = resolve_session_agent(agent_id, request.session_id, registry=registry)
+            agent = resolve_session_agent(agent_id, bound_session_id, registry=registry)
         except Exception as e:
             logger.error(f"Failed to isolate agent {agent_id}: {e}")
             raise HTTPException(
@@ -560,6 +654,39 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
                 status_code=404,
                 detail=f"Agent '{agent_id}' not found"
             )
+
+        import asyncio
+        store = None
+        idem_key = None
+        if idempotency_key:
+            # Preserve existing durable keys for the default registry.
+            parts = ["invoke", agent_id, idempotency_key]
+            if registry is not _default_registry:
+                parts.insert(1, registry._idempotency_namespace)
+            if caller:
+                # An object, so a name can never read as one of the other parts.
+                parts.append({"caller": caller.name})
+            idem_key = json.dumps(parts)
+        succeeded = False
+        failed = False
+        cut = False
+        if idem_key:
+            try:
+                store = _get_invoke_idempotency_store()
+                admitted = await asyncio.to_thread(store.reserve, idem_key)
+            except Exception as e:
+                await _safe_close_agent(agent)
+                logger.error(f"Idempotency store unavailable: {e}")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Idempotency store unavailable; retry later",
+                )
+            if not admitted:
+                await _safe_close_agent(agent)
+                raise HTTPException(
+                    status_code=409,
+                    detail="A run with this Idempotency-Key was already submitted",
+                )
 
         try:
             # Apply per-request agent_config overrides to the isolated clone, or
@@ -577,18 +704,21 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
                 # Invoke agent (handle both sync and async agents)
                 if _supports_async_start(agent):
                     # Async agent
-                    result = await agent.astart(request.message)
+                    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+                    result = await achat_or_raise_if_cut(agent, request.message, _method="astart")
                 elif _supports_sync_start(agent):
                     # Sync agent - run in a worker thread to avoid blocking the event
                     # loop. ``asyncio.to_thread`` is the correct primitive inside a
                     # running request coroutine (``get_event_loop()`` is deprecated
                     # there since Python 3.10).
                     import asyncio
-                    result = await asyncio.to_thread(agent.start, request.message)
+                    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                    result = await asyncio.to_thread(chat_or_raise_if_cut, agent, request.message, _method="start")
                 else:
                     raise AttributeError(f"Agent {agent_id} must provide start() or async astart()")
 
                 logger.info(f"Agent {agent_id} invoked successfully")
+                succeeded = True
 
                 return AgentInvokeResponse(
                     result=str(result),
@@ -604,29 +734,48 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             except HTTPException:
                 raise
             except Exception as e:
+                cut = isinstance(e, InterruptedError)
                 logger.error(f"Agent {agent_id} invocation failed: {e}")
                 raise HTTPException(
                     status_code=500,
                     detail=f"Agent execution failed: {str(e)}"
                 )
+        except Exception:
+            # Only a run that actually failed frees its key. A cancelled request
+            # (``CancelledError`` is not an ``Exception``) keeps the reservation,
+            # since a sync ``start`` keeps running in its worker thread.
+            failed = True
+            raise
         finally:
             # Release the per-request clone's resources (LLM pools, tool-executor
             # threads, MCP subprocesses). No-op when the agent fell back to the
             # shared template. Never masks the response.
             await _safe_close_agent(agent)
+            if store is not None and (succeeded or failed):
+                # Commit the key on success so retries are deduplicated; free it
+                # on failure so the client can retry, unless the turn was cut:
+                # its tools may have run. Never masks the response.
+                try:
+                    await asyncio.to_thread(
+                        store.record if succeeded or cut else store.release, idem_key
+                    )
+                except Exception:
+                    logger.exception("Idempotency store update failed")
 
     @router.get("/agents")
     async def list_agents(
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
-        List all registered agents.
-        
+        List all registered agents, or only its own for a named caller.
+
         Returns:
             Dictionary containing list of available agents
         """
         agents = list_registered_agents(registry=registry)
+        if isinstance(caller, Caller):
+            agents = [agent_id for agent_id in agents if caller.may_use(agent_id)]
         return {
             "agents": agents,
             "count": len(agents),
@@ -634,30 +783,35 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         }
 
     @router.post("/agents/{agent_id}/register")
-    async def register_agent_endpoint(agent_id: str, _: None = Depends(verify_token)) -> Dict[str, Any]:
+    async def register_agent_endpoint(
+        agent_id: str, caller: Optional[Caller] = Depends(verify_token)
+    ) -> Dict[str, Any]:
         """
-        Register an agent for API access.
-        
-        Note: This is a placeholder endpoint. In practice, agents would be
-        registered programmatically when they are created.
+        HTTP registration is not supported; agents are registered in-process.
+
+        Returns 501 so clients can detect that nothing was registered (403 for a
+        named caller).
         """
-        # In a real implementation, this might load an agent from a configuration
-        # or database. For now, return information about registration.
-        return {
-            "message": f"Agent registration endpoint for '{agent_id}'",
-            "note": "Agents are typically registered programmatically",
-            "status": "info"
-        }
+        _authorize(caller)
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                f"Dynamic HTTP registration of '{agent_id}' is not supported; "
+                "register agents in-process via "
+                "praisonai.api.agent_invoke.register_agent(...)"
+            ),
+        )
 
     @router.delete("/agents/{agent_id}")
     async def unregister_agent_endpoint(
         agent_id: str,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
-        Unregister an agent from API access.
+        Unregister an agent from API access. Closed to named callers (403).
         """
+        _authorize(caller)
         success = unregister_agent(agent_id, registry=registry)
         if success:
             return {
@@ -673,12 +827,13 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
     @router.get("/agents/{agent_id}")
     async def get_agent_info(
         agent_id: str,
-        _: None = Depends(verify_token),
+        caller: Optional[Caller] = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
     ) -> Dict[str, Any]:
         """
         Get information about a registered agent.
         """
+        _authorize(caller, agent_id)
         agent = get_agent(agent_id, registry=registry)
         if not agent:
             raise HTTPException(
@@ -752,14 +907,16 @@ async def invoke_agent_standalone(
         session_id = session_id or "default"
         
         if _supports_async_start(agent):
-            result = await agent.astart(message)
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+            result = await achat_or_raise_if_cut(agent, message, _method="astart")
         elif _supports_sync_start(agent):
             # Sync agent - run in a worker thread to avoid blocking the event
             # loop. ``asyncio.to_thread`` is the correct primitive inside a
             # running request coroutine (``get_event_loop()`` is deprecated
             # there since Python 3.10).
             import asyncio
-            result = await asyncio.to_thread(agent.start, message)
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+            result = await asyncio.to_thread(chat_or_raise_if_cut, agent, message, _method="start")
         else:
             raise AttributeError(f"Agent {agent_id} must provide start() or async astart()")
         

@@ -46,7 +46,7 @@ def _db_with_async_stores():
     db._initialized = True
     db._conversation_store = _AsyncConversationStore()
     db._state_store = _AsyncStateStore()
-    db._init_stores = lambda: None
+    db._init_stores = lambda *_kinds: None
     return db
 
 
@@ -146,7 +146,7 @@ def test_aexport_and_aimport_session_roundtrip_on_async_store():
 
 
 def _noop_ainit(db):
-    async def _ainit():
+    async def _ainit(*_kinds):
         return None
 
     return _ainit
@@ -451,7 +451,7 @@ def test_typer_yaml_path_forwards_output_mode(monkeypatch):
     )
     monkeypatch.setattr(main_module, "PraisonAI", FakePraisonAI)
     monkeypatch.setattr(run_module, "get_output_controller", lambda: output)
-    monkeypatch.setattr(run_module, "_record_session_usage", lambda *args: None)
+    monkeypatch.setattr(run_module, "_record_session_usage", lambda *args, **kwargs: None)
 
     run_module._run_from_file(
         "workflow.yaml",

@@ -11,6 +11,8 @@ import {
   CodexCliAgent,
   AiderAgent
 } from '../features/external-agents';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
   const subcommand = args[0] || 'help';
@@ -57,8 +59,7 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
   const name = args[0];
   
   if (!name) {
-    console.error('Error: Agent name is required');
-    process.exit(1);
+    fail('Agent name is required', isJson);
   }
 
   const agent = createExternalAgent(name);
@@ -90,13 +91,11 @@ async function handleRun(args: string[], options: Record<string, unknown>, isJso
   const prompt = args.slice(1).join(' ');
 
   if (!name) {
-    console.error('Error: Agent name is required');
-    process.exit(1);
+    fail('Agent name is required', isJson);
   }
 
   if (!prompt) {
-    console.error('Error: Prompt is required');
-    process.exit(1);
+    fail('Prompt is required', isJson);
   }
 
   const cwd = options.cwd as string | undefined;
@@ -124,14 +123,12 @@ async function handleRun(args: string[], options: Record<string, unknown>, isJso
 
   if (isJson) {
     console.log(JSON.stringify(result, null, 2));
+  } else if (result.success) {
+    console.log(result.output);
   } else {
-    if (result.success) {
-      console.log(result.output);
-    } else {
-      console.error(`Error: ${result.error}`);
-      process.exit(result.exitCode);
-    }
+    console.error(`Error: ${result.error}`);
   }
+  if (!result.success) process.exit(result.exitCode || 1);
 }
 
 function showHelp(isJson: boolean): void {
@@ -161,25 +158,10 @@ function showHelp(isJson: boolean): void {
     ]
   };
 
-  if (isJson) {
-    console.log(JSON.stringify(help, null, 2));
-  } else {
-    console.log('External Agents - AI CLI tool integration\n');
-    console.log('Subcommands:');
-    for (const [cmd, desc] of Object.entries(help.subcommands)) {
-      console.log(`  ${cmd.padEnd(12)} ${desc}`);
-    }
-    console.log('\nSupported Agents:');
-    for (const [agent, desc] of Object.entries(help.agents)) {
-      console.log(`  ${agent.padEnd(12)} ${desc}`);
-    }
-    console.log('\nFlags:');
-    for (const [flag, desc] of Object.entries(help.flags)) {
-      console.log(`  ${flag.padEnd(12)} ${desc}`);
-    }
-    console.log('\nExamples:');
-    for (const ex of help.examples) {
-      console.log(`  ${ex}`);
-    }
-  }
+  printPlainHelp(isJson, help, 'External Agents - AI CLI tool integration', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Supported Agents:', entries: help.agents },
+    { label: 'Flags:', entries: help.flags },
+    { label: 'Examples:', items: help.examples }
+  ]);
 }

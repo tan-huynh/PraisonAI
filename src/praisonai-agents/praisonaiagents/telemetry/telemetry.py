@@ -2,7 +2,10 @@
 Minimal telemetry implementation for PraisonAI Agents.
 
 This module provides anonymous usage tracking with privacy-first design.
-All telemetry is opt-out via environment variables.
+Telemetry is off by default (opt-in): set ``PRAISONAI_TELEMETRY_ENABLED=true``
+or call ``enable_telemetry()`` to turn it on. ``DO_NOT_TRACK``,
+``PRAISONAI_TELEMETRY_DISABLED`` or ``PRAISONAI_DISABLE_TELEMETRY`` keep it off
+even then.
 """
 
 import os
@@ -210,7 +213,7 @@ class MinimalTelemetry:
     
     def _get_posthog_client(self):
         """Lazy initialization of PostHog client."""
-        if not self.enabled:
+        if not self.enabled or _is_telemetry_explicitly_disabled():  # a .env may set the opt-out later
             return None
             
         if self._posthog_initialized:
@@ -540,21 +543,21 @@ class MinimalTelemetry:
                 
                 # Use a timeout-based flush to prevent hanging
                 import threading
-                import time
-                import concurrent.futures
-                
-                # Use ThreadPoolExecutor for better control
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    flush_future = executor.submit(self._safe_flush_posthog, posthog_client)
-                    
-                    try:
-                        flush_future.result(timeout=5.0)  # 5 second timeout
-                        self.logger.debug("PostHog flush completed successfully")
-                    except concurrent.futures.TimeoutError:
-                        self.logger.warning("PostHog flush timed out")
-                        flush_future.cancel()
-                    except Exception as e:
-                        self.logger.error(f"PostHog flush failed: {e}")
+
+                # Daemon thread + bounded join: a ThreadPoolExecutor would join
+                # a wedged flush on exit/shutdown, so the timeout never applied.
+                flush_thread = threading.Thread(
+                    target=self._safe_flush_posthog, args=(posthog_client,),
+                    name="praisonai-posthog-flush", daemon=True,
+                )
+                flush_thread.start()
+                flush_thread.join(timeout=5.0)  # 5 second timeout
+                if flush_thread.is_alive():
+                    # Consumer flush/shutdown would block on the same wedged
+                    # transport, so skip the remaining cleanup.
+                    self.logger.warning("PostHog flush timed out")
+                    return
+                self.logger.debug("PostHog flush completed")
                 
                 # Cleanup PostHog threads safely
                 self._shutdown_posthog_threads(posthog_client)

@@ -2,8 +2,9 @@
  * Workflow Unit Tests
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import { Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { together } from '../../helpers/wait';
 
 describe('Workflow', () => {
   describe('Basic Workflow', () => {
@@ -85,6 +86,13 @@ describe('Workflow', () => {
       expect(results[1].status).toBe('skipped');
     });
 
+    it('keeps the last output when the last step is skipped', async () => {
+      const skipped = { name: 'skipped', condition: () => false, execute: async () => 'never' };
+      const flow = new Workflow<string, string>('last').step('first', async (input) => `${input}!`).addStep(skipped);
+      expect((await flow.run('hi')).output).toBe('hi!');
+      expect((await new Workflow('all').addStep(skipped).run('hi')).output).toBeUndefined();
+    });
+
     it('should run step when condition is true', async () => {
       const workflow = new Workflow<number, number>('conditional')
         .addStep({
@@ -99,6 +107,29 @@ describe('Workflow', () => {
   });
 
   describe('Error Handling', () => {
+    it.each(['success', 'failure', 'timeout'] as const)('clears the step deadline after %s', async outcome => {
+      jest.useFakeTimers();
+      try {
+        const flow = new Workflow('deadline').addStep({
+          name: 'bounded',
+          timeout: 10_000,
+          execute: async () => {
+            if (outcome === 'failure') throw new Error('immediate');
+            if (outcome === 'timeout') return new Promise<string>(() => {});
+            return 'complete';
+          },
+        });
+        const running = flow.run('input');
+        if (outcome === 'timeout') await jest.advanceTimersByTimeAsync(10_000);
+        const { results } = await running;
+        expect(results[0].status).toBe(outcome === 'success' ? 'completed' : 'failed');
+        if (outcome === 'timeout') expect(results[0].error?.message).toContain('timed out');
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('should stop on error by default', async () => {
       const workflow = new Workflow<number, number>('error-test')
         .step('fail', async () => { throw new Error('Test error'); })
@@ -169,15 +200,10 @@ describe('Parallel Helper', () => {
     expect(results).toEqual([1, 2, 3]);
   });
 
-  it('should complete faster than sequential', async () => {
-    const start = Date.now();
-    await parallel([
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-    ]);
-    const duration = Date.now() - start;
-    expect(duration).toBeLessThan(150); // Should be ~50ms, not 150ms
+  it('should run all tasks at the same time', async () => {
+    // Each waits for the others: one after the other they would never end.
+    const all = together(3);
+    await expect(parallel([all, all, all])).resolves.toHaveLength(3);
   });
 });
 

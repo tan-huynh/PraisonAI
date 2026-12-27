@@ -28,6 +28,8 @@ from praisonaiagents._logging import get_logger
 import asyncio
 from importlib import util
 
+logger = logging.getLogger(__name__)
+
 def _is_safe_crawl_url(url: str) -> bool:
     """Return True when *url* passes SSRF checks for crawling.
 
@@ -40,6 +42,45 @@ def _is_safe_crawl_url(url: str) -> bool:
     from praisonaiagents.tools.url_safety import is_safe_http_url
 
     return is_safe_http_url(url)
+
+
+async def _route_guard(route) -> None:
+    """Abort a browser request whose http(s) URL fails the SSRF check."""
+    url = route.request.url
+    if url.startswith(("http://", "https://")) and not await asyncio.to_thread(_is_safe_crawl_url, url):
+        await route.abort()
+    else:
+        await route.fallback()
+
+
+async def _guard_page(page, context=None, **kwargs):
+    """crawl4ai hook: every page request (subresources, meta-refresh and script
+    navigations) must pass the SSRF check before the browser sends it."""
+    await page.route("**/*", _route_guard)
+    return page
+
+
+def _guard_crawler(crawler):
+    """Install :func:`_guard_page` on a crawl4ai crawler and return it.
+
+    HTTP 3xx hops are followed inside the browser without reaching the route
+    handler, so results also go through :func:`_refuse_blocked_final`.
+
+    The browser resolves and connects on its own, so its requests cannot all be
+    pinned to a checked address: a redirect hop is sent before the final URL is
+    checked (its response is not returned). Strict setups should also add a
+    network egress rule that blocks internal addresses for the crawler host."""
+    crawler.crawler_strategy.set_hook("on_page_context_created", _guard_page)
+    return crawler
+
+
+def _refuse_blocked_final(result):
+    """Mark a crawl result failed when its final URL fails the SSRF check."""
+    final = getattr(result, "redirected_url", None) or ""
+    if final.startswith(("http://", "https://")) and not _is_safe_crawl_url(final):
+        result.success = False
+        result.error_message = f"URL blocked by SSRF safety check: {final}"
+    return result
 
 
 def _blocked_url_result(url: str) -> Dict[str, Any]:
@@ -137,7 +178,7 @@ class Crawl4AITools:
                 verbose=self.verbose,
                 browser_type=self.browser_type
             )
-            self._crawler = AsyncWebCrawler(config=browser_config)
+            self._crawler = _guard_crawler(AsyncWebCrawler(config=browser_config))
             try:
                 await self._crawler.start()
             except Exception as e:
@@ -211,7 +252,7 @@ class Crawl4AITools:
                 cache_mode=CacheMode.BYPASS if bypass_cache else CacheMode.ENABLED
             )
             
-            result = await crawler.arun(url=url, config=config)
+            result = _refuse_blocked_final(await crawler.arun(url=url, config=config))
             
             if not result.success:
                 return {"error": f"Crawl failed: {result.error_message}", "success": False}
@@ -297,7 +338,7 @@ class Crawl4AITools:
             fetched: Dict[str, Dict[str, Any]] = {}
 
             def _record(result) -> None:
-                if result.success:
+                if _refuse_blocked_final(result).success:
                     fetched[result.url] = {
                         "success": True,
                         "url": result.url,
@@ -373,7 +414,7 @@ class Crawl4AITools:
                 cache_mode=CacheMode.BYPASS if bypass_cache else CacheMode.ENABLED
             )
             
-            result = await crawler.arun(url=url, config=config)
+            result = _refuse_blocked_final(await crawler.arun(url=url, config=config))
             
             if not result.success:
                 return {"error": f"Extraction failed: {result.error_message}", "success": False}
@@ -400,7 +441,7 @@ class Crawl4AITools:
         url: str,
         instruction: str,
         schema: Optional[Dict[str, Any]] = None,
-        provider: str = "openai/gpt-4o-mini",
+        provider: str = "openai/gpt-6-luna",
         api_token: Optional[str] = None,
         js_code: Optional[Union[str, List[str]]] = None,
         wait_for: Optional[str] = None,
@@ -412,7 +453,7 @@ class Crawl4AITools:
             url: The URL to crawl
             instruction: Instructions for the LLM on what to extract
             schema: Optional Pydantic-style JSON schema for structured output
-            provider: LLM provider string (e.g., "openai/gpt-4o-mini", "ollama/llama3.3")
+            provider: LLM provider string (e.g., "openai/gpt-6-luna", "ollama/llama3.3")
             api_token: API token for the provider (uses env var if not provided)
             js_code: JavaScript to execute before extraction
             wait_for: Wait condition before extraction
@@ -437,12 +478,25 @@ class Crawl4AITools:
             
             llm_config = LLMConfig(provider=provider, api_token=api_token)
             
+            # Older crawl4ai versions always send a temperature, which GPT-6 Luna
+            # refuses unless its reasoning is off.
+            from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
+            strategy_kwargs = {}
+            if is_gpt6_luna_model(provider):
+                strategy_kwargs["extra_args"] = {
+                    "reasoning_effort": "none",
+                    "allowed_openai_params": ["reasoning_effort"],
+                    # A LiteLLM whose model list predates Luna refuses it anyway.
+                    "drop_params": True,
+                }
+            
             extraction_strategy = LLMExtractionStrategy(
                 llm_config=llm_config,
                 schema=schema,
                 extraction_type="schema" if schema else "block",
                 instruction=instruction,
-                verbose=self.verbose
+                verbose=self.verbose,
+                **strategy_kwargs
             )
             
             config = CrawlerRunConfig(
@@ -452,7 +506,7 @@ class Crawl4AITools:
                 cache_mode=CacheMode.BYPASS if bypass_cache else CacheMode.ENABLED
             )
             
-            result = await crawler.arun(url=url, config=config)
+            result = _refuse_blocked_final(await crawler.arun(url=url, config=config))
             
             if not result.success:
                 return {"error": f"LLM extraction failed: {result.error_message}", "success": False}
@@ -500,7 +554,7 @@ async def crawl4ai(
     """
     is_available, error = _check_crawl4ai_available()
     if not is_available:
-        logging.error(error)
+        logger.error(error)
         return {"error": error, "success": False}
     
     tools = Crawl4AITools()
@@ -534,7 +588,7 @@ async def crawl4ai_many(
     """
     is_available, error = _check_crawl4ai_available()
     if not is_available:
-        logging.error(error)
+        logger.error(error)
         return [{"error": error, "success": False}]
     
     tools = Crawl4AITools()
@@ -573,7 +627,7 @@ async def crawl4ai_extract(
     """
     is_available, error = _check_crawl4ai_available()
     if not is_available:
-        logging.error(error)
+        logger.error(error)
         return {"error": error, "success": False}
     
     tools = Crawl4AITools()
@@ -591,7 +645,7 @@ async def crawl4ai_llm_extract(
     url: str,
     instruction: str,
     schema: Optional[Dict[str, Any]] = None,
-    provider: str = "openai/gpt-4o-mini"
+    provider: str = "openai/gpt-6-luna"
 ) -> Dict[str, Any]:
     """Extract data using LLM.
     
@@ -599,7 +653,7 @@ async def crawl4ai_llm_extract(
         url: The URL to crawl
         instruction: Instructions for the LLM
         schema: Optional JSON schema for structured output
-        provider: LLM provider (default "openai/gpt-4o-mini")
+        provider: LLM provider (default "openai/gpt-6-luna")
         
     Returns:
         Dict with 'data' containing extracted content
@@ -612,7 +666,7 @@ async def crawl4ai_llm_extract(
     """
     is_available, error = _check_crawl4ai_available()
     if not is_available:
-        logging.error(error)
+        logger.error(error)
         return {"error": error, "success": False}
     
     tools = Crawl4AITools()
@@ -645,9 +699,8 @@ def crawl4ai_sync(
     Returns:
         Dict with crawl results
     """
-    return asyncio.run(
-        crawl4ai(url, css_selector, js_code, wait_for)
-    )
+    from ..utils.async_bridge import run_coroutine_from_any_context
+    return run_coroutine_from_any_context(crawl4ai(url, css_selector, js_code, wait_for), timeout=None)
 
 def crawl4ai_extract_sync(
     url: str,
@@ -664,9 +717,8 @@ def crawl4ai_extract_sync(
     Returns:
         Dict with extracted data
     """
-    return asyncio.run(
-        crawl4ai_extract(url, schema, js_code)
-    )
+    from ..utils.async_bridge import run_coroutine_from_any_context
+    return run_coroutine_from_any_context(crawl4ai_extract(url, schema, js_code), timeout=None)
 
 if __name__ == "__main__":
     # Example usage

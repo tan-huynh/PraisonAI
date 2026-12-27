@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-mcp"
-version = "0.1.11"
+version = "0.3.15"
 description = "MCP server hosting for PraisonAI — expose agents and tools to Cursor, Claude Desktop, and other MCP clients."
 readme = "README.md"
 license = {text = "MIT"}
@@ -9,8 +9,8 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    "praisonaiagents>=1.6.126",
-    "mcp>=1.20.0",
+    "praisonaiagents>=1.12.0",
+    "mcp>=1.20.0,<2",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",
@@ -45,6 +45,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["praisonai_mcp*"]
+
+[tool.setuptools.package-data]
+"praisonai_mcp.connect" = ["connector-presets.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

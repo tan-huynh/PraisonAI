@@ -32,6 +32,7 @@ from typing import Any, Dict, Iterable, Optional
 from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
     DurableApprovalMixin,
+    explicit_approval,
     is_authorized_actor,
     normalize_approvers,
 )
@@ -95,11 +96,7 @@ class WebhookApproval(DurableApprovalMixin):
         self._headers = headers or {}
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("WEBHOOK_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "WEBHOOK_APPROVERS")
         self._init_store(store)
 
     def __repr__(self) -> str:
@@ -193,7 +190,7 @@ class WebhookApproval(DurableApprovalMixin):
                         post_data.get("approver")
                     ):
                         decision = ApprovalDecision(
-                            approved=bool(post_data["approved"]),
+                            approved=explicit_approval(post_data["approved"]),
                             reason=post_data.get("reason", "Webhook immediate response"),
                             approver=post_data.get("approver"),
                             metadata={"platform": "webhook", "request_id": request_id},
@@ -278,7 +275,7 @@ class WebhookApproval(DurableApprovalMixin):
 
                 if "approved" in data:
                     return ApprovalDecision(
-                        approved=bool(data["approved"]),
+                        approved=explicit_approval(data["approved"]),
                         reason=data.get("reason", f"Webhook decision for {request_id}"),
                         approver=data.get("approver"),
                         metadata={"platform": "webhook", "request_id": request_id},

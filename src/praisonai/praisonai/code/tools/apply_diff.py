@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any
 
 from ..diff.diff_strategy import apply_search_replace_diff
 from ..utils.file_utils import (
+    atomic_write,
     file_exists,
     is_path_within_directory,
 )
@@ -112,7 +113,7 @@ def apply_diff(
     
     try:
         # Read original content
-        with open(abs_path, 'r', encoding=encoding, errors='replace') as f:
+        with open(abs_path, 'r', encoding=encoding, errors='replace', newline='') as f:
             original_content = f.read()
         
         # Apply the diff
@@ -138,12 +139,11 @@ def apply_diff(
             import time
             timestamp = int(time.time())
             backup_path = f"{abs_path}.backup.{timestamp}"
-            with open(backup_path, 'w', encoding=encoding) as f:
+            with open(backup_path, 'w', encoding=encoding, newline='') as f:
                 f.write(original_content)
         
         # Write the modified content
-        with open(abs_path, 'w', encoding=encoding) as f:
-            f.write(result.content)
+        atomic_write(abs_path, result.content, encoding=encoding, newline='')
         
         return {
             'success': True,

@@ -247,6 +247,20 @@ class TestScheduleTools:
         assert "test-reminder" in result
         assert "scheduled" in result.lower() or "added" in result.lower()
 
+    def test_schedule_add_says_when_session_id_is_ignored(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:
+            from praisonaiagents.scheduler.store import FileScheduleStore
+            mock_gs.return_value = FileScheduleStore(store_dir=str(tmp_path))
+            silent = schedule_add(name="silent", schedule="hourly", message="x", session_id="s1")
+            sent = schedule_add(
+                name="sent", schedule="hourly", message="x", session_id="s1",
+                channel="telegram", channel_id="1",
+            )
+        assert silent.startswith("Schedule 'silent' added (id: ")
+        assert "session_id was ignored" in silent
+        assert "ignored" not in sent
+
     def test_schedule_list_returns_jobs(self, tmp_path):
         from praisonaiagents.tools.schedule_tools import schedule_list, schedule_add
         with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:
@@ -338,6 +352,18 @@ class TestScheduleManageTools:
         assert "updated" in result.lower()
         assert store.get_by_name("brief").schedule.cron_expr == "0 8 * * 1-5"
 
+    def test_update_preserves_cron_timezone(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add, schedule_update
+
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            schedule_add(name="brief", schedule="cron:0 8 * * *", message="x", tz="America/New_York")
+            assert "updated" in schedule_update(name="brief", schedule="cron:0 9 * * *")
+            assert store.get_by_name("brief").schedule.tz == "America/New_York"
+
+            assert "updated" in schedule_update(name="brief", schedule="cron:0 9 * * *", tz="UTC")
+            assert store.get_by_name("brief").schedule.tz == "UTC"
+
     def test_update_changes_message_only(self, tmp_path):
         from praisonaiagents.tools.schedule_tools import schedule_add, schedule_update
         store = self._store(tmp_path)
@@ -382,6 +408,78 @@ class TestScheduleManageTools:
         with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
             schedule_add(name="reminder", schedule="in 5 minutes", message="x", once=True)
         assert store.get_by_name("reminder").delete_after_run is True
+
+    def test_add_rejects_unparseable_until(self, tmp_path):
+        # A bad ``until`` would be treated as elapsed and the job retired
+        # before its first run, so it must be refused at add time.
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="every day at 9am", message="x",
+                until="next friday",
+            )
+        assert result.startswith("Error adding schedule")
+        assert "until" in result
+        assert store.get_by_name("standup") is None
+
+    def test_add_until_blames_an_unknown_default_timezone(self, tmp_path, monkeypatch):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        monkeypatch.setenv("PRAISONAI_SCHEDULE_TIMEZONE", "Nowhere/City")
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="hourly", message="x",
+                until="2099-01-01T00:00:00",
+            )
+        assert "Unknown IANA timezone: 'Nowhere/City'" in result
+        assert store.get_by_name("standup") is None
+
+    def test_add_keeps_valid_until(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="every day at 9am", message="x",
+                until="2099-01-01T00:00:00", tz="Europe/London",
+            )
+        assert "added" in result
+        job = store.get_by_name("standup")
+        assert job.until == "2099-01-01T00:00:00"
+        assert job.should_retire(time.time()) is False
+
+    @pytest.mark.parametrize("schedule, once", [("in 20 minutes", True), ("*/30m", False)])
+    def test_silent_tool_job_stays_unbound_after_reopen(self, tmp_path, schedule, once):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store',
+                   return_value=self._store(tmp_path)):
+            result = schedule_add(name="recheck", schedule=schedule, message="x",
+                                  session_id="case-17", once=once)
+        assert "Schedule 'recheck' added" in result
+        job = self._store(tmp_path).get_by_name("recheck")
+        assert job.session_id is None
+        assert job.delivery is None
+        # Model-created jobs never bind to a conversation on their own.
+        assert job.session_target == "isolated"
+
+    def test_delivery_session_does_not_set_execution_mode(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store',
+                   return_value=self._store(tmp_path)):
+            schedule_add(name="d", schedule="daily", message="x", channel="slack",
+                         channel_id="CTEST", session_id="case-17")
+        job = self._store(tmp_path).get_by_name("d")
+        assert job.session_target == "isolated"
+        assert job.delivery.session_id == "case-17"
+
+    def test_execution_session_round_trips_and_legacy_jobs_load(self):
+        from praisonaiagents.scheduler.models import ScheduleJob
+        bound = ScheduleJob(name="b", session_target="main", session_id="A")
+        restored = ScheduleJob.from_dict(bound.to_dict())
+        assert (restored.session_target, restored.session_id) == ("main", "A")
+        legacy = ScheduleJob(name="l").to_dict()
+        assert "session_id" not in legacy
+        assert ScheduleJob.from_dict(legacy).session_id is None
 
     def test_manage_tools_registered(self):
         from praisonaiagents.tools import TOOL_MAPPINGS

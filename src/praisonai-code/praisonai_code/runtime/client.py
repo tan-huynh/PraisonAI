@@ -25,6 +25,23 @@ class RuntimeUnavailable(Exception):
     """Raised when the warm runtime cannot be reached or returns an error."""
 
 
+class RuntimeResult(str):
+    """Result text from a warm run, carrying the agent's ``last_stop_reason``.
+
+    A ``str`` subclass so existing callers that treat the result as text are
+    unchanged; ``stop_reason`` lets ``run`` apply the same blocked/truncated
+    outcome contract as the in-process path. ``None`` when not reported (e.g.
+    an older runtime).
+    """
+
+    stop_reason: Optional[str] = None
+
+    def __new__(cls, text: str = "", stop_reason: Optional[str] = None) -> "RuntimeResult":
+        obj = super().__new__(cls, text)
+        obj.stop_reason = stop_reason
+        return obj
+
+
 class RuntimeClient:
     """Minimal HTTP client for a warm PraisonAI runtime."""
 
@@ -42,6 +59,11 @@ class RuntimeClient:
             with _urlrequest.urlopen(req, timeout=self._timeout) as resp:
                 data = resp.read().decode("utf-8")
         except _urlerror.HTTPError as e:
+            if e.code == 404:
+                raise RuntimeUnavailable(
+                    f"runtime does not support {path} (older daemon? restart it with "
+                    "praisonai daemon stop && praisonai daemon start)"
+                ) from e
             raise RuntimeUnavailable(f"runtime returned HTTP {e.code}") from e
         except (_urlerror.URLError, OSError) as e:
             raise RuntimeUnavailable(f"runtime unreachable: {e}") from e
@@ -58,6 +80,10 @@ class RuntimeClient:
             return False
         return bool(result.get("ok"))
 
+    def supports_stop_reason(self) -> bool:
+        """Check that a warm runtime can preserve structured outcomes."""
+        return self._post("/healthz", {}).get("run_stop_reason") is True
+
     def run(
         self,
         prompt: str,
@@ -65,7 +91,7 @@ class RuntimeClient:
         model: Optional[str] = None,
         session_id: Optional[str] = None,
         event_id: Optional[str] = None,
-    ) -> str:
+    ) -> "RuntimeResult":
         """Forward a prompt to the warm runtime and return the result text.
 
         ``session_id`` is the persistence/conversation identity (drives the warm
@@ -76,6 +102,8 @@ class RuntimeClient:
 
         Raises:
             RuntimeUnavailable: if the runtime is unreachable or errors out.
+            InterruptedError: if a limit or a cancel ended the turn. Its tools
+                may have run, so the caller must not run the prompt again.
         """
         payload: Dict[str, Any] = {"prompt": prompt}
         if model:
@@ -85,9 +113,39 @@ class RuntimeClient:
         if event_id:
             payload["event_id"] = event_id
         result = self._post("/run", payload)
+        if result.get("interrupted") is True:
+            raise InterruptedError(result.get("error") or "Agent run was interrupted")
         if not result.get("ok", False):
             raise RuntimeUnavailable(result.get("error", "runtime run failed"))
-        return str(result.get("result", ""))
+        stop_reason = result.get("stop_reason")
+        return RuntimeResult(
+            str(result.get("result", "")),
+            stop_reason if isinstance(stop_reason, str) else None,
+        )
+
+    def _control(self, session_id: str, action: str, payload: Dict[str, Any]) -> None:
+        path = f"/sessions/{_urlquote(session_id, safe='')}/{action}"
+        result = self._post(path, payload)
+        if not result.get("ok", False):
+            raise RuntimeUnavailable(result.get("error", f"{action} failed"))
+
+    def steer(self, session_id: str, message: str, priority: int = 5) -> None:
+        """Inject a steering message into the live turn for ``session_id``.
+
+        Raises:
+            RuntimeUnavailable: if the runtime is unreachable, lacks the
+                endpoint, or no turn is running for ``session_id``.
+        """
+        self._control(session_id, "steer", {"message": message, "priority": priority})
+
+    def interrupt(self, session_id: str) -> None:
+        """Request cooperative cancel of the live turn for ``session_id``.
+
+        Raises:
+            RuntimeUnavailable: if the runtime is unreachable, lacks the
+                endpoint, or no turn is running for ``session_id``.
+        """
+        self._control(session_id, "interrupt", {})
 
     def attach(self, session_id: str) -> Iterator[Dict[str, Any]]:
         """Yield live events for ``session_id`` as they are published.

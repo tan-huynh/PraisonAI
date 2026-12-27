@@ -7,7 +7,7 @@ import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, handleCommandError } from '../output/errors';
 
 export interface ResearchOptions {
   model?: string;
@@ -42,35 +42,36 @@ export async function execute(args: string[], options: ResearchOptions): Promise
 
     const agent = createDeepResearchAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       maxIterations: options.depth
     });
 
     const result = await agent.research(query);
 
     const duration = Date.now() - startTime;
+    const citations = result.citations.slice(0, options.maxSources ?? undefined);
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         query,
         answer: result.answer,
-        citations: result.citations,
+        citations,
         reasoning: result.reasoning,
         confidence: result.confidence
       }, {
         duration_ms: duration,
-        model: config.model
+        model: result.model
       }));
     } else {
       await pretty.heading('Research Results');
       await pretty.newline();
       await pretty.plain(result.answer);
       
-      if (result.citations && result.citations.length > 0) {
+      if (citations.length > 0) {
         await pretty.newline();
         await pretty.plain('Citations:');
-        for (const citation of result.citations) {
-          await pretty.dim(`  • ${citation.title || citation.url}`);
+        for (const citation of citations) {
+          await pretty.dim(`  • ${citation.title && citation.title !== citation.url ? `${citation.title} ` : ''}${citation.url}`);
         }
       }
       
@@ -78,11 +79,6 @@ export async function execute(args: string[], options: ResearchOptions): Promise
       await pretty.success(`Completed in ${duration}ms`);
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
-    } else {
-      await pretty.error(error instanceof Error ? error.message : String(error));
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await handleCommandError(outputFormat, error);
   }
 }

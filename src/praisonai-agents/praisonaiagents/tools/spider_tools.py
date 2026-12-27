@@ -22,6 +22,8 @@ import os
 import hashlib
 import time
 
+logger = logging.getLogger(__name__)
+
 
 def _host_is_blocked(hostname: str) -> bool:
     """Return True when hostname resolves to loopback/private/internal targets."""
@@ -96,7 +98,6 @@ class SpiderTools:
     
     def __init__(self):
         """Initialize SpiderTools and check for required packages."""
-        self._session = None
         
     def _validate_url(self, url: str) -> bool:
         """
@@ -138,25 +139,6 @@ class SpiderTools:
         except Exception:
             return False
         
-    def _get_session(self):
-        """Get or create requests session with common headers."""
-        if util.find_spec('requests') is None:
-            error_msg = "requests package is not available. Please install it using: pip install requests"
-            logging.error(error_msg)
-            return None
-            
-        if self._session is None:
-            import requests
-            self._session = requests.Session()
-            self._session.headers.update({
-                'User-Agent': 'Mozilla/5.0 (compatible; PraisonAI/1.0; +http://praisonai.com/bot)',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.5',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Connection': 'keep-alive',
-            })
-        return self._session
-
     def scrape_page(
         self,
         url: str,
@@ -185,42 +167,18 @@ class SpiderTools:
             if not self._validate_url(url):
                 return {"error": f"Invalid or potentially dangerous URL: {url}"}
             
-            session = self._get_session()
-            if session is None:
-                return {"error": "requests package not available"}
-
             # Import BeautifulSoup only when needed
             if util.find_spec('bs4') is None:
                 error_msg = "bs4 package is not available. Please install it using: pip install beautifulsoup4"
-                logging.error(error_msg)
+                logger.error(error_msg)
                 return {"error": error_msg}
             from bs4 import BeautifulSoup
+            from .url_safety import safe_fetch
 
-            # Make request with manual redirect validation (SSRF-safe)
-            current_url = url
-            redirect_statuses = {301, 302, 303, 307, 308}
-            max_redirects = 5
-            response = None
-            for _ in range(max_redirects + 1):
-                if not self._validate_url(current_url):
-                    return {"error": f"Invalid or blocked redirect target: {current_url}"}
-                response = session.get(
-                    current_url,
-                    timeout=timeout,
-                    verify=verify_ssl,
-                    allow_redirects=False,
-                )
-                if response.status_code not in redirect_statuses:
-                    break
-                location = response.headers.get("Location")
-                if not location:
-                    break
-                current_url = urljoin(current_url, location)
-            else:
-                return {"error": "Too many redirects"}
-
-            if response is None:
-                return {"error": "Request failed"}
+            # Pinned to the checked address; every redirect hop re-checked.
+            ua = 'Mozilla/5.0 (compatible; PraisonAI/1.0; +http://praisonai.com/bot)'
+            response = safe_fetch(url, headers={'User-Agent': ua}, timeout=timeout, verify=verify_ssl)
+            current_url = str(response.url)
             response.raise_for_status()
             
             # Parse HTML
@@ -263,7 +221,7 @@ class SpiderTools:
                     src = img.get('src')
                     if src:
                         images.append({
-                            'src': urljoin(url, src),
+                            'src': urljoin(current_url, src),
                             'alt': img.get('alt', ''),
                             'title': img.get('title', '')
                         })
@@ -276,7 +234,7 @@ class SpiderTools:
                     href = link.get('href')
                     if href:
                         links.append({
-                            'url': urljoin(url, href),
+                            'url': urljoin(current_url, href),
                             'text': link.get_text(strip=True),
                             'title': link.get('title', '')
                         })
@@ -285,7 +243,7 @@ class SpiderTools:
             return result
         except Exception as e:
             error_msg = f"Error scraping {url}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {"error": error_msg}
 
     def extract_links(
@@ -314,9 +272,6 @@ class SpiderTools:
             if exclude_patterns:
                 exclude_patterns = [re.compile(p) for p in exclude_patterns]
             
-            # Get base domain
-            base_domain = urlparse(url).netloc
-            
             # Scrape page
             result = self.scrape_page(
                 url,
@@ -327,6 +282,10 @@ class SpiderTools:
             
             if "error" in result:
                 return result
+            
+            # The page may redirect to another host (e.g. ``example.com`` ->
+            # ``www.example.com``); its links then live on that host.
+            allowed_domains = {urlparse(url).netloc, urlparse(result['url']).netloc}
             
             # Filter and clean links
             links = []
@@ -343,7 +302,7 @@ class SpiderTools:
                 parsed = urlparse(link_url)
                 
                 # Skip if not same domain and same_domain is True
-                if same_domain and parsed.netloc != base_domain:
+                if same_domain and parsed.netloc not in allowed_domains:
                     continue
                 
                 # Skip if matches exclude patterns
@@ -357,7 +316,7 @@ class SpiderTools:
             return links
         except Exception as e:
             error_msg = f"Error extracting links from {url}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {"error": error_msg}
 
     def crawl(
@@ -390,11 +349,17 @@ class SpiderTools:
         try:
             # Create output directory if needed
             if output_dir:
+                from .path_safety import resolve_inside
+                output_dir = resolve_inside(None, output_dir)  # stays inside the cwd
                 os.makedirs(output_dir, exist_ok=True)
             
-            # Initialize crawl state
+            # Initialize crawl state. The start page may redirect to another
+            # host (e.g. ``example.com`` -> ``www.example.com``); its links
+            # then live on that host, so allow both.
+            allowed_domains = {urlparse(start_url).netloc}
             to_visit = {start_url}
             visited = set()
+            crawled = set()  # final URLs of pages already returned
             results = []
             
             while to_visit and len(visited) < max_pages:
@@ -421,8 +386,17 @@ class SpiderTools:
                 )
                 
                 if "error" in result:
-                    logging.warning(f"Error crawling {url}: {result['error']}")
+                    logger.warning(f"Error crawling {url}: {result['error']}")
                     continue
+                
+                # Two URLs can redirect to the same page; keep it once.
+                final_url = result['url']
+                if final_url in crawled:
+                    continue
+                crawled.add(final_url)
+                
+                if url == start_url:
+                    allowed_domains.add(urlparse(final_url).netloc)
                 
                 # Save result
                 results.append(result)
@@ -440,7 +414,7 @@ class SpiderTools:
                     parsed = urlparse(link_url)
                     
                     # Skip if not same domain and same_domain is True
-                    if same_domain and parsed.netloc != urlparse(start_url).netloc:
+                    if same_domain and parsed.netloc not in allowed_domains:
                         continue
                     
                     # Skip if matches exclude patterns
@@ -450,13 +424,13 @@ class SpiderTools:
                         continue
                     
                     # Add to visit if not visited
-                    if link_url not in visited:
+                    if link_url not in visited and link_url not in crawled:
                         to_visit.add(link_url)
             
             return results
         except Exception as e:
             error_msg = f"Error crawling from {start_url}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {"error": error_msg}
 
     def extract_text(
@@ -494,7 +468,7 @@ class SpiderTools:
             return result['content']
         except Exception as e:
             error_msg = f"Error extracting text from {url}: {str(e)}"
-            logging.error(error_msg)
+            logger.error(error_msg)
             return {"error": error_msg}
 
 # Create instance for direct function access

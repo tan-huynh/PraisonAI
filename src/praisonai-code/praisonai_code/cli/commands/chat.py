@@ -49,7 +49,7 @@ def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, st
     return memory
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def chat_main(
     ctx: typer.Context,
@@ -142,6 +142,8 @@ def chat_main(
     theme: str = typer.Option("default", "--theme", help="UI theme: default, dark, light, minimal"),
     compact: bool = typer.Option(False, "--compact", help="Compact output mode"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -155,7 +157,7 @@ def chat_main(
     Examples:
         praisonai chat
         praisonai chat "Hello, how are you?"
-        praisonai chat --model gpt-4o --memory
+        praisonai chat --model gpt-6-luna --memory
         praisonai chat --continue  # Resume last session
         praisonai chat "Summarize this" --file README.md
         praisonai chat "What is 2+2?" --profile
@@ -187,11 +189,19 @@ def chat_main(
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
-    apply_append_system_prompt(append_system_prompt)
+    resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
     # Set workspace if provided
     if workspace:
         os.environ["PRAISONAI_WORKSPACE"] = workspace
+
+    # Opt-in workspace facts, built after the workspace is selected so they
+    # describe the directory this session works in.
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
+    scope_workspace_prompt(
+        ctx, resolved_append_prompt, workspace_instructions, git_status,
+        cwd=os.environ.get("PRAISONAI_WORKSPACE"),
+    )
 
     # First-run credential gate (issue #4024): route a keyless newcomer to the
     # `setup` wizard (or a detected keyless local endpoint) instead of dead-
@@ -218,20 +228,11 @@ def chat_main(
 
     _headless = bool(json_output) or not _sys.stdin.isatty()
 
-    # The interactive (no-prompt) TUI is wrapper-resident: it renders through
-    # ``praisonai.cli.features.tui`` and fails fast with its own install hint
-    # (``pip install praisonai[tui]``) on a bare ``pip install praisonai-code``.
-    # Running the credential gate first would preempt that hint with a raw
-    # "No API key configured" exit, telling a keyless standalone newcomer to
-    # configure a key for a session that cannot even start. Only gate the
-    # interactive path once the wrapper is present; single-prompt mode runs
-    # in-process (no wrapper needed) and is always gated.
-    from praisonai_code._wrapper_bridge import wrapper_available
-
-    if prompt or wrapper_available():
-        resolved_model = ensure_configured_or_onboard(
-            model=resolved_model, interactive=not _headless
-        )
+    # Both single-prompt and interactive modes run in praisonai-code (the TUI is
+    # resident here), so the gate always applies — no wrapper needed (#6271).
+    resolved_model = ensure_configured_or_onboard(
+        model=resolved_model, interactive=not _headless
+    )
 
     # Handle profiling for single prompt mode. Uses the gate-validated resolved
     # model so profiling exercises the same model the interactive session would.
@@ -265,11 +266,16 @@ def chat_main(
     else:
         os.environ["PRAISON_APPROVAL_MODE"] = "auto"
     
-    # Wire --approval backend via global registry (TUI creates agents internally)
+    # Wire --approval backend via global registry; the TUI gives it to its agent too
+    backend = None
     if approval:
         from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
         try:
-            backend = resolve_approval_backend(approval)
+            backend = resolve_approval_backend(approval, project_dir=workspace)
+            if hasattr(backend, "ready_answers_only"):
+                backend.ready_answers_only = True  # deny instead of waiting on a silent stdin
+            if hasattr(backend, "_events"):
+                backend._events = _sys.stdout  # the TUI captures stdout during a turn
             if backend is not None:
                 from praisonaiagents.approval import get_approval_registry
                 get_approval_registry().set_backend(backend)
@@ -320,6 +326,7 @@ def chat_main(
         debug=debug,
         autonomy_mode=autonomy,
         no_rules=no_rules,
+        approval=backend,
         # --no-acp/--no-lsp were parsed and dropped, so there was no way to
         # turn the ACP/LSP runtimes off from `chat` (`code` already passes
         # these through to the same config).
@@ -369,6 +376,7 @@ def _run_profiled_chat(
     toolset: Optional[str] = None,
 ):
     """Run chat with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -431,7 +439,7 @@ def _run_profiled_chat(
     failed = False
     profiler.mark_exec_start()
     try:
-        response = agent.start(prompt)
+        response = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         typer.echo(f"Error: {exc}", err=True)
         failed = True

@@ -30,6 +30,7 @@ Design constraints (per PraisonAI principles):
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import Any, Awaitable, Callable, Optional
 
 from ._resilience import BackoffPolicy, deliver_with_retry
@@ -52,13 +53,14 @@ class OutboundResilienceMixin:
             reply_to=reply_to,
         )
 
-    The wrapper retries transient failures with bounded exponential backoff
+    The wrapper stores the reply in the adapter's outbound DLQ before the first
+    attempt and removes it after success, so a process killed meanwhile can
+    replay it. It retries transient failures with bounded exponential backoff
     (honouring any server ``Retry-After``). When retries are exhausted or the
-    error is permanent, the reply is enqueued in the adapter's outbound DLQ so
-    it can be replayed, and the original exception is re-raised so callers keep
-    their existing error semantics. The DLQ is on by default at a canonical
-    per-platform path (Issue #3446); ``outbound_resilience.enabled = false``
-    opts out.
+    error is permanent, the reply stays in the DLQ, and the original exception
+    is re-raised so callers keep their existing error semantics. The DLQ is on
+    by default at a canonical per-platform path (Issue #3446);
+    ``outbound_resilience.enabled = false`` opts out.
 
     Resilience state is initialised lazily from ``self.config.outbound_resilience``
     so existing adapter constructors need no changes.
@@ -171,18 +173,21 @@ class OutboundResilienceMixin:
             preserving each adapter's existing error-propagation contract.
         """
         self._ensure_outbound_resilience()
-        return await deliver_with_retry(
-            send_func,
-            policy=self._outbound_backoff,
-            platform=self._outbound_platform,
-            parked_store=self._outbound_dlq,
-            reply_data={
-                "channel_id": str(channel_id),
-                "reply_text": reply_text,
-                "thread_id": thread_id or "",
-                "reply_to": reply_to or "",
-            },
-        )
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        sending = getattr(session, "sending", nullcontext)
+        with sending():
+            return await deliver_with_retry(
+                send_func,
+                policy=self._outbound_backoff,
+                platform=self._outbound_platform,
+                parked_store=self._outbound_dlq,
+                reply_data={
+                    "channel_id": str(channel_id),
+                    "reply_text": reply_text,
+                    "thread_id": thread_id or "",
+                    "reply_to": reply_to or "",
+                },
+            )
 
 
 __all__ = ["OutboundResilienceMixin"]

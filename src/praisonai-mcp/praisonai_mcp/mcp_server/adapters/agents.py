@@ -18,7 +18,7 @@ def register_agent_tools() -> None:
     @register_tool("praisonai.agent.chat")
     def agent_chat(
         message: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
     ) -> str:
         """Chat with a PraisonAI assistant.
 
@@ -43,7 +43,7 @@ def register_agent_tools() -> None:
     @register_tool("praisonai.agent.run")
     def agent_run(
         task: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
     ) -> str:
         """Run a task with a PraisonAI assistant (server-owned persona)."""
         try:
@@ -98,8 +98,10 @@ def register_agent_tools() -> None:
             from praisonai_mcp._wrapper_bridge import wrapper_callable
             AgentsGenerator = wrapper_callable("praisonai.agents_generator", "AgentsGenerator")
             
+            from .extended_capabilities import _local_path
+
             generator = AgentsGenerator(
-                agent_file=file_path,
+                agent_file=_local_path(file_path),
                 framework="praisonai",
                 config_list=[],
             )
@@ -123,7 +125,7 @@ def register_agent_tools() -> None:
             
             agent = Agent(
                 instructions=instructions,
-                llm="gpt-4o",
+                llm="gpt-6-luna",
             )
             result = agent.start(f"Research the following topic thoroughly: {topic}")
             return str(result)

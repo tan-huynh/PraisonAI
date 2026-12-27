@@ -25,6 +25,7 @@ import os
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from .models import GoalState
@@ -36,7 +37,7 @@ _VALID_VERDICTS = ("done", "continue")
 
 
 def _default_judge_model() -> str:
-    return os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+    return os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -139,8 +140,25 @@ def _verdict_from_data(data: dict) -> Optional[Tuple[str, str]]:
             return None
         return verdict, str(data.get("reason", "")).strip()
     if "done" in data:
-        verdict = "done" if bool(data.get("done")) else "continue"
-        return verdict, str(data.get("reason", "")).strip()
+        done = _parse_done(data.get("done"))
+        if done is None:
+            return None  # ambiguous -> treated as unparseable
+        return ("done" if done else "continue"), str(data.get("reason", "")).strip()
+    return None
+
+
+def _parse_done(raw) -> Optional[bool]:
+    """Read the legacy ``done`` flag; only an unambiguous value counts."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in ("true", "yes", "done"):
+            return True
+        if word in ("false", "no", "continue"):
+            return False
     return None
 
 
@@ -184,23 +202,28 @@ def judge_goal(
         state: The active :class:`~praisonaiagents.goal.models.GoalState`.
         transcript_tail: The (already truncated) latest agent output.
         judge_model: Model to use for the independent judge. Defaults to
-            ``OPENAI_MODEL_NAME`` or ``gpt-4o-mini``.
+            ``OPENAI_MODEL_NAME`` or ``gpt-6-luna``.
 
     Returns:
         ``(verdict, reason)`` where verdict is ``"done"`` or ``"continue"``.
         Fails open to ``("continue", "judge unavailable")`` on any error.
     """
+    from ..eval.grader import _normalize_litellm_params
     from ..eval.judge import Judge
+    from ..llm._model_middleware import send
 
     prompt = _build_goal_judge_prompt(state, transcript_tail, verification_block)
     try:
         judge = Judge(model=judge_model or _default_judge_model(), temperature=0.0)
         litellm = judge._get_litellm()
-        response = litellm.completion(
-            model=judge.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
-            max_tokens=300,
+        response = send(
+            litellm.completion,
+            **_normalize_litellm_params({
+                "model": judge.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": 300,
+            })
         )
         raw = response.choices[0].message.content or ""
     except Exception as exc:  # pragma: no cover - network/optional dep

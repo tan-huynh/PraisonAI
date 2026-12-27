@@ -4,14 +4,16 @@
  */
 
 import { AutonomyManager, createAutonomyManager, MODE_POLICIES, type AutonomyMode } from '../features/autonomy-mode';
+import { cliPath, readJson, writeJson } from '../runtime/local-store';
+import { fail } from '../output/errors';
+import { printPlainHelp } from '../output/help';
 
-let manager: AutonomyManager | null = null;
+const file = () => cliPath('autonomy.json');
 
+/** A manager in the saved mode. */
 function getManager(): AutonomyManager {
-  if (!manager) {
-    manager = createAutonomyManager();
-  }
-  return manager;
+  const { mode } = readJson<{ mode?: AutonomyMode }>(file(), {});
+  return createAutonomyManager(mode && MODE_POLICIES[mode] ? { mode } : {});
 }
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -59,12 +61,10 @@ async function handleSet(args: string[], isJson: boolean): Promise<void> {
   const mode = args[0] as AutonomyMode;
   
   if (!mode || !['suggest', 'auto_edit', 'full_auto'].includes(mode)) {
-    console.error('Error: Valid mode required (suggest, auto_edit, full_auto)');
-    process.exit(1);
+    fail('Valid mode required (suggest, auto_edit, full_auto)', isJson);
   }
 
-  const mgr = getManager();
-  mgr.setMode(mode);
+  writeJson(file(), { mode });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, mode }));
@@ -82,8 +82,7 @@ async function handlePolicies(args: string[], isJson: boolean): Promise<void> {
   const mode = (args[0] as AutonomyMode) || 'suggest';
   
   if (!['suggest', 'auto_edit', 'full_auto'].includes(mode)) {
-    console.error('Error: Valid mode required (suggest, auto_edit, full_auto)');
-    process.exit(1);
+    fail('Valid mode required (suggest, auto_edit, full_auto)', isJson);
   }
 
   const policies = MODE_POLICIES[mode];
@@ -100,18 +99,13 @@ async function handlePolicies(args: string[], isJson: boolean): Promise<void> {
 }
 
 async function handleReset(isJson: boolean): Promise<void> {
-  const mgr = getManager();
-  mgr.clearRemembered();
-  mgr.resetActionCount();
-  mgr.setMode('suggest');
+  writeJson(file(), { mode: 'suggest' });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, message: 'Autonomy state reset' }));
   } else {
     console.log('✓ Autonomy state reset');
     console.log('  Mode: suggest');
-    console.log('  Remembered decisions: cleared');
-    console.log('  Action count: 0');
   }
 }
 
@@ -143,21 +137,9 @@ function showHelp(isJson: boolean): void {
     ]
   };
 
-  if (isJson) {
-    console.log(JSON.stringify(help, null, 2));
-  } else {
-    console.log('Autonomy - Agent action approval management\n');
-    console.log('Subcommands:');
-    for (const [cmd, desc] of Object.entries(help.subcommands)) {
-      console.log(`  ${cmd.padEnd(12)} ${desc}`);
-    }
-    console.log('\nModes:');
-    for (const [mode, desc] of Object.entries(help.modes)) {
-      console.log(`  ${mode.padEnd(12)} ${desc}`);
-    }
-    console.log('\nExamples:');
-    for (const ex of help.examples) {
-      console.log(`  ${ex}`);
-    }
-  }
+  printPlainHelp(isJson, help, 'Autonomy - Agent action approval management', [
+    { label: 'Subcommands:', entries: help.subcommands },
+    { label: 'Modes:', entries: help.modes },
+    { label: 'Examples:', items: help.examples }
+  ]);
 }

@@ -19,10 +19,12 @@ Capabilities:
 - fine_tuning: Model fine-tuning
 - responses: Response management
 - passthrough: Generic API passthrough
-- containers: Container management (no backend yet; raises NotImplementedError)
+- containers: Container management (no backend yet; not exported in __all__)
 - search: Search capabilities
 - a2a: Agent-to-agent gateway
 """
+
+import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
 
 __all__ = [
     # Audio
@@ -68,6 +70,13 @@ __all__ = [
     'aembed',
     'embedding',  # Alias for embed
     'aembedding',  # Alias for aembed
+    # System One / Jev decisions (Ollama /v1/systemone)
+    'system_one',
+    'asystem_one',
+    'choice_question',
+    'noul_question',
+    'score_question',
+    'is_decision_model',
     # Rerank
     'rerank',
     'arerank',
@@ -93,9 +102,9 @@ __all__ = [
     # Passthrough
     'passthrough',
     'apassthrough',
-    # Containers
-    'container_create',
-    'acontainer_create',
+    # Containers / Container Files: intentionally NOT in __all__ — they have no
+    # backend yet and raise NotImplementedError. Still resolvable via the lazy
+    # loader below for existing callers.
     # Search
     'search',
     'asearch',
@@ -140,13 +149,6 @@ __all__ = [
     'avector_store_file_list',
     'vector_store_file_delete',
     'avector_store_file_delete',
-    # Container Files
-    'container_file_read',
-    'acontainer_file_read',
-    'container_file_write',
-    'acontainer_file_write',
-    'container_file_list',
-    'acontainer_file_list',
     # Result types
     'TranscriptionResult',
     'SpeechResult',
@@ -155,6 +157,7 @@ __all__ = [
     'BatchResult',
     'VectorStoreResult',
     'EmbeddingResult',
+    'SystemOneResult',
     'RerankResult',
     'ModerationResult',
     'OCRResult',
@@ -197,6 +200,10 @@ _ATTR_TO_MODULE = {
     # Embeddings
     'embed': 'embeddings', 'aembed': 'embeddings', 'EmbeddingResult': 'embeddings',
     'embedding': 'embeddings', 'aembedding': 'embeddings',  # Aliases
+    # System One decisions
+    'system_one': 'decisions', 'asystem_one': 'decisions',
+    'choice_question': 'decisions', 'noul_question': 'decisions', 'score_question': 'decisions',
+    'is_decision_model': 'decisions', 'SystemOneResult': 'decisions',
     # Rerank
     'rerank': 'rerank_module', 'arerank': 'rerank_module', 'RerankResult': 'rerank_module',
     # Moderations

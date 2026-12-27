@@ -92,7 +92,9 @@ class _RedisLease:
 
     async def _renew_loop(self) -> None:
         """Extend our lease at ~ttl/3 so a long turn keeps the session (owner-checked)."""
-        interval = max(self._lock._poll_interval, self._lock._ttl / 3.0)
+        # Acquisition polling controls waiters, not the owner's lease deadline.
+        # A poll interval longer than the TTL must not delay renewal past expiry.
+        interval = self._lock._ttl / 3.0
         ttl_ms = max(1, int(self._lock._ttl * 1000))
         try:
             while True:
@@ -132,6 +134,8 @@ class RedisTurnLock:
     ``BotSessionManager._locks`` seam with no session-layer change. Each
     ``.get(key)`` returns an async context manager that holds a cluster-wide
     lease for the resolved-session key while a turn runs.
+
+    ``request_stop`` / ``take_stop`` also carry a ``/stop`` between replicas.
     """
 
     # Lua: delete only if the value still equals our owner token (atomic
@@ -161,6 +165,8 @@ class RedisTurnLock:
 
         self._client = client
         self._ttl = float(ttl)
+        if self._ttl <= 0:
+            raise ValueError("ttl must be positive")
         self._prefix = prefix
         self._poll_interval = poll_interval
         self._local = LockMap()
@@ -183,6 +189,29 @@ class RedisTurnLock:
 
     def size(self) -> int:
         return self._local.size()
+
+    def _stop_key(self, scope: str) -> str:
+        # "-stop" keeps it outside ``_prefix``, so it never equals a lease key.
+        return f"{self._prefix.rstrip(':')}-stop:{scope}"
+
+    async def request_stop(self, scope: str, chat_id: str = "") -> None:
+        """Ask the replica that runs ``scope`` to stop it (kept for 10 seconds)."""
+        await self._client.set(self._stop_key(scope), chat_id, px=10000)
+
+    async def peek_stop(self, scope: str) -> Optional[str]:
+        """Return what :meth:`take_stop` would, and leave the request in place."""
+        return await self._client.get(self._stop_key(scope))
+
+    async def take_stop(self, scope: str) -> Optional[str]:
+        """Remove a stop request and return its chat id, or ``None`` without one.
+
+        An empty string is a request that names no chat.
+        """
+        key = self._stop_key(scope)
+        chat_id = await self._client.get(key)
+        if chat_id is not None:
+            await self._client.delete(key)
+        return chat_id
 
     async def _release_remote(self, redis_key: str, token: str) -> None:
         try:

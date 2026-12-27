@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 68 | **Documented:** 68 | **Parity:** 100.0%
+> **Categories:** 69 | **Documented:** 69 | **Parity:** 100.0%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,8 +8,8 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 68 |
-| **Documented Categories** | **68** |
+| Feature Categories | 69 |
+| **Documented Categories** | **69** |
 | **Undocumented Categories** | **0** |
 | **Parity** | **100.0%** |
 
@@ -17,80 +17,81 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 39 | 5 | 635 |
+| ✅ AGUI | 6 | 1 | 161 |
+| ✅ Agent | 44 | 6 | 903 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
-| ✅ Approval | 2 | 1 | 163 |
-| ✅ Audio | 3 | 1 | 101 |
+| ✅ Approval | 4 | 1 | 247 |
+| ✅ Audio | 3 | 1 | 168 |
 | ✅ Auto Generation | 5 | 1 | 62 |
-| ✅ Autonomy | 4 | 1 | 161 |
+| ✅ Autonomy | 4 | 1 | 165 |
 | ✅ Bots | 10 | 1 | 66 |
-| ✅ Budget | 2 | 1 | 76 |
-| ✅ Callbacks | 1 | 1 | 178 |
+| ✅ Budget | 2 | 1 | 130 |
+| ✅ Callbacks | 2 | 1 | 178 |
 | ✅ Chunking | 3 | 1 | 103 |
 | ✅ Citations | 2 | 1 | 71 |
-| ✅ Code Execution | 5 | 1 | 104 |
-| ✅ Conditions | 1 | 1 | 132 |
-| ✅ Configuration | 2 | 1 | 130 |
-| ✅ Context Management | 21 | 1 | 83 |
+| ✅ Code Execution | 5 | 1 | 132 |
+| ✅ Conditions | 1 | 1 | 165 |
+| ✅ Configuration | 2 | 1 | 209 |
+| ✅ Context Management | 21 | 1 | 138 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
-| ✅ Display | 12 | 1 | 64 |
+| ✅ Display | 13 | 1 | 64 |
 | ✅ Documents | 1 | 1 | 71 |
-| ✅ Embeddings | 8 | 2 | 143 |
-| ✅ Evaluation | 5 | 1 | 100 |
-| ✅ Events | 3 | 1 | 114 |
-| ✅ Execution | 3 | 1 | 105 |
-| ✅ Failover | 3 | 1 | 115 |
+| ✅ Embeddings | 9 | 2 | 178 |
+| ✅ Evaluation | 5 | 1 | 178 |
+| ✅ Events | 3 | 1 | 163 |
+| ✅ Execution | 3 | 1 | 103 |
+| ✅ Failover | 4 | 1 | 219 |
 | ✅ Files | 3 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
-| ✅ Gateway | 8 | 1 | 76 |
-| ✅ Guardrails | 10 | 1 | 291 |
-| ✅ Handoffs | 13 | 1 | 276 |
-| ✅ Hooks | 12 | 1 | 339 |
-| ✅ Image | 4 | 1 | 85 |
-| ✅ Knowledge | 12 | 1 | 146 |
-| ✅ LLM | 10 | 1 | 151 |
+| ✅ Gateway | 8 | 1 | 128 |
+| ✅ Guardrails | 11 | 1 | 327 |
+| ✅ Handoffs | 14 | 1 | 376 |
+| ✅ Hooks | 14 | 1 | 388 |
+| ✅ Image | 4 | 1 | 108 |
+| ✅ Jobs | 11 | 1 | 235 |
+| ✅ Knowledge | 12 | 1 | 175 |
+| ✅ LLM | 16 | 1 | 453 |
 | ✅ Loops | 7 | 1 | 134 |
-| ✅ MCP | 11 | 1 | 196 |
+| ✅ MCP | 12 | 1 | 222 |
 | ✅ Memory | 11 | 1 | 273 |
-| ✅ OCR | 5 | 1 | 70 |
+| ✅ OCR | 5 | 1 | 96 |
 | ✅ Optimizer | 1 | 1 | 317 |
-| ✅ Output | 3 | 1 | 120 |
+| ✅ Output | 5 | 1 | 122 |
 | ✅ Parallel Execution | 4 | 1 | 115 |
 | ✅ Planning | 10 | 1 | 193 |
-| ✅ Plugins | 11 | 1 | 62 |
-| ✅ Process | 2 | 1 | 257 |
+| ✅ Plugins | 11 | 1 | 113 |
+| ✅ Process | 2 | 1 | 285 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 3 | 1 | 74 |
+| ✅ Providers | 7 | 1 | 271 |
 | ✅ Query | 5 | 1 | 57 |
-| ✅ RAG | 6 | 1 | 78 |
-| ✅ Realtime | 3 | 1 | 66 |
+| ✅ RAG | 6 | 1 | 157 |
+| ✅ Realtime | 3 | 1 | 80 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
 | ✅ Sandbox | 7 | 2 | 130 |
 | ✅ Security | 2 | 1 | 74 |
-| ✅ Sessions | 7 | 1 | 169 |
+| ✅ Sessions | 7 | 1 | 183 |
 | ✅ Skills | 5 | 1 | 66 |
-| ✅ Streaming | 6 | 1 | 128 |
-| ✅ Tasks | 8 | 1 | 68 |
-| ✅ Telemetry | 4 | 1 | 104 |
+| ✅ Streaming | 7 | 1 | 165 |
+| ✅ Tasks | 8 | 1 | 99 |
+| ✅ Telemetry | 4 | 1 | 115 |
 | ✅ Templates | 1 | 1 | 66 |
-| ✅ Token Management | 2 | 1 | 189 |
-| ✅ Tools | 16 | 1 | 334 |
+| ✅ Token Management | 2 | 1 | 200 |
+| ✅ Tools | 17 | 1 | 409 |
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
-| ✅ Video | 5 | 1 | 60 |
-| ✅ Vision | 3 | 1 | 65 |
-| ✅ Web | 5 | 2 | 185 |
-| ✅ Workflows | 5 | 1 | 69 |
+| ✅ Video | 5 | 1 | 64 |
+| ✅ Vision | 3 | 1 | 137 |
+| ✅ Web | 5 | 2 | 182 |
+| ✅ Workflows | 6 | 1 | 105 |
 
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 123 lines)
+- ℹ️ CLI (1 docs, 260 lines)
 
 ---
 

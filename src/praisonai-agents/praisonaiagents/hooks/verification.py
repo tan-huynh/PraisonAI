@@ -218,12 +218,11 @@ class CommandVerificationHook(BaseVerificationHook):
             VerificationResult
         """
         import subprocess
+        from .._process import run_command
         
         try:
-            result = subprocess.run(
+            result = run_command(
                 self.command,
-                capture_output=True,
-                text=True,
                 timeout=self.timeout_seconds,
                 cwd=self.cwd,
             )
@@ -390,3 +389,8 @@ class FileCheckHook(BaseVerificationHook):
             output=f"File check passed: {self.path}",
             details=details,
         )
+
+
+# ``Protocol``-suffixed names (G-26, the project naming rule). The original
+# names stay and are the same class, so existing imports keep working.
+VerificationHookProtocol = VerificationHook

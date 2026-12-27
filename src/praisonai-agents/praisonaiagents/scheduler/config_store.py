@@ -11,12 +11,12 @@ import copy
 from praisonaiagents._logging import get_logger
 import os
 import threading
-import time
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from .models import ScheduleJob, RunRecord
-from .due import is_due as _is_due, is_misfire as _is_misfire, resolve_schedule_timezone
+from .due import is_due as _is_due, is_misfire as _is_misfire, lease_state as _lease_state, past_until as _past_until, resolve_schedule_timezone
 from .hook_emit import emit_schedule_add, emit_schedule_remove
+from .store import _ScheduleStoreQueries
 
 logger = get_logger(__name__)
 
@@ -29,7 +29,7 @@ _MAX_HISTORY = 200
 # state kept) rather than silently truncated.
 _MAX_STATE_BYTES = 16 * 1024
 
-class ConfigYamlScheduleStore:
+class ConfigYamlScheduleStore(_ScheduleStoreQueries):
     """CRUD store backed by ``config.yaml``.
 
     Schedules are stored as a dict under the ``schedules`` key,
@@ -51,11 +51,17 @@ class ConfigYamlScheduleStore:
         # Per-job durable scratchpad (cursors / watermarks / last-seen hash),
         # persisted under the ``job_state`` key alongside ``schedules``.
         self._job_state: Dict[str, Dict] = {}
+        # Entries of ``schedules`` that are not valid jobs; written back unchanged.
+        self._unread_schedules: Dict[Any, Any] = {}
+        # Ids taken over from ``jobs.json``, so a removed job stays removed.
+        self._migrated: List[str] = []
         self._history: List[RunRecord] = []
+        # Run records whose history write failed; merged into the next save.
+        self._unsaved: List[RunRecord] = []
         # In-memory record of leases we currently hold, so ``complete`` can
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, str] = {}
+        self._held_leases: Dict[str, tuple[str, float]] = {}
         self._default_timezone: Optional[str] = None
         self._load()
         self._load_history()
@@ -72,53 +78,10 @@ class ConfigYamlScheduleStore:
             if job.id in self._jobs:
                 raise ValueError(f"Job '{job.id}' already exists")
             self._jobs[job.id] = job
-            self._save()
+            self._save_or_rollback(job.id)
         # Emit SCHEDULE_ADD outside the store locks: a hook must never be able
         # to deadlock the cross-process file lock by calling back in.
         emit_schedule_add(job)
-
-    def get(self, job_id: str) -> Optional[ScheduleJob]:
-        with self._lock:
-            return self._jobs.get(job_id)
-
-    def get_by_name(
-        self,
-        name: str,
-        principal: Optional[str] = None,
-    ) -> Optional[ScheduleJob]:
-        """Return a job by name, optionally scoped to ``principal``.
-
-        When ``principal`` is given, a job owned by a *different* identity is
-        treated as not found (returns ``None``) so one gateway user cannot
-        read another's automation by guessing its name. ``None`` (the default)
-        preserves the pre-scoping global lookup.
-        """
-        with self._lock:
-            for job in self._jobs.values():
-                if job.name == name:
-                    if principal is not None and job.principal != principal:
-                        continue
-                    return job
-            return None
-
-    def list(
-        self,
-        agent_id: Optional[str] = None,
-        principal: Optional[str] = None,
-    ) -> List[ScheduleJob]:
-        """List jobs, optionally filtered by owning agent and/or principal.
-
-        ``principal`` isolates a gateway end-user's automations from
-        another's. ``None`` (the default) returns everything, preserving
-        the pre-scoping global behaviour.
-        """
-        with self._lock:
-            jobs = list(self._jobs.values())
-        if agent_id is not None:
-            jobs = [j for j in jobs if j.agent_id == agent_id]
-        if principal is not None:
-            jobs = [j for j in jobs if j.principal == principal]
-        return jobs
 
     def update(self, job: ScheduleJob) -> None:
         with self._lock, self._file_lock():
@@ -126,27 +89,25 @@ class ConfigYamlScheduleStore:
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None:
-                if not getattr(job, "_lease_until", 0.0):
-                    job._lease_until = getattr(existing, "_lease_until", 0.0) or 0.0
-                    job._lease_owner = getattr(existing, "_lease_owner", None)
+            self._preserve_claim_state(job)
             self._jobs[job.id] = job
-            self._save()
+            self._save_or_rollback(job.id)
 
     def remove(self, job_id: str) -> bool:
         removed = None
         with self._lock, self._file_lock():
             self._reload_locked()
             if job_id in self._jobs:
-                removed = self._jobs.pop(job_id)
-                # Drop any per-job scratchpad so a deleted job leaves no state.
-                self._job_state.pop(job_id, None)
-                self._save()
+                removed = self._pop_job_locked(job_id)
+                self._save_or_rollback(job_id)
         if removed is None:
             return False
         emit_schedule_remove(removed)
         return True
+
+    def _pop_job_locked(self, job_id: str) -> ScheduleJob:
+        self._job_state.pop(job_id, None)
+        return super()._pop_job_locked(job_id)
 
     def remove_by_name(self, name: str, principal: Optional[str] = None) -> bool:
         """Remove a job by name, optionally scoped to ``principal``.
@@ -165,7 +126,7 @@ class ConfigYamlScheduleStore:
                         continue
                     removed = self._jobs.pop(jid)
                     self._job_state.pop(jid, None)
-                    self._save()
+                    self._save_or_rollback(jid)
                     break
         if removed is None:
             return False
@@ -187,25 +148,31 @@ class ConfigYamlScheduleStore:
         job that is due and not already leased by someone else we:
 
         * advance ``last_run_at`` to ``now`` (pre-advancing the schedule so a
-          later poll no longer sees it as due — at-least-once → at-most-once),
+          later poll no longer sees it as due),
         * take a lease (``lease_until = now + lease_seconds``, ``lease_owner``),
           persisting both in the same atomic write,
-        * remove one-shot jobs (``delete_after_run``) immediately so no other
-          ticker can pick them up.
+        * mark spent jobs (one-shot, ``max_runs`` met) as retiring instead of
+          deleting them; the lease keeps competitors out and ``mark_run``
+          removes them once the run completes.
 
-        A crashed run leaves a lease that expires after ``lease_seconds``; the
-        job then becomes due again and is retried. Losers of the race simply do
-        not see the job in their returned list.
+        A lease that expires without ``complete`` is an abandoned (crashed)
+        run and is recorded as ``abandoned`` history. A retiring job is then
+        re-offered once (at-least-once across crashes) and retired if that
+        attempt is abandoned too; a recurring job is at-most-once per slot and
+        next runs at its following slot. Losers of the race simply do not see
+        the job in their returned list.
         """
         claimed: List[ScheduleJob] = []
-        # One-shots auto-deleted by this claim. Emitted after the lock below;
-        # a later ``remove(job.id)`` by the runner is then a no-op, so a spent
-        # one-shot yields exactly one SCHEDULE_REMOVE.
+        # Spent jobs retired by this claim. Emitted after the lock below.
         auto_removed: List[ScheduleJob] = []
-        # (job_id, job_name) for occurrences suppressed by the misfire policy.
-        # Logged as ``missed`` history after the lock so a dropped occurrence is
-        # observable instead of vanishing silently.
+        # (job_id, job_name, status) for occurrences suppressed by the misfire
+        # policy (``missed``) or runs whose lease expired (``abandoned``).
+        # Logged after the lock so a lost run is observable, not silent.
         missed: List[tuple] = []
+
+        def take(job: ScheduleJob) -> None:
+            claimed.append(self._claim_snapshot(job, owner_id, now + lease_seconds))
+
         with self._lock, self._file_lock():
             # Re-read from disk so we observe cross-process claims/leases.
             self._reload_locked()
@@ -213,10 +180,31 @@ class ConfigYamlScheduleStore:
             for job in list(self._jobs.values()):
                 if not job.enabled:
                     continue
-                lease_until = getattr(job, "_lease_until", 0.0) or 0.0
-                lease_owner = getattr(job, "_lease_owner", None)
-                # An unexpired lease held by another owner blocks the claim.
-                if lease_until > now and lease_owner != owner_id:
+                state = _lease_state(job, now, owner_id)
+                if state == "busy" or (
+                    # Our own spent-job run outlived its lease but is still in
+                    # flight: re-offering it would fire it twice.
+                    state == "abandoned"
+                    and getattr(job, "_retiring", 0)
+                    and self._held_leases.get(job.id) == (owner_id, job._lease_until)
+                ):
+                    continue
+                if state == "abandoned":
+                    missed.append((job.id, job.name, "abandoned"))
+                    job._lease_until = 0.0
+                    job._lease_owner = None
+                    changed = True
+                    if getattr(job, "_retiring", 0) == 1 and not _past_until(job, now, self._default_timezone):
+                        # First attempt of a spent job crashed: retry once
+                        # (unless its ``until`` deadline has passed meanwhile).
+                        job._retiring = 2
+                        take(job)
+                        continue
+                if getattr(job, "_retiring", 0):
+                    # Run finished (or its retry was abandoned too): retire.
+                    auto_removed.append(self._jobs.pop(job.id))
+                    self._job_state.pop(job.id, None)
+                    changed = True
                     continue
                 if not _is_due(job, now, self._default_timezone):
                     # A job past its ``until`` end instant is not due, but must
@@ -235,26 +223,17 @@ class ConfigYamlScheduleStore:
                 # again on the next poll.
                 if _is_misfire(job, now, self._default_timezone):
                     job.last_run_at = now
-                    missed.append((job.id, job.name))
+                    missed.append((job.id, job.name, "missed"))
                     changed = True
                     continue
                 # Win the claim: pre-advance + lease atomically.
                 job.last_run_at = now
-                # Count the fire here (needed so ``should_retire()`` can drop a
-                # spent job before a competitor reclaims it) and flag it so the
-                # later ``mark_run`` does not double-count the same fire.
                 job.run_count += 1
-                job._run_counted = True
-                job._lease_until = now + lease_seconds
-                job._lease_owner = owner_id
-                self._held_leases[job.id] = owner_id
-                claimed.append(job)
-                changed = True
                 if job.should_retire(now):
-                    # Spent (one-shot, run-count met, or past ``until``): remove
-                    # now so no competitor re-claims it.
-                    auto_removed.append(self._jobs.pop(job.id))
-                    self._job_state.pop(job.id, None)
+                    # Spent: keep it (leased) so a crash cannot lose it.
+                    job._retiring = 1
+                take(job)
+                changed = True
             if changed:
                 if not self._save():
                     # The lease/last_run_at advance was NOT persisted (full
@@ -269,28 +248,15 @@ class ConfigYamlScheduleStore:
         for job in auto_removed:
             emit_schedule_remove(job)
         # Record suppressed occurrences so a missed run is visible in history
-        # rather than silently dropped (log_run takes only the thread lock).
-        for job_id, job_name in missed:
+        # rather than silently dropped. Logged outside the file lock (log_run
+        # takes it itself; flock is not re-entrant across file handles).
+        for job_id, job_name, status in missed:
             self.log_run(
                 job_id=job_id,
-                status="missed",
+                status=status,
                 job_name=job_name,
             )
         return claimed
-
-    def complete(self, job_id: str, owner_id: str) -> None:
-        """Release the lease for ``job_id`` if held by ``owner_id`` (idempotent)."""
-        with self._lock, self._file_lock():
-            self._reload_locked()
-            self._held_leases.pop(job_id, None)
-            job = self._jobs.get(job_id)
-            if job is None:
-                return
-            if getattr(job, "_lease_owner", None) != owner_id:
-                return
-            job._lease_until = 0.0
-            job._lease_owner = None
-            self._save()
 
     # ── cross-process lock ────────────────────────────────────────────
 
@@ -337,10 +303,16 @@ class ConfigYamlScheduleStore:
                                 import msvcrt  # type: ignore[import-not-found]
                                 fh.seek(0)
                                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                            except Exception:  # pragma: no cover
-                                pass
-                except Exception:  # pragma: no cover - defensive
-                    pass
+                            except Exception:
+                                logger.debug(
+                                    "Could not release Windows file lock %s; closing it instead",
+                                    self._lock_path, exc_info=True,
+                                )
+                except Exception:
+                    logger.debug(
+                        "Could not release file lock %s; closing it instead",
+                        self._lock_path, exc_info=True,
+                    )
                 fh.close()
 
     def _reload_locked(self) -> None:
@@ -351,49 +323,8 @@ class ConfigYamlScheduleStore:
         """
         self._jobs = {}
         self._job_state = {}
+        self._migrated = []
         self._load()
-
-    # ── execution history ─────────────────────────────────────────────
-
-    def log_run(
-        self,
-        job_id: str,
-        status: str,
-        result: Optional[str] = None,
-        error: Optional[str] = None,
-        duration: float = 0.0,
-        delivered: bool = False,
-        job_name: str = "",
-    ) -> None:
-        """Log an execution run for a job."""
-        record = RunRecord(
-            job_id=job_id,
-            job_name=job_name,
-            status=status,
-            result=result[:2000] if result and len(result) > 2000 else result,
-            error=error,
-            duration=duration,
-            delivered=delivered,
-            timestamp=time.time(),
-        )
-        with self._lock:
-            self._history.insert(0, record)
-            # Prune to max_history
-            if len(self._history) > self._max_history:
-                self._history = self._history[:self._max_history]
-            self._save_history()
-
-    def get_history(
-        self,
-        job_id: Optional[str] = None,
-        limit: int = 200,
-    ) -> List[RunRecord]:
-        """Get execution history records, newest first."""
-        with self._lock:
-            records = list(self._history)
-        if job_id is not None:
-            records = [r for r in records if r.job_id == job_id]
-        return records[:limit]
 
     # ── per-job state (JobStateStoreProtocol) ─────────────────────────
 
@@ -453,6 +384,7 @@ class ConfigYamlScheduleStore:
     def _load(self) -> None:
         """Load schedule jobs from config.yaml's ``schedules`` section."""
         if not os.path.exists(self._path):
+            self._unread_schedules = {}
             return
         try:
             import yaml
@@ -467,13 +399,25 @@ class ConfigYamlScheduleStore:
                 if configured_timezone:
                     resolve_schedule_timezone(configured_timezone)
                     self._default_timezone = configured_timezone
-            schedules = data.get("schedules", {})
+            schedules = data.get("schedules") or {}
             if isinstance(schedules, dict):
+                known, unread = self._unread_schedules, {}
                 for job_id, job_data in schedules.items():
-                    if isinstance(job_data, dict) and job_data.get("name"):
-                        job_data.setdefault("id", job_id)
-                        job = ScheduleJob.from_dict(job_data)
+                    try:
+                        if not job_data["name"]:
+                            raise ValueError("it has no name")
+                        job = ScheduleJob.from_dict({"id": job_id, **job_data})
                         self._jobs[job.id] = job
+                    except Exception as e:
+                        # Log each one once, not at every reload.
+                        if job_id not in known or known[job_id] != job_data:
+                            logger.warning(
+                                "Schedule '%s' in %s is not valid and is kept as it is: %r",
+                                job_id, self._path, e)
+                        unread[job_id] = job_data
+                self._unread_schedules = unread
+            migrated = data.get("migrated_schedules")
+            self._migrated = list(migrated) if isinstance(migrated, list) else []
             job_state = data.get("job_state", {})
             if isinstance(job_state, dict):
                 for job_id, state in job_state.items():
@@ -502,10 +446,12 @@ class ConfigYamlScheduleStore:
                     data = yaml.safe_load(f) or {}
 
             # Update only the schedules section
-            schedules = {}
+            schedules = dict(self._unread_schedules)
             for job in self._jobs.values():
                 schedules[job.id] = job.to_dict()
             data["schedules"] = schedules
+            if self._migrated:
+                data["migrated_schedules"] = self._migrated
 
             # Persist per-job scratchpad alongside; drop the key entirely when
             # empty so config.yaml stays clean for the stateless common case.
@@ -527,24 +473,23 @@ class ConfigYamlScheduleStore:
             logger.warning("Failed to save schedules to %s: %s", self._path, e)
             return False
 
-    def _load_history(self) -> None:
-        """Load execution history from run_history.yaml."""
+    def _read_history(self) -> Optional[List[RunRecord]]:
+        """Read run_history.yaml; ``[]`` if absent, ``None`` if unreadable."""
         if not os.path.exists(self._history_path):
-            return
+            return []
         try:
             import yaml
             with open(self._history_path, "r") as f:
                 data = yaml.safe_load(f) or []
-            if isinstance(data, list):
-                for d in data:
-                    if isinstance(d, dict):
-                        record = RunRecord.from_dict(d)
-                        self._history.append(record)
+            if not isinstance(data, list):
+                raise ValueError("it does not hold a list")
+            return [RunRecord.from_dict(d) for d in data if isinstance(d, dict)]
         except Exception as e:
             logger.warning("Failed to load history from %s: %s", self._history_path, e)
+            return None
 
-    def _save_history(self) -> None:
-        """Save execution history to run_history.yaml."""
+    def _save_history(self) -> bool:
+        """Save execution history to run_history.yaml; ``True`` on success."""
         try:
             import yaml
             os.makedirs(os.path.dirname(self._history_path), exist_ok=True)
@@ -553,13 +498,18 @@ class ConfigYamlScheduleStore:
             with open(tmp, "w") as f:
                 yaml.dump(data, f, default_flow_style=False, sort_keys=False)
             os.replace(tmp, self._history_path)
+            return True
         except Exception as e:
             logger.warning("Failed to save history to %s: %s", self._history_path, e)
+            return False
 
     # ── migration ────────────────────────────────────────────────────
 
     def migrate_from_json(self, json_path: Optional[str] = None) -> int:
-        """Import jobs from a legacy ``jobs.json`` file.
+        """Import jobs from a legacy ``jobs.json`` file, each job once.
+
+        The imported ids are saved in ``config.yaml`` under
+        ``migrated_schedules``: a job that was removed since does not return.
 
         Args:
             json_path: Path to ``jobs.json``. Defaults to
@@ -582,19 +532,26 @@ class ConfigYamlScheduleStore:
                 items = json.load(f)
             if not isinstance(items, list):
                 return 0
-            count = 0
-            with self._lock:
-                for d in items:
-                    job = ScheduleJob.from_dict(d)
-                    if job.id not in self._jobs:
+            jobs = [ScheduleJob.from_dict(d) for d in items]
+            with self._lock, self._file_lock():
+                self._reload_locked()
+                new = [job for job in jobs if job.id not in self._migrated]
+                if not new:
+                    return 0
+                count = 0
+                for job in new:
+                    self._migrated.append(job.id)
+                    if job.id not in self._jobs and job.id not in self._unread_schedules:
                         self._jobs[job.id] = job
                         count += 1
-                if count:
-                    self._save()
-                    logger.info(
-                        "Migrated %d schedule(s) from %s into config.yaml",
-                        count, json_path,
-                    )
+                if not self._save():
+                    self._reload_locked()
+                    return 0
+            if count:
+                logger.info(
+                    "Migrated %d schedule(s) from %s into config.yaml",
+                    count, json_path,
+                )
             return count
         except Exception as e:
             logger.warning("Failed to migrate from %s: %s", json_path, e)

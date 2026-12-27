@@ -1,6 +1,7 @@
 """
 Mixins for bot protocol implementations.
 
+ChatAdapterMixin — run state, agent and handler registration of a chat adapter.
 ChatCommandMixin — ``register_command`` / ``list_commands`` (DRY).
 MessageHookMixin — fire MESSAGE_RECEIVED / MESSAGE_SENDING / MESSAGE_SENT hooks (DRY).
 """
@@ -10,11 +11,52 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
 
+if TYPE_CHECKING:
+    from praisonaiagents import Agent
+    from praisonaiagents.bots import BotMessage, BotUser
+
 logger = logging.getLogger(__name__)
+_MAX_SENT_MESSAGES = 1_024
+
+
+class ChatAdapterMixin:
+    """Run state, agent and handler registration shared by the chat adapters.
+
+    Expects the host class to set ``_is_running``, ``_bot_user``, ``_agent``,
+    ``_message_handlers`` and ``_command_handlers``.
+    """
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def bot_user(self) -> Optional[BotUser]:
+        return self._bot_user
+
+    def set_agent(self, agent: Agent) -> None:
+        """Set the agent that handles messages."""
+        self._agent = agent
+
+    def get_agent(self) -> Optional[Agent]:
+        """Get the current agent."""
+        return self._agent
+
+    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
+        """Register a message handler."""
+        self._message_handlers.append(handler)
+        return handler
+
+    def on_command(self, command: str) -> Callable:
+        """Decorator to register a command handler."""
+        def decorator(func: Callable) -> Callable:
+            self._command_handlers[command] = func
+            return func
+        return decorator
 
 
 class ChatCommandMixin:
@@ -60,6 +102,58 @@ class ChatCommandMixin:
         )
         if channels:
             self._command_channels[name] = {c.lower() for c in channels}
+
+    def _register_builtins(
+        self,
+        session_attr: str,
+        user_id: Optional[str] = None,
+        with_stop: bool = True,
+        with_route: bool = False,
+    ) -> None:
+        """Register the built-in /status, /new, /help and /stop commands.
+
+        *session_attr* names the attribute that holds the session manager;
+        *user_id* replaces the sender on a single-user channel. *with_route*
+        lets /new reset the session of the chat, as a shared per_chat group has.
+        """
+        from ._commands import format_help, format_status, handle_stop_command
+
+        def _user(msg):
+            return user_id or (msg.sender.user_id if msg.sender else "unknown")
+
+        async def _status(msg):
+            return format_status(self._agent, self.platform, self._started_at, self._is_running)
+
+        async def _new(msg):
+            route = {}
+            if with_route:  # the route chat() gets
+                route = {
+                    "account": getattr(self.config, "account", "default"),
+                    "chat_id": msg.channel.channel_id if msg.channel else "",
+                }
+            getattr(self, session_attr).reset(_user(msg), **route)
+            return "Session reset. Send a message to start a new conversation."
+
+        async def _help(msg):
+            extra = {
+                name: info.description
+                for name, info in self._command_info.items()
+                if name not in builtins
+            }
+            return format_help(self._agent, self.platform, extra or None)
+
+        async def _stop(msg):
+            return handle_stop_command(getattr(self, session_attr), _user(msg))
+
+        builtins = {
+            "status": (_status, "Show bot status and info"),
+            "new": (_new, "Reset conversation session"),
+            "help": (_help, "Show this help message"),
+        }
+        if with_stop:
+            builtins["stop"] = (_stop, "Cancel the current agent run")
+        for name, (handler, description) in builtins.items():
+            self.register_command(name, handler, description=description)
 
     def list_commands(self, platform: Optional[str] = None) -> list:
         """List all registered chat commands (ChatCommandProtocol).
@@ -141,6 +235,21 @@ class ChatCommandMixin:
             return resolver.render(name, arguments=arguments, working_dir=working_dir)
         except Exception:  # noqa: BLE001 — dispatch must never raise
             return None
+
+    def command_denial(self, user_id: str, command: str) -> Optional[str]:
+        """The reply when *user_id* may not run *command*, else ``None``.
+
+        Applies ``admin_users`` and ``user_allowed_commands`` from the channel
+        config; with neither set every command stays available.
+        """
+        from ._commands import build_command_access_policy
+
+        policy = getattr(self, '_command_policy', None) or build_command_access_policy(
+            getattr(self, 'config', None), getattr(self, 'platform', '')
+        )
+        if policy.can_run(user_id, command):
+            return None
+        return f"⛔ You are not permitted to run /{command}"
 
     def is_command_allowed(self, name: str, platform: Optional[str] = None) -> bool:
         """Check if a command is allowed on the given platform."""
@@ -249,6 +358,51 @@ class MessageHookMixin:
     is guarded by ``getattr`` checks.
     """
 
+    # Most callers pass generated replies. Adapters that also use this hook
+    # for ordinary sends check model narration at their model call site.
+    _checks_narration_on_send = True
+
+    # Platform-native mention markup (e.g. ``"<@{}>"``); ``None`` means the
+    # platform cannot ping by user id and ``mention_user`` falls back to text.
+    _mention_template: Optional[str] = None
+
+    def mention_user(self, unified_user_id: str) -> str:
+        """Render a native mention for a canonical identity (Issue #6119).
+
+        Maps ``unified_user_id`` to this platform's user id via the bot's
+        identity resolver (``links_for``), or accepts the unlinked
+        ``"{platform}:{user_id}"`` form directly. Returns the plain id as
+        text when the human is not linked here or the platform cannot ping.
+        """
+        template = self._mention_template
+        if not template or not unified_user_id:
+            return unified_user_id
+        platform = getattr(self, "platform", "")
+        native = None
+        prefix = f"{platform}:"
+        if unified_user_id.startswith(prefix):
+            native = unified_user_id[len(prefix):]
+        else:
+            # Bot/BotOS/gateway stamp the resolver on the adapter's session
+            # manager; direct injection on the adapter still wins.
+            session = getattr(self, "_session", None) or getattr(
+                self, "_session_mgr", None
+            )
+            resolver = getattr(self, "_identity_resolver", None) or getattr(
+                session, "_identity_resolver", None
+            )
+            if resolver is not None:
+                try:
+                    links = resolver.links_for(unified_user_id)
+                except Exception as e:  # pragma: no cover — defensive
+                    logger.warning("mention_user: identity lookup failed: %s", e)
+                    links = []
+                native = next(
+                    (l.platform_user_id for l in links if l.platform == platform),
+                    None,
+                )
+        return template.format(native) if native else unified_user_id
+
     def _get_hook_runner(self) -> Any:
         """Resolve the HookRunner from the agent, if available."""
         agent = getattr(self, '_agent', None)
@@ -261,6 +415,7 @@ class MessageHookMixin:
         sender: Any,
         *,
         self_bot_id: str = "",
+        conversation_id: str = "",
     ) -> bool:
         """Decide whether to dispatch a *bot-authored* inbound turn (#5062).
 
@@ -278,8 +433,16 @@ class MessageHookMixin:
         missing ``sender``) always returns ``True`` — the guard is a zero-cost
         no-op on the common path.
         """
-        # Human sender (or no sender): never gated by the bot-loop guard.
+        # Human sender (or no sender): never gated by the bot-loop guard, and
+        # a human turn resets the conversation's bot chain. Only touch an
+        # existing guard so the common path stays zero-cost. ``note_human`` may
+        # be missing on an older core that this wrapper still supports.
         if sender is None or not getattr(sender, "is_bot", False):
+            guard = getattr(self, "_bot_loop_guard", None)
+            if guard is not None and conversation_id:
+                note_human = getattr(guard, "note_human", None)
+                if note_human is not None:
+                    note_human(conversation_id)
             return True
 
         # Bot-authored: honour the opt-in first. Default-off keeps today's
@@ -293,10 +456,17 @@ class MessageHookMixin:
             return True
         sender_bot_id = str(getattr(sender, "user_id", "") or "")
         try:
-            return guard.observe(
+            args = dict(
                 self_bot_id=str(self_bot_id or getattr(self, "_self_bot_id", "") or ""),
                 sender_bot_id=sender_bot_id,
             )
+            try:
+                if conversation_id:
+                    return guard.observe(conversation_id=conversation_id, **args)
+                return guard.observe(**args)
+            except TypeError:
+                # Older core without the chain budget: keep the pair budget.
+                return guard.observe(**args)
         except Exception as e:  # pragma: no cover — never crash the inbound path
             logger.debug("BotLoopGuard.observe failed (allowing): %s", e)
             return True
@@ -490,6 +660,16 @@ class MessageHookMixin:
             active_runs=self._active_run_count(),
         )
 
+    async def route_turn(self, message: Any) -> None:
+        """Resolve the gateway route for *message* and nothing else.
+
+        For turns that start before the ``on_message`` handlers run (such as
+        ``/retry``). A no-op for a bot that no gateway routes.
+        """
+        for handler in getattr(self, "_message_handlers", ()):
+            if getattr(handler, "resolves_route", False):
+                await handler(message)
+
     def fire_message_received(self, message: Any) -> Dict[str, Any]:
         """Fire MESSAGE_RECEIVED hook when an incoming message arrives.
 
@@ -518,6 +698,9 @@ class MessageHookMixin:
         # health monitor can detect a deaf-but-reachable channel even when the
         # outbound probe keeps passing.
         self._note_inbound()
+        from ._session import clear_routed_turn
+
+        clear_routed_turn()  # adapters may read many messages in one task
         content = getattr(message, 'content', '')
         if not isinstance(content, str):
             content = str(content)
@@ -534,6 +717,21 @@ class MessageHookMixin:
             else content
         )
         result: Dict[str, Any] = {"content": content, "drop": False}
+        # Chat adapters pass inbound messages through here, so the channel
+        # blocklist is applied once, before hooks, pairing and commands.
+        from ._channel_access import is_sender_blocked
+
+        author = getattr(message, 'sender', None)
+        if is_sender_blocked(
+            getattr(self, 'config', None), getattr(author, 'user_id', ''),
+            getattr(self, 'platform', ''), getattr(author, 'username', None),
+        ):
+            logger.debug("Message dropped: sender is on the channel blocklist")
+            result["drop"] = True
+            return result
+        if username := getattr(author, 'username', None):
+            # Sender -> username, so a config reload can judge runs by ``@name`` entries.
+            self.__dict__.setdefault('_usernames', {})[str(author.user_id)] = username
         runner = self._get_hook_runner()
         if runner is None:
             return result
@@ -585,6 +783,36 @@ class MessageHookMixin:
             logger.debug(f"MESSAGE_RECEIVED hook error (non-fatal): {e}")
         return result
 
+    def _record_sent(self, chat_id: Any, message_id: Any, text: str) -> None:
+        """Remember a message, for platforms whose replies carry only its id (Issue #7164)."""
+        if not message_id or not text:
+            return
+        messages = self.__dict__.setdefault("_sent_messages", {})
+        key = (str(chat_id), str(message_id))
+        messages.pop(key, None)
+        messages[key] = text
+        if len(messages) > _MAX_SENT_MESSAGES:
+            del messages[next(iter(messages))]
+
+    @staticmethod
+    def _with_quote(message: Any, text: str) -> str:
+        """``text`` with the message it replies to, if any, quoted above it."""
+        quoted = getattr(message, "quoted", None)
+        if quoted is None or not quoted.text.strip():
+            return text
+        from praisonaiagents.bots import BotMessage
+
+        return BotMessage(content=text or "", quoted=quoted).prompt_text
+
+    def _is_narrated_silence(self, content: str) -> bool:
+        if not getattr(self, "_allow_silence", False):
+            return False
+        try:
+            from praisonaiagents.bots.silence import is_hallucinated_silence
+        except ImportError:
+            return False  # Compatible with older standalone Core releases.
+        return is_hallucinated_silence(content)
+
     def fire_message_sending(
         self, channel_id: str, content: str, reply_to: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -599,16 +827,17 @@ class MessageHookMixin:
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None
             try:
-                from praisonaiagents.bots.silence import is_intentional_silence_response, SILENT_REPLY_TOKEN
-                # Check against custom token if configured, otherwise use default
+                from praisonaiagents.bots.silence import is_intentional_silence_response
+
                 if custom_token:
-                    # Exact match for custom token
-                    if content and content.strip() == custom_token:
-                        return {"content": "", "cancel": True, "silent": True}
+                    explicit_silence = content and content.strip() == custom_token
                 else:
-                    # Use default silence detection
-                    if is_intentional_silence_response(content):
-                        return {"content": "", "cancel": True, "silent": True}
+                    explicit_silence = is_intentional_silence_response(content)
+                if explicit_silence:
+                    return {"content": "", "cancel": True, "silent": True}
+
+                if self._checks_narration_on_send and self._is_narrated_silence(content):
+                    return {"content": "", "cancel": True, "silent": True}
             except ImportError:
                 # Fallback if core module not available
                 if custom_token and content and content.strip() == custom_token:

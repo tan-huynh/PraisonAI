@@ -1,13 +1,13 @@
 # Standalone bot + gateway (praisonai-bot first)
 #
-# pip install praisonaiagents "praisonai-bot[gateway,bot]"
+# pip install praisonai-bot
 # export OPENAI_API_KEY=...
 # praisonai-bot gateway start --host 127.0.0.1 --port 8765
 
 agent:
   name: assistant
   instructions: You are a helpful assistant.
-  llm: gpt-4o-mini
+  llm: gpt-6-luna
 
 gateway:
   host: 127.0.0.1

@@ -23,9 +23,7 @@ with st.sidebar:
     llm_model = st.selectbox(
         "Choose LLM Model",
         options=[
-            "gpt-4o-mini",
-            "gpt-4o-mini", 
-            "gpt-3.5-turbo",
+            "gpt-6-luna",
             "claude-3-5-sonnet-20241022",
             "claude-3-5-haiku-20241022"
         ],
@@ -73,9 +71,9 @@ def initialize_agent():
                 instructions="""You are a helpful Airbnb assistant. Help users find and book apartments. 
                 Use the available tools to search for accommodations, get property details, and provide helpful recommendations.
                 Always be polite and provide comprehensive information about properties.""",
-                llm=llm_model,
+                model=llm_model,
                 tools=mcp_tools,
-                verbose=debug_mode
+                output="verbose" if debug_mode else None
             )
             
             return agent, None
@@ -117,7 +115,7 @@ if st.session_state.init_error:
         2. **LLM Model Issues:**
            - Make sure you have API keys set as environment variables
            - Avoid provider/model formats (e.g., "ollama/llama3.2") in Streamlit
-           - Use standard model names (e.g., "gpt-4o-mini")
+           - Use standard model names (e.g., "gpt-6-luna")
         
         3. **Network/Timeout Issues:**
            - Check your internet connection

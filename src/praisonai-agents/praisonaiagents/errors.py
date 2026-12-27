@@ -82,7 +82,39 @@ class PraisonAIError(Exception):
     
     All PraisonAI errors inherit from this to ensure uniform error handling,
     context propagation, and observability hooks.
+
+    It also works as an extra base for an error class with its own
+    ``__init__`` (``class X(ValueError, PraisonAIError)``): the fields below
+    then read as defaults and ``str()`` is the plain message (G-25).
     """
+
+    agent_id = "unknown"
+    run_id = None
+    error_category = "unknown"
+    is_retryable = False
+    _structured = False  # set by __init__; picks the str() format
+    _mixin = False  # set per class by __init_subclass__
+
+    def __init_subclass__(cls, **kwargs):
+        # A class with another exception before PraisonAIError in its MRO
+        # (class X(ValueError, PraisonAIError)) is a mixin user: plain str(),
+        # and the built-in __init__ where it has none of its own (on 3.14+
+        # ValueError has none, so X() would otherwise reach this __init__).
+        super().__init_subclass__(**kwargs)
+        mro = cls.__mro__
+        cls._mixin = any(
+            issubclass(c, BaseException) and not issubclass(c, PraisonAIError)
+            for c in mro[1:mro.index(PraisonAIError)]
+        )
+        if cls._mixin and cls.__init__ is PraisonAIError.__init__:
+            cls.__init__ = BaseException.__init__
+
+    def __getattr__(self, name):
+        # Only reached when the attribute is missing, i.e. this __init__ never ran.
+        if name == "context":
+            self.context = {}
+            return self.context
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
     
     def __init__(
         self, 
@@ -116,8 +148,11 @@ class PraisonAIError(Exception):
             
         self.is_retryable = is_retryable
         self.context = context or {}
+        self._structured = not self._mixin
 
     def __str__(self) -> str:
+        if not self._structured:
+            return super().__str__()
         return f"[{self.error_category}] {self.message} (agent: {self.agent_id}, run: {self.run_id})"
 
 
@@ -432,8 +467,12 @@ class HandoffDepthError(HandoffError):
 class HandoffTimeoutError(HandoffError):
     """Handoff operation timed out."""
     
-    def __init__(self, message: str, timeout_seconds: Optional[float] = None, **kwargs):
+    def __init__(self, message: str, timeout_seconds: Optional[float] = None,
+                 target_started: bool = False, **kwargs):
         super().__init__(message, is_retryable=True, **kwargs)  # Timeouts may be retryable
+        # The target's turn had begun, so its tools may have run: the engine does not
+        # repeat such a call by itself. False: it was still waiting for its place.
+        self.target_started = target_started
         if timeout_seconds:
             self.context["timeout_seconds"] = timeout_seconds
         # Backward compatibility alias
@@ -452,6 +491,28 @@ class HandoffValidationError(HandoffError):
             self.context["validation_errors"] = validation_errors
             self.context["remediation"] = "Validate payload against declared schema; ensure required fields and types match"
         self.validation_errors = validation_errors
+
+
+def mark_hook_failure(error: BaseException) -> None:
+    """Record that a user's model hook raised ``error``, not the provider.
+
+    Sending the paid request again cannot help, whatever the error's type or text.
+    """
+    try:
+        error._praisonai_hook_failed = True
+    except (AttributeError, TypeError):  # a type that refuses new attributes
+        pass
+
+
+def is_hook_failure(error: Optional[BaseException]) -> bool:
+    """True if ``error``, or an error it replaced, was raised by a model hook."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "_praisonai_hook_failed", False):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return False
 
 
 # Export all error types for easy importing

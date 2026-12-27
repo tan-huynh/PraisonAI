@@ -5,6 +5,7 @@ Provides commands for starting messaging bots with full agent capabilities.
 Inspired by moltbot's comprehensive CLI options.
 """
 
+from types import SimpleNamespace
 from typing import List, Optional
 
 import typer
@@ -43,6 +44,7 @@ def _build_capabilities(
     tts_voice: str = "alloy",
     tts_model: Optional[str] = None,
     auto_tts: bool = False,
+    voice_mode: Optional[str] = None,
     stt: bool = False,
     stt_model: Optional[str] = None,
     stream: bool = False,
@@ -59,7 +61,16 @@ def _build_capabilities(
     across different bot platform commands.
     """
     from ..features.bots_cli import BotCapabilities
-    
+
+    if voice_mode is not None:
+        from praisonai_bot.bots._tts import _coerce_mode
+
+        mode = _coerce_mode(voice_mode, "")
+        if not mode:
+            raise typer.BadParameter(
+                f"'{voice_mode}' is not one of off, always, match_inbound", param_hint="--voice-mode")
+        voice_mode = mode
+
     return BotCapabilities(
         browser=browser,
         browser_profile=browser_profile,
@@ -82,6 +93,7 @@ def _build_capabilities(
         tts_voice=tts_voice,
         tts_model=tts_model,
         auto_tts=auto_tts,
+        voice_mode=voice_mode,
         stt=stt,
         stt_model=stt_model,
         stream=stream,
@@ -92,6 +104,12 @@ def _build_capabilities(
         session_id=session_id,
         user_id=user_id,
     )
+
+
+def _capabilities_from(options: dict):
+    """Build the capabilities from a command's ``locals()``, skipping its other names."""
+    names = _build_capabilities.__kwdefaults__
+    return _build_capabilities(**{k: v for k, v in options.items() if k in names})
 
 
 @app.command("start")
@@ -106,6 +124,7 @@ def bot_start(
     The config file contains platform, token, and agent settings all in one place.
     Resolution order when ``--config`` is not given:
     ``./bot.yaml`` (back-compat) → ``~/.praisonai/bot.yaml`` (canonical).
+    Use ``gateway start`` to run all channels in a multi-channel config.
 
     Examples:
         praisonai bot start                              # auto-detect
@@ -122,8 +141,51 @@ def bot_start(
     handler.start_from_config(resolved)
 
 
-@app.command("run")
+def _channel_field_kwargs(platform: str, args: List[str]) -> dict:
+    """Map ``--field-name value`` flags onto the channel's declared fields.
+
+    Gives ``bot run`` the CLI leg of a plugin channel's ``config_fields`` (the
+    same fields YAML and the onboarding wizard already accept). Only fields
+    the channel's ``ChannelDescriptor`` declares are accepted; anything else
+    fails loudly instead of being silently ignored.
+    """
+    if not args:
+        return {}
+    from praisonai_bot.bots._registry import get_platform_descriptor
+
+    descriptor = get_platform_descriptor(platform)
+    declared = [
+        name for spec in (getattr(descriptor, "config_fields", None) or [])
+        if (name := getattr(spec, "name", None))
+    ]
+    flags = {f"--{name.replace('_', '-')}": name for name in declared}
+    hint = ", ".join(sorted(flags)) or "none"
+
+    values: dict = {}
+    i = 0
+    while i < len(args):
+        flag, sep, value = args[i].partition("=")
+        if flag not in flags:
+            raise typer.BadParameter(
+                f"Unknown option '{flag}' for platform '{platform}'. "
+                f"Channel fields: {hint}"
+            )
+        if not sep:
+            if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                raise typer.BadParameter(f"Option '{flag}' requires a value")
+            i += 1
+            value = args[i]
+        values[flags[flag]] = value
+        i += 1
+    return values
+
+
+@app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
 def bot_run(
+    ctx: typer.Context,
     platform: str = typer.Option(..., "--platform", "-P", help="Registered channel platform to run"),
     token: Optional[str] = typer.Option(None, "--token", "-t", help="Channel token (falls back to the platform's own env var)"),
     port: Optional[int] = typer.Option(None, "--port", "-p", help="Inbound port for webhook-style channels"),
@@ -157,44 +219,34 @@ def bot_run(
     channel — previously reachable only through ``bot start`` YAML. This is
     their first-class verb.
 
+    Each field the channel declares in its ``config_fields`` is accepted as
+    ``--field-name value`` (e.g. ``bridge_url`` -> ``--bridge-url``).
+
     Examples:
         praisonai bot run --platform local
-        praisonai bot run --platform signal --agent agents.yaml
+        praisonai bot run --platform signal --account +15551234567 --agent agents.yaml
         praisonai bot run --platform webhook --port 8080
-        praisonai bot run --platform my-plugin-channel --token $MY_TOKEN
+        praisonai bot run --platform irc --server irc.libera.chat --nickserv-password $NICK_PW
     """
     from ..features.bots_cli import BotHandler
 
-    capabilities = _build_capabilities(
-        model=model,
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        group_policy=group_policy,
-        session_id=session_id,
-        user_id=user_id,
-        thinking=thinking,
-    )
+    channel_fields = _channel_field_kwargs(platform.lower().strip(), ctx.args)
+
+    capabilities = _capabilities_from(locals())
 
     extra = {} if port is None else {"webhook_port": port}
+    # Route the fields through the same ``channel.model_extra`` path a YAML
+    # channel uses, so a field named like a ``start_generic`` parameter (e.g.
+    # an IRC plugin's ``channel``) still reaches the adapter instead of
+    # colliding with it.
+    channel = SimpleNamespace(model_extra=channel_fields) if channel_fields else None
     handler = BotHandler()
     handler.start_generic(
         platform=platform,
         token=token,
         agent_file=agent,
         capabilities=capabilities,
+        channel=channel,
         **extra,
     )
 
@@ -224,10 +276,11 @@ def bot_telegram(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     stream: bool = typer.Option(False, "--stream", help="Enable progressive streaming responses (edit messages live)"),
     stream_edit_interval: int = typer.Option(700, "--stream-edit-interval", help="Minimum interval between message edits in milliseconds"),
     group_policy: str = typer.Option("mention_only", "--group-policy", help="Group behavior: respond_all, mention_only, command_only"),
@@ -243,38 +296,7 @@ def bot_telegram(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        model=model,
-        thinking=thinking,
-        tts=tts,
-        tts_voice=tts_voice,
-        tts_model=tts_model,
-        auto_tts=auto_tts,
-        stt=stt,
-        stt_model=stt_model,
-        stream=stream,
-        stream_edit_interval=stream_edit_interval,
-        group_policy=group_policy,
-        allow_silence=allow_silence,
-        silence_token=silence_token,
-        session_id=session_id,
-        user_id=user_id,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_telegram(token=token, agent_file=agent, capabilities=capabilities)
@@ -305,10 +327,11 @@ def bot_discord(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     group_policy: str = typer.Option("mention_only", "--group-policy", help="Group behavior: respond_all, mention_only, command_only"),
     allow_silence: bool = typer.Option(False, "--allow-silence", help="Allow agent to return NO_REPLY to stay silent"),
     silence_token: Optional[str] = typer.Option(None, "--silence-token", help="Custom silence token (default: NO_REPLY)"),
@@ -322,36 +345,7 @@ def bot_discord(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        model=model,
-        thinking=thinking,
-        tts=tts,
-        tts_voice=tts_voice,
-        tts_model=tts_model,
-        auto_tts=auto_tts,
-        stt=stt,
-        stt_model=stt_model,
-        group_policy=group_policy,
-        allow_silence=allow_silence,
-        silence_token=silence_token,
-        session_id=session_id,
-        user_id=user_id,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_discord(token=token, agent_file=agent, capabilities=capabilities)
@@ -383,10 +377,11 @@ def bot_slack(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
 ):
     """Start a Slack bot with full agent capabilities.
     
@@ -397,33 +392,7 @@ def bot_slack(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        model=model,
-        thinking=thinking,
-        tts=tts,
-        tts_voice=tts_voice,
-        tts_model=tts_model,
-        auto_tts=auto_tts,
-        stt=stt,
-        stt_model=stt_model,
-        session_id=session_id,
-        user_id=user_id,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_slack(token=token, app_token=app_token, agent_file=agent, capabilities=capabilities)
@@ -459,10 +428,11 @@ def bot_whatsapp(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     respond_to: Optional[List[str]] = typer.Option(None, "--respond-to", help="Phone numbers the bot responds to (besides self). Repeat or comma-separate."),
     respond_to_groups: Optional[List[str]] = typer.Option(None, "--respond-to-groups", help="Group JIDs the bot responds in. Repeat or comma-separate."),
     respond_to_all: bool = typer.Option(False, "--respond-to-all", help="Respond to ALL messages (default: self-only)"),
@@ -480,33 +450,7 @@ def bot_whatsapp(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        model=model,
-        thinking=thinking,
-        tts=tts,
-        tts_voice=tts_voice,
-        tts_model=tts_model,
-        auto_tts=auto_tts,
-        stt=stt,
-        stt_model=stt_model,
-        session_id=session_id,
-        user_id=user_id,
-    )
+    capabilities = _capabilities_from(locals())
     
     # Parse filtering values — support both repeated flags and comma-separated
     allowed_numbers = None
@@ -568,27 +512,7 @@ def bot_linear(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        model=model,
-        browser=browser,
-        browser_profile=browser_profile,
-        browser_headless=browser_headless,
-        tools=tools,
-        skills=skills,
-        skills_dir=skills_dir,
-        memory=memory,
-        memory_provider=memory_provider,
-        knowledge=knowledge,
-        knowledge_sources=knowledge_sources,
-        web_search=web_search,
-        web_provider=web_provider,
-        sandbox=sandbox,
-        exec_enabled=exec_enabled,
-        auto_approve=auto_approve,
-        session_id=session_id,
-        user_id=user_id,
-        thinking=thinking,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_linear(
@@ -622,14 +546,7 @@ def bot_email(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        tools=tools,
-        memory=memory,
-        knowledge=knowledge,
-        web_search=web_search,
-        auto_approve=auto_approve,
-        model=model,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_email(
@@ -664,14 +581,7 @@ def bot_agentmail(
     """
     from ..features.bots_cli import BotHandler
     
-    capabilities = _build_capabilities(
-        tools=tools,
-        memory=memory,
-        knowledge=knowledge,
-        web_search=web_search,
-        auto_approve=auto_approve,
-        model=model,
-    )
+    capabilities = _capabilities_from(locals())
     
     handler = BotHandler()
     handler.start_agentmail(
@@ -697,34 +607,9 @@ def bot_install_daemon(
         praisonai bot install-daemon
         praisonai bot install-daemon --config my-bot.yaml --no-start
     """
-    from praisonai_bot.daemon import install_daemon
-    from praisonai_bot._code_bridge import import_code_module
-    from ..output.console import get_output_controller
+    from .gateway import gateway_install
 
-    resolve_bot_config_path = import_code_module("praisonai_code.cli._paths").resolve_bot_config_path
-    
-    output = get_output_controller()
-    config = resolve_bot_config_path(config)
-    
-    try:
-        result = install_daemon(config_path=config)
-        if result.get("ok"):
-            output.print_success(result.get("message", "Service installed successfully"))
-            if start:
-                output.print_info("Starting the service...")
-                from praisonai_bot.daemon import get_daemon_status
-                status = get_daemon_status()
-                if status.get("running"):
-                    output.print_success("Service is now running")
-                else:
-                    output.print_warning("Service installed but not running. Check system logs.")
-        else:
-            error = result.get("error", "Installation failed")
-            output.print_error(f"Installation failed: {error}")
-            raise typer.Exit(1)
-    except Exception as e:
-        output.print_error(f"Installation error: {str(e)}")
-        raise typer.Exit(1)
+    gateway_install(config=config, start=start)
 
 
 # ── N4: Inbound DLQ subcommand group ─────────────────────────────────
@@ -805,18 +690,20 @@ def dlq_replay(
 
     Loads the bot YAML, instantiates the agent, and re-runs each entry
     through ``BotSessionManager.chat()``. Successful entries are removed;
-    failed entries are kept for the next attempt.
+    failed entries are kept for the next attempt, unless a tool had run.
     """
     import asyncio
-    import yaml
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
-    from praisonai_bot.cli.features.bots_cli import BotHandler
+    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._turn_outcome import may_repeat
+    from praisonai_bot.cli.features.bots_cli import _AGENT_FILE_KEYS, BotHandler, _fill_env
 
-    with open(config, "r") as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config) or {}
 
-    agent_config_dict = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else None
-    agent = BotHandler()._load_agent(config, agent_config_dict=agent_config_dict)
+    agent_config_dict = _fill_env(cfg["agent"]) if isinstance(cfg.get("agent"), dict) else None
+    # A bot file without an agent block runs the default assistant, as `bot start` does.
+    agent_file = None if "platform" in cfg and not any(k in cfg for k in ("agents", *_AGENT_FILE_KEYS)) else config
+    agent = BotHandler()._load_agent(agent_file, agent_config_dict=agent_config_dict)
     platform = cfg.get("platform", "")
 
     dlq = InboundDLQ(path=_resolve_dlq_path(path))
@@ -825,26 +712,43 @@ def dlq_replay(
         raise typer.Exit(0)
 
     mgr = BotSessionManager(platform=platform)
+    removed = []
 
     async def replayer(entry):
         try:
+            # Re-apply the toolset scope frozen at admission (Issue #7159);
+            # legacy entries without one keep the agent's full toolset.
+            raw = getattr(entry, "authority", "")
+            grant = None
+            if raw:
+                import json
+
+                from praisonai_bot.bots._ingress import _AdmittedTurn
+
+                grant = _AdmittedTurn.from_dict(json.loads(raw))
             await mgr.chat(
                 agent, entry.user_id, entry.prompt,
                 chat_id=entry.chat_id,
                 thread_id=entry.thread_id,
                 user_name=entry.user_name,
+                tool_policy=grant.tool_policy if grant else None,
             )
             return True
         except Exception as e:
             typer.echo(f"  entry {entry.id} failed: {e}")
-            return False
+            if may_repeat(e):
+                return False
+            typer.echo(f"  entry {entry.id} is removed: a tool had run, and another replay would run it again")
+            removed.append(entry.id)
+            return True
 
     succeeded, failed = asyncio.run(dlq.replay(replayer, limit=limit))
+    succeeded, failed = succeeded - len(removed), failed + len(removed)
     typer.echo(f"Replay done: succeeded={succeeded}, failed={failed}, "
                f"remaining={dlq.size()}")
     
     # Return non-zero exit code if any failures occurred and entries remain
-    if failed > 0 and dlq.size() > 0:
+    if removed or (failed > 0 and dlq.size() > 0):
         raise typer.Exit(1)
 
 
@@ -882,6 +786,7 @@ Start a bot on any platform with: praisonai bot <platform>
   [yellow]--tts[/yellow]                 Enable TTS tool
   [yellow]--stt[/yellow]                 Enable STT tool
   [yellow]--auto-tts[/yellow]            Auto-convert responses to speech
+  [yellow]--voice-mode MODE[/yellow]     Voice replies: off, always, match_inbound
 
 [bold]Zero-Code Mode (YAML config):[/bold]
   praisonai bot start --config bot.yaml
@@ -889,7 +794,7 @@ Start a bot on any platform with: praisonai bot <platform>
 [bold]Examples:[/bold]
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN
   praisonai bot slack --agent agents.yaml --browser --web
-  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-4o
+  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-6-luna
   praisonai bot whatsapp --token $WHATSAPP_ACCESS_TOKEN --phone-id $WHATSAPP_PHONE_NUMBER_ID
   praisonai bot whatsapp --mode web
   praisonai bot linear --token $LINEAR_OAUTH_TOKEN --signing-secret $LINEAR_WEBHOOK_SECRET

@@ -90,7 +90,7 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 - [ ] **API surface:** Prefer existing `Agent` options; reject knobs with no consumer or that duplicate behaviour
 - [ ] **Types:** Full TypeScript types; no `any` without justification
 - [ ] **Parity:** If the change mirrors Python, check §25 and update parity trackers when needed
-- [ ] **Tests:** `npm run build && npm test` pass; new behaviour has unit tests in `tests/`
+- [ ] **Tests:** `npm run build && npx tsc -p tsconfig.test.json && npm test` pass; new behaviour has unit tests in `tests/`
 - [ ] **Deps:** Optional deps only; lazy import heavy modules
 - [ ] **Backward compatible:** Public API breaks require deprecation path
 - [ ] **Mirror:** Do not merge direct fixes to praisonai-js — sync workflow publishes after monorepo merge
@@ -98,47 +98,49 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 **Commands for reviewers and CI**
 
 ```bash
-cd src/praisonai-ts && npm install && npm run build && npm test
+cd src/praisonai-ts && npm install && npm run build && npx tsc -p tsconfig.test.json && npm test
 ```
 
 ### 2.2 TypeScript SDK Source Structure
 
 ```
 src/
-├── agent/              # Core Agent implementations (20 files)
+├── agent/              # Agent implementations
 │   ├── simple.ts       # Main Agent class
 │   ├── audio.ts        # AudioAgent
 │   ├── video.ts        # VideoAgent
 │   ├── vision.ts       # VisionAgent
 │   ├── code.ts         # CodeAgent
 │   ├── research.ts     # DeepResearchAgent
+│   ├── context.ts      # ContextAgent
 │   ├── handoff.ts      # Agent handoff system
 │   └── router.ts       # RouterAgent
 │
-├── tools/              # Tool SDK (27 files)
+├── tools/              # Tool SDK
 │   ├── decorator.ts    # Tool function & FunctionTool class
-│   ├── registry.ts     # Tool registry with middleware
-│   ├── tools.ts        # Tools facade (40+ built-ins)
-│   └── builtins/       # Built-in tools (13 modules)
+│   ├── registry/       # Tool registry with middleware
+│   ├── tools.ts        # Tools facade (built-ins)
+│   └── builtins/       # Built-in tool modules
 │
-├── workflows/          # Workflow engine (4 files)
+├── workflows/          # Workflow engine
 │   ├── index.ts        # Workflow, Task, Pipeline
 │   ├── loop.ts         # Loop pattern
 │   └── repeat.ts       # Repeat pattern
 │
-├── memory/             # Memory systems (7 files)
+├── memory/             # Memory systems
 │   ├── memory.ts       # Base Memory class
 │   ├── auto-memory.ts  # AutoMemory with auto-detection
 │   ├── file-memory.ts  # FileMemory for persistence
 │   └── rules-manager.ts # Rules management
 │
-├── hooks/              # Hooks & middleware (4 files)
-│   ├── manager.ts      # HookManager
+├── hooks/              # Hooks & middleware
+│   ├── manager.ts      # HooksManager
 │   ├── callbacks.ts    # Callbacks system
 │   └── workflow-hooks.ts # Workflow-specific hooks
 │
-├── llm/                # LLM providers (18 files)
+├── llm/                # LLM providers
 │   ├── openai.ts       # OpenAI client
+│   ├── default-model.ts # Provider default models (same order as Python)
 │   ├── providers/      # Provider implementations
 │   │   ├── ai-sdk/     # Vercel AI SDK integration
 │   │   ├── anthropic.ts
@@ -146,50 +148,58 @@ src/
 │   │   └── openai.ts
 │   └── backend-resolver.ts # Automatic backend selection
 │
-├── knowledge/          # Knowledge & RAG (10 files)
+├── knowledge/          # Knowledge & RAG
 │   ├── knowledge.ts    # Knowledge base
 │   ├── rag.ts          # RAG implementation
 │   ├── graph-rag.ts    # Graph-based RAG
 │   └── query-engine.ts # Query processing
 │
-├── mcp/                # Model Context Protocol (5 files)
+├── mcp/                # Model Context Protocol
 │   ├── index.ts        # MCP client
 │   ├── server.ts       # MCP server
 │   ├── session.ts      # Session management
 │   └── transports.ts   # Transport layer (stdio, SSE, WebSocket)
 │
-├── observability/      # Observability adapters (21 files)
+├── observability/      # Observability adapters
 │   ├── adapters/       # External integrations
 │   │   └── external/   # Langfuse, LangSmith, Helicone, etc.
 │   └── types.ts        # Trace types
 │
-├── eval/               # Evaluation framework (4 files)
+├── eval/               # Evaluation framework
 │   ├── judge.ts        # LLM-based evaluation
 │   ├── base.ts         # Evaluator base
 │   └── results.ts      # Results handling
 │
-├── guardrails/         # Input/output guardrails (2 files)
-├── session/            # Session management (5 files)
-├── context/            # Context optimization (5 files)
-├── telemetry/          # Telemetry collection (3 files)
-├── integrations/       # External integrations (15 files)
+├── guardrails/         # Guardrails for answers and tool calls
+├── session/            # Session management
+├── context/            # Context optimization
+├── telemetry/          # Telemetry collection
+├── integrations/       # External integrations
 │   ├── computer-use.ts # Computer Use
 │   ├── postgres.ts     # PostgreSQL
 │   ├── slack.ts        # Slack
 │   └── voice/          # Voice integrations
 │
-├── ai/                 # AI SDK helpers (19 files)
+├── ai/                 # AI SDK helpers
 │   ├── generate-text.ts
 │   ├── generate-object.ts
 │   ├── generate-image.ts
 │   └── speech.ts
 │
-├── cli/                # CLI (78 files)
-│   ├── commands/       # 51 command modules
-│   └── features/       # 16 feature modules
+├── cli/                # CLI
+│   ├── spec/           # CLI spec: the list of commands and flags
+│   ├── commands/       # One module per command
+│   ├── features/       # Feature modules
+│   └── output/, runtime/, config/
 │
-└── index.ts            # Main exports (938 lines)
+├── (Python-parity modules) approval/, bots/, gateway/, runtime/, skills/,
+│   escalation/, goal/, planning/, plugins/, process/, rag/, db/, compute/,
+│   managed/, model-harness/, os/, frameworks/, trace/, task/, utils/, …
+│
+└── index.ts            # Main exports
 ```
+
+File counts are left out on purpose; they go stale. Count with `find src/<dir> -name '*.ts' | wc -l`.
 
 ---
 
@@ -204,9 +214,10 @@ import { Agent } from 'praisonai';
 
 interface SimpleAgentConfig {
   name?: string;           // Agent identifier
-  instructions: string;    // System prompt/instructions
-  llm?: string;            // Model: 'gpt-4o-mini', 'claude-3-opus', etc.
-  verbose?: boolean;       // Enable logging
+  instructions?: string;   // System prompt/instructions
+  llm?: string | object;   // 'gpt-6-luna', { model, temperature, ... } or a model object
+  verbose?: boolean;       // Print the answer (default: on a terminal only)
+  output?: string | object; // 'silent', 'verbose', 'status', 'trace', 'debug', 'editor', 'json', a file name
   stream?: boolean;        // Enable streaming
   tools?: any[];           // Tool functions or FunctionTool instances
   db?: DbAdapter;          // Database adapter for persistence
@@ -219,6 +230,8 @@ interface SimpleAgentConfig {
   backstory?: string;      // Agent backstory
 }
 ```
+
+An Agent remembers its conversation in `start()`, `chat()` and `stream()`. Code that serves several people needs one Agent for each conversation.
 
 ### 3.2 AgentTeam (Agents)
 
@@ -248,7 +261,7 @@ Task definition for workflows:
 import { Task, Agent } from 'praisonai';
 
 interface TaskConfig {
-  name: string;
+  name?: string;
   description: string;
   expected_output?: string;
   agent?: Agent;
@@ -300,13 +313,12 @@ function createTool(config: any): any;
 
 ### 4.2 AI SDK Integration
 
-PraisonAI TypeScript provides first-class support for Vercel AI SDK:
+OpenAI, Claude and Gemini have built-in clients. Every other provider goes through the Vercel AI SDK, an optional peer dependency:
 
 ```typescript
-// Automatic backend resolution
 const agent = new Agent({
   instructions: "Be helpful",
-  llm: "gpt-4o-mini"  // Resolves to AI SDK or native OpenAI
+  llm: "mistral/mistral-large-latest"  // needs: npm install ai @ai-sdk/mistral
 });
 
 // Get backend info
@@ -319,13 +331,16 @@ const source = agent.getBackendSource(); // 'ai-sdk' | 'native' | 'custom'
 ```typescript
 // ✅ CORRECT: Lazy import for optional dependencies
 async function useFirecrawl() {
-  const { Firecrawl } = await import('@mendable/firecrawl-js');
+  const { Firecrawl } = await optionalImport('@mendable/firecrawl-js',
+    () => import('@mendable/firecrawl-js'), { neededBy: 'Firecrawl' });
   return new Firecrawl();
 }
 
 // ❌ WRONG: Top-level import of optional dependency
 import { Firecrawl } from '@mendable/firecrawl-js';
 ```
+
+`optionalImport` (`src/utils/optional-import.ts`) gives the exact install command when the package is missing, and the build keeps a missing package from breaking a user's bundler. No `require()`: the build stops on one in the ES module output. A synchronous load on Node uses `nodeRequire()` (`src/utils/node-require.ts`).
 
 ### 4.4 Async/Await Pattern
 
@@ -408,18 +423,30 @@ const agent = new Agent({
 | Provider | Config Key | Models |
 |----------|------------|--------|
 | **OpenAI** | `openai/gpt-4o-mini` | gpt-4o, gpt-4o-mini, gpt-4-turbo |
-| **Anthropic** | `anthropic/claude-3-opus` | claude-3-opus, claude-3-sonnet, claude-3-haiku |
-| **Google** | `google/gemini-1.5-pro` | gemini-1.5-pro, gemini-1.5-flash |
+| **Anthropic** | `anthropic/claude-3-5-sonnet-latest` | Any Anthropic model id |
+| **Google** | `google/gemini-1.5-flash` | Any Gemini model id |
 | **AI SDK** | via peer dependency | All AI SDK providers |
+
+Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (same order as Python; the Groq and Cohere models are newer here because those providers retired the older ones), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
+
+OpenAI is asked over Chat Completions. GPT-6 Astra and GPT-6.1 and later take tools only through the Responses API, so on OpenAI's own server `createChat` loads `src/llm/openai-responses.ts` for them; `llm: { model, api: 'responses' }` asks for it with any model or server.
+
+A model can also be a static import, so that a bundle needs no lookup by name. `praisonai/anthropic`, `/google`, `/openai` and `/openai-compatible` (`src/<name>.ts`) must not import another provider, the registry or the AI SDK:
+
+```typescript
+import { anthropic } from "praisonai/anthropic";
+const agent = new Agent({ llm: anthropic("claude-sonnet-5-5") });
+```
 
 ### 6.2 Backend Resolution
 
 ```typescript
-// Automatic resolution (AI SDK preferred)
-const agent = new Agent({ llm: "gpt-4o-mini" });
+// OpenAI, Claude, Gemini and registerProvider() names: built-in client,
+// with or without the `ai` package installed. Other providers: AI SDK.
+const agent = new Agent({ llm: "anthropic/claude-sonnet-5-5" });
 
-// Force native provider
-const agent = new Agent({ llm: "openai/gpt-4o-mini" });
+// Use the AI SDK for every provider: PRAISONAI_BACKEND=ai-sdk
+// or, below the Agent, resolveBackend(model, { backend: 'ai-sdk' })
 
 // Check backend
 const backend = await agent.getBackend();
@@ -433,23 +460,18 @@ console.log(agent.getBackendSource()); // 'ai-sdk' | 'native'
 ### 7.1 Memory Types
 
 ```typescript
-import { Memory, FileMemory, AutoMemory } from 'praisonai';
+import { Agent, Memory, FileMemory, AutoMemory, createLLMSummarizer } from 'praisonai';
 
 // Basic memory
-const memory = new Memory({ sessionId: "user-123" });
+const memory = new Memory({ maxEntries: 500 });
 
-// File-based persistence
-const fileMemory = new FileMemory({
-  path: './data/memory.json',
-  sessionId: "user-123"
-});
+// Kept in a file, one JSON object per line
+const fileMemory = new FileMemory({ filePath: './memory.jsonl' });
 
-// Auto-detecting memory (short-term + long-term)
-const autoMemory = new AutoMemory({
-  enableShortTerm: true,
-  enableLongTerm: true,
-  provider: 'file'  // or 'sqlite', 'chroma'
-});
+// Stores what its policies select; with a summarizer it also shortens long
+// messages, and the older half of its entries once there are 50
+const writer = new Agent({ instructions: 'You summarise conversations.' });
+const autoMemory = new AutoMemory({ summaryThreshold: 50, summarizer: createLLMSummarizer(writer) });
 ```
 
 ### 7.2 Memory with Agent
@@ -469,92 +491,71 @@ const agent = new Agent({
 
 ## 8. Hooks & Callbacks
 
-### 8.1 Agent Callbacks
+### 8.1 Agent Hooks
 
 ```typescript
-import { Agent, AgentCallbacks } from 'praisonai';
-
-const callbacks: AgentCallbacks = {
-  onStart: (agent, input) => console.log('Starting:', input),
-  onEnd: (agent, output) => console.log('Result:', output),
-  onToolCall: (agent, tool, args) => console.log('Calling:', tool),
-  onError: (agent, error) => console.error('Error:', error)
-};
+import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: "Be helpful",
-  callbacks
+  instructions: 'Be helpful',
+  hooks: {
+    agent_start: () => console.log('Starting'),
+    pre_tool_call: (context) => { console.log('Calling a tool'); return context; } // null blocks the call
+  }
 });
 ```
 
 ### 8.2 Workflow Hooks
 
 ```typescript
-import { WorkflowHooks, createLoggingWorkflowHooks } from 'praisonai';
+import { createWorkflowHooks } from 'praisonai';
 
-const hooks: WorkflowHooks = {
-  onStepStart: (step, context) => { /* ... */ },
-  onStepEnd: (step, result, context) => { /* ... */ },
-  onWorkflowStart: (workflow, context) => { /* ... */ },
-  onWorkflowEnd: (workflow, results, context) => { /* ... */ }
-};
+const hooks = createWorkflowHooks({
+  onStepStart: (step) => console.log('Step', step),
+  onWorkflowComplete: (workflow) => console.log('Done', workflow)
+});
 ```
 
 ---
 
 ## 9. Workflows
 
-### 9.1 Task-Based Workflows
+### 9.1 Steps
+
+`AgentFlow` is the class; `Workflow` is an alias. A step can be a function, an Agent, `parallel()`, `route()`, `loop()` or `repeatPattern()`.
 
 ```typescript
-import { Task, Workflow, createContext } from 'praisonai';
+import { Agent, AgentFlow } from 'praisonai';
 
-const researchTask = new Task({
-  name: 'research',
-  async execute(input, context) {
-    return await performResearch(input);
-  }
-});
+const writer = new Agent({ instructions: 'You write short articles.' });
 
-const summaryTask = new Task({
-  name: 'summarize',
-  async execute(input, context) {
-    const research = context.get('research');
-    return summarize(research);
-  }
-});
+const flow = new AgentFlow('article')
+  .step('facts', async (topic) => `Three facts about ${topic}`)
+  .step('write', async (facts) => writer.chat(`Write an article from: ${facts}`));
 
-const workflow = new Workflow([researchTask, summaryTask]);
-const results = await workflow.run(createContext('workflow-1'));
+const { output } = await flow.run('tea');
 ```
 
 ### 9.2 Loop Pattern
 
 ```typescript
-import { Loop, loop } from 'praisonai';
+import { Agent, loop } from 'praisonai';
 
-const iterativeLoop = new Loop({
-  maxIterations: 5,
-  async condition(context) {
-    return context.iteration < 5;
-  },
-  async body(context) {
-    return await processIteration(context);
-  }
-});
+const greeter = new Agent({ instructions: 'You greet people.' });
+const { results } = await loop(greeter, { over: 'people', parallel: true }).run({ people: ['Ada', 'Bob'] });
 ```
 
 ### 9.3 Repeat Pattern
 
 ```typescript
-import { Repeat, repeat } from 'praisonai';
+import { Agent, repeatPattern } from 'praisonai';
 
-const repeater = new Repeat({
-  times: 3,
-  async action(context) {
-    return await performAction(context);
-  }
+const editor = new Agent({ instructions: 'You improve the text. Say DONE when it is good.' });
+const polish = repeatPattern(editor, {
+  until: ({ lastResult }) => String(lastResult).includes('DONE'),
+  maxIterations: 3
 });
+const result = await polish.run('Teh text to improve');
 ```
 
 ---
@@ -564,14 +565,15 @@ const repeater = new Repeat({
 ### 10.1 MCP Client
 
 ```typescript
-import { MCPClient, createMCPClient } from 'praisonai';
+import { createMCPClient } from 'praisonai';
 
-const client = await createMCPClient({
+const client = createMCPClient({
   transport: 'stdio',
   command: 'npx',
   args: ['-y', '@modelcontextprotocol/server-filesystem', '/path']
 });
 
+await client.connect();
 const tools = await client.listTools();
 const result = await client.callTool('read_file', { path: '/file.txt' });
 ```
@@ -579,7 +581,7 @@ const result = await client.callTool('read_file', { path: '/file.txt' });
 ### 10.2 MCP Server
 
 ```typescript
-import { MCPServer, createMCPServer } from 'praisonai';
+import { createMCPServer } from 'praisonai';
 
 const server = createMCPServer({
   name: 'my-server',
@@ -587,7 +589,7 @@ const server = createMCPServer({
   tools: [myTool1, myTool2]
 });
 
-await server.start({ transport: 'stdio' });
+await server.start({ stdio: true });
 ```
 
 ---
@@ -597,18 +599,10 @@ await server.start({ transport: 'stdio' });
 ### 11.1 External Adapters
 
 ```typescript
-import { createLangfuseAdapter, createLangSmithAdapter } from 'praisonai';
+import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
 
-// Langfuse
-const langfuseAdapter = createLangfuseAdapter({
-  publicKey: process.env.LANGFUSE_PUBLIC_KEY,
-  secretKey: process.env.LANGFUSE_SECRET_KEY
-});
-
-// LangSmith
-const langsmithAdapter = createLangSmithAdapter({
-  apiKey: process.env.LANGSMITH_API_KEY
-});
+// Reads LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY
+setObservabilityAdapter(await createObservabilityAdapter('langfuse'));
 ```
 
 ### 11.2 Supported Platforms
@@ -623,22 +617,22 @@ const langsmithAdapter = createLangSmithAdapter({
 
 ## 12. Guardrails
 
-```typescript
-import { createGuardrail, GuardrailAction } from 'praisonai';
+A guardrail checks the answer of an Agent before you get it. It may be a function, a rule in words that a model judges, or a `guardrail()`.
 
-const contentGuardrail = createGuardrail({
-  name: 'content-filter',
-  async check(input) {
-    if (containsHarmfulContent(input)) {
-      return { action: GuardrailAction.BLOCK, reason: 'Harmful content' };
-    }
-    return { action: GuardrailAction.ALLOW };
-  }
+```typescript
+import { Agent, guardrail } from 'praisonai';
+
+const noPrices = guardrail({
+  name: 'no-prices',
+  check: (answer) => /[$€£]\d/.test(answer)
+    ? { status: 'failed', message: 'Do not name a price.' }
+    : { status: 'passed' }
 });
 
 const agent = new Agent({
-  instructions: "Be helpful",
-  guardrails: [contentGuardrail]
+  instructions: 'Be helpful',
+  guardrails: [noPrices, 'The answer is polite'],
+  maxGuardrailRetries: 2
 });
 ```
 
@@ -662,18 +656,15 @@ const agent = new Agent({
 ### 13.2 Example: AudioAgent
 
 ```typescript
-import { AudioAgent, createAudioAgent } from 'praisonai';
+import { createAudioAgent } from 'praisonai';
 
-const audioAgent = createAudioAgent({
-  voiceModel: 'alloy',
-  transcriptionModel: 'whisper-1'
-});
+const audioAgent = createAudioAgent({ provider: 'openai', voice: 'alloy' });
 
 // Text to speech
-const audio = await audioAgent.speak("Hello, world!");
+const { audio } = await audioAgent.speak("Hello, world!");
 
 // Speech to text
-const text = await audioAgent.transcribe(audioBuffer);
+const { text } = await audioAgent.transcribe('./question.mp3');
 ```
 
 ---
@@ -686,26 +677,29 @@ const text = await audioAgent.transcribe(audioBuffer);
 # Install globally
 npm install -g praisonai
 
-# Run agent
-praisonai-ts agent run --prompt "Hello"
+# Chat with an agent
+praisonai-ts chat "Hello"
 
 # Multi-agent
-praisonai-ts agents run --config agents.yaml
+praisonai-ts agents run "Research and summarise AI news"
 
-# Start server
-praisonai-ts serve --port 8000
+# List every command
+praisonai-ts help
 ```
 
 ### 14.2 Command Categories
 
 | Category | Commands |
 |----------|----------|
-| **Agent** | `agent run`, `agent chat` |
-| **Multi-Agent** | `agents run`, `agents config` |
-| **Tools** | `tools list`, `tools install` |
-| **Memory** | `memory list`, `memory clear` |
-| **MCP** | `mcp connect`, `mcp list` |
-| **Server** | `serve`, `gateway` |
+| **Agent** | `chat`, `run`, `agent`, `auto`, `research`, `interactive` |
+| **Multi-Agent** | `agents run`, `workflow`, `flow`, `handoff`, `router` |
+| **Tools** | `tools list`, `tools info`, `skills list`, `skills discover` |
+| **Memory** | `memory list`, `memory add`, `memory search`, `memory clear`, `session`, `knowledge` |
+| **MCP** | `mcp list`, `mcp add`, `mcp remove`, `mcp start`, `mcp stop` |
+| **Quality** | `eval accuracy`, `eval performance`, `eval reliability`, `guardrail check`, `benchmark` |
+| **Models** | `providers`, `llm providers`, `llm test`, `llm validate`, `embed`, `image` |
+
+The source of truth is `src/cli/spec/cli-spec.ts` (`COMMANDS`). There is no `serve` command in the TypeScript CLI. `gateway start` and `gateway doctor` read Python's `gateway.yaml` through `src/gateway/config.ts`.
 
 ---
 
@@ -717,12 +711,21 @@ praisonai-ts serve --port 8000
 tests/
 ├── unit/              # Unit tests
 ├── integration/       # Integration tests
-└── development/       # Development test scripts
+├── cli/               # CLI tests
+├── tools/             # Tool tests
+├── live/              # Real provider calls (opt-in)
+├── runtimes/          # Run against the packed tarball, with its size limits
+├── development/       # Development test scripts
+├── fixtures/, helpers/, __mocks__/
+└── jest.setup.ts
 ```
 
 ### 15.2 Run Tests
 
 ```bash
+# Types of src/ and tests/ (jest compiles without checking them)
+npx tsc -p tsconfig.test.json
+
 # All tests
 npm test
 
@@ -731,7 +734,12 @@ npm test -- --coverage
 
 # Specific test file
 npm test -- tests/unit/agent.test.ts
+
+# What a user installs: pack, install, run, and compare its size with tests/runtimes/limits.json
+node scripts/check-package.mjs
 ```
+
+Script a model offline with `praisonai/testing` (`src/testing.ts`), in our own tests too.
 
 ---
 
@@ -742,38 +750,28 @@ npm test -- tests/unit/agent.test.ts
 ```json
 {
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
-    "axios": "^1.7.9",
-    "dotenv": "^16.4.7",
-    "openai": "^4.81.0"
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "fast-xml-parser": "^5.12.2",
+    "openai": "^6.49.0"
   }
 }
 ```
 
-### 16.2 Peer Dependencies (Optional)
+### 16.2 Optional Peer Dependencies
 
-```json
-{
-  "peerDependencies": {
-    "@ai-sdk/anthropic": ">=1.0.0",
-    "@ai-sdk/google": ">=1.0.0",
-    "@ai-sdk/openai": ">=1.0.0",
-    "ai": ">=4.0.0"
-  }
-}
-```
+Every other package the SDK can use is an optional peer: named in `peerDependencies` and in `peerDependenciesMeta` with `"optional": true`. npm installs none of them. Whoever uses the feature installs the package, and a missing one gives the exact install command.
 
-### 16.3 Optional Dependencies
+- Vendor SDKs whose API the code depends on list the majors that were tried, such as `"ai": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0"`.
+- General packages an app may already have at any version (`chalk`, `express`, `pg`, `better-sqlite3`) use `*`: npm refuses to install the SDK when a range does not match the app's own version.
+- A new literal `import('x')` of a package that is not a dependency needs an entry here. `tests/unit/packaging/manifest.test.ts` checks it. Without the entry, Vite cannot build an app that lacks the package.
 
-```json
-{
-  "optionalDependencies": {
-    "@mendable/firecrawl-js": ">=1.0.0",
-    "better-sqlite3": "^12.6.2",
-    "bedrock-agentcore": ">=0.1.0"
-  }
-}
-```
+Nothing goes in `optionalDependencies`: npm installs those for everyone.
+
+### 16.3 Bundle Size
+
+`"sideEffects": false` lets a bundler drop what an app does not use, so a module must not register anything when it is imported. `praisonai/core` is the small entry (Agent, AgentTeam, Task, tools, handoffs). The Node modules it can reach are listed under `browser` in `package.json`, and `npm run check:webview` fails on any other.
+
+`package.json` is the source of truth; update this section when it changes. Node `>=18`.
 
 ---
 
@@ -789,19 +787,19 @@ import { Agent, AgentTeam, Task, tool, tools } from 'praisonai';
 import { Memory, FileMemory, AutoMemory, db } from 'praisonai';
 
 // Hooks
-import { HookManager, AgentCallbacks, WorkflowHooks } from 'praisonai';
+import { HooksManager, createWorkflowHooks } from 'praisonai';
 
 // MCP
 import { MCPClient, MCPServer, createMCPClient } from 'praisonai';
 
 // Observability
-import { createLangfuseAdapter, createLangSmithAdapter } from 'praisonai';
+import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
 
 // Specialized agents
 import { AudioAgent, VideoAgent, VisionAgent, CodeAgent } from 'praisonai';
 
 // Workflows
-import { Workflow, Loop, Repeat, createContext } from 'praisonai';
+import { AgentFlow, parallel, route, loop, repeatPattern } from 'praisonai';
 
 // RAG
 import { RAG, createRAG, Knowledge } from 'praisonai';
@@ -864,14 +862,14 @@ Every feature implemented must have a corresponding CLI representation:
 // Pattern: If you add an API, add a CLI command
 // Feature: Agent memory
 // API: await agent.clearMemory()
-// CLI: praisonai-ts memory clear --session <id>
+// CLI: praisonai-ts memory clear --user-id <name>
 ```
 
 | Feature | API | CLI Equivalent |
 |---------|-----|----------------|
-| Chat | `agent.chat(prompt)` | `praisonai-ts agent chat` |
+| Chat | `agent.chat(prompt)` | `praisonai-ts chat` |
 | Multi-agent | `team.start(task)` | `praisonai-ts agents run` |
-| Server | `createServer()` | `praisonai-ts serve` |
+| Memory | `memory.search(query)` | `praisonai-ts memory search` |
 
 ---
 
@@ -880,8 +878,10 @@ Every feature implemented must have a corresponding CLI representation:
 For every feature/change, verify:
 
 - [ ] **Tests pass**: `npm test`
-- [ ] **TypeScript compiles**: `npm run build`
+- [ ] **TypeScript compiles**: `npm run build`, and with the tests `npx tsc -p tsconfig.test.json`
 - [ ] **Lint clean**: `npm run lint`
+- [ ] **Package shape**: `npm run verify:dist` after a build; `npm run check:examples` when examples change; `npm run check:docs -- README.md ../../../PraisonAIDocs/docs/js` when a public name or option changes
+- [ ] **Parity gates pass** (§25): exports, signatures, behaviour
 - [ ] **No heavy imports at top-level**: Check lazy loading
 - [ ] **Async-safe**: Proper Promise handling
 - [ ] **Multi-agent safe**: No shared mutable state
@@ -993,8 +993,25 @@ This TypeScript SDK maintains feature parity with the Python SDK:
 | `Task` | `Task` | Same API |
 | `@tool` | `tool()` | Function vs decorator |
 | `Memory` | `Memory`, `FileMemory` | Same concepts |
-| `Hooks` | `HookManager` | Same events |
+| `Hooks` | `HooksManager` | Same events |
 | `Knowledge` | `Knowledge`, `RAG` | Same features |
+
+### 25.1 Parity gates (CI: `.github/workflows/parity-gate.yml`)
+
+Three generated reports, each stricter than the last. Do not edit them by hand.
+
+| Report | Question it answers | Check locally (from the repo root) |
+|--------|---------------------|-------------------------------------|
+| `PARITY.md`, `FEATURE_PARITY_TRACKER.json` | Is the name exported? | `python3 src/praisonai/scripts/generate_parity_tracker.py --check` |
+| `SIGNATURE_PARITY.md`, `signature-parity.json` | Does each Python parameter exist, with the same required-ness and default? | `PYTHONPATH=src/praisonai python3 -m praisonai._dev.parity.signatures --check` |
+| `BEHAVIOUR_PARITY.md`, `behaviour-parity.json` | Is an accepted option acted on? The count may only go down. | `PYTHONPATH=src/praisonai python3 -m praisonai._dev.parity.behaviour --check` |
+
+Rules:
+
+- Use the same name as Python (camelCase of the snake_case name). Add an alias only when Python has one.
+- Do not accept an option and ignore it. If it cannot be honoured yet, record it in the `UNHONOURED_OPTIONS` ledger so the behaviour gate counts it.
+- A default that differs from Python is a bug unless it has a waiver, with a reason and owner, in `src/praisonai/praisonai/_dev/parity/signatures/waivers.yaml`. (`rules.yaml` in the same folder only defines normalisation and equivalent representations.)
+- Regenerate the reports in the same PR as the change. The names generator writes when run without flags (`python3 src/praisonai/scripts/generate_parity_tracker.py`); the signature and behaviour modules take `--write` instead of `--check`.
 
 ---
 

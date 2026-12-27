@@ -2,6 +2,7 @@
 
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,6 +77,41 @@ def test_delegate_task_no_stub_message(monkeypatch):
     assert "no sub-agent runtime is wired up" not in raw
 
 
+def test_delegate_task_keeps_parent_session_in_timeout_worker(monkeypatch):
+    from praisonaiagents.agent import agent
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.hooks.registry import HookRegistry, get_default_registry, set_default_registry
+    from praisonaiagents.hooks.types import HookEvent, HookResult
+
+    seen = []
+
+    class Child:
+        def __init__(self, **kwargs):
+            pass
+
+        def chat(self, prompt):
+            return "done"
+
+    monkeypatch.setattr(agent, "Agent", Child)
+    registry = HookRegistry()
+    registry.register_function(
+        event=HookEvent.SUBAGENT_STOP,
+        func=lambda data: (seen.append(data), HookResult.allow())[1],
+    )
+    previous_registry = get_default_registry()
+    set_default_registry(registry)
+    parent = SimpleNamespace(session_id=lambda: "parent-session")
+    token = _active_turn_cancel.set((parent, None))
+    try:
+        result = json.loads(delegate_task("Check report"))
+    finally:
+        _active_turn_cancel.reset(token)
+        set_default_registry(previous_registry)
+
+    assert result["success"]
+    assert [event.session_id for event in seen] == ["parent-session"]
+
+
 def test_delegate_task_timeout(monkeypatch):
     import time
 
@@ -101,15 +137,19 @@ def test_delegate_task_timeout_exceeded(monkeypatch):
 
     def factory(*, agent_factory=None, **kwargs):
         def spawn(task, agent_name=None, **kw):
-            time.sleep(2)
+            time.sleep(4)
             return {"success": True, "output": "too late", "agent_name": agent_name}
         return {"function": spawn}
 
     monkeypatch.setattr(delegation_tools, "create_subagent_tool", factory)
+    start = time.monotonic()
     raw = DelegationTools().delegate_task("Slow task", agent_type="research", timeout=1)
+    elapsed = time.monotonic() - start
     data = json.loads(raw)
     assert data["success"] is False
     assert "timed out" in data["error"]
+    # The caller must not wait for the abandoned worker to finish.
+    assert elapsed < 3
 
 
 def test_delegate_task_requires_approval_registered():

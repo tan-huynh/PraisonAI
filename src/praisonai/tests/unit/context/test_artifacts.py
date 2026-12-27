@@ -175,6 +175,34 @@ class TestFileSystemArtifactStore:
         assert "Line 95" in tail
         assert "Line 99" in tail
     
+    @pytest.mark.parametrize("lines", [1, 2])
+    @pytest.mark.parametrize("content, expected_lines", [
+        ("first\nlast\n", ["first", "last"]),
+        ("first\nlast", ["first", "last"]),
+        ("first\n\nlast\n", ["first", "", "last"]),
+        ("first\nlast\n\n", ["first", "last", ""]),
+        ("\n", [""]),
+        ("first\n" + "x" * 9000 + "\nlast\n", ["first", "x" * 9000, "last"]),
+        ("first\n\n" + "x" * 8191 + "\n", ["first", "", "x" * 8191]),
+    ], ids=["terminated", "unterminated", "middle-blank", "final-blank",
+            "blank-only", "multiple-chunks", "chunk-boundary-blank"])
+    def test_tail_line_content(self, tmp_path, monkeypatch, content, expected_lines, lines):
+        """Test tail line content and agreement with head across chunk boundaries."""
+        from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        store = FileSystemArtifactStore(base_dir=str(tmp_path / "runs"))
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        ref = store.store(content, metadata)
+
+        assert store.tail(ref, lines=lines) == "\n".join(expected_lines[-lines:])
+        assert store.head(ref, lines=lines) == "\n".join(expected_lines[:lines])
+        assert store.tail(ref, lines=len(expected_lines)) == store.head(
+            ref, lines=len(expected_lines)
+        )
+
     def test_head(self, temp_store):
         """Test head operation."""
         from praisonaiagents.context.artifacts import ArtifactMetadata
@@ -261,6 +289,71 @@ class TestFileSystemArtifactStore:
         assert "sk-1234567890abcdef" not in loaded
         assert "secret123" not in loaded
         assert "[REDACTED]" in loaded
+
+    @pytest.mark.parametrize("token", ["gho_" + "a1B2" * 9, "xoxb-" + "1234567890-" + "x" * 10])
+    @pytest.mark.parametrize("wrap", [
+        lambda t: f"found {t} here", lambda t: {t: 1}, lambda t: f"found {t}".encode(),
+    ])
+    def test_summary_is_redacted(self, temp_store, token, wrap):
+        """The summary is built from the redacted content."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        ref = temp_store.store(wrap(token), ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert token not in ref.summary
+        assert "[REDACTED]" in ref.summary
+
+    def test_structured_content_is_loadable_after_redaction(self, temp_store):
+        """Redaction masks values and keeps the JSON structure."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        content = {"password": "x" * 3, "id": 1, "rows": [{"token": "x"}]}
+        ref = temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert temp_store.load(ref) == {
+            "password": "[REDACTED]", "id": 1, "rows": [{"token": "[REDACTED]"}]}
+
+    def test_text_held_as_bytes_is_redacted(self, temp_store):
+        """Text in bytes is masked in the file; binary data is stored as it is."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        token = "gho_" + "a1B2" * 9
+        for data, expected in (
+            (f"found {token}".encode(), b"found [REDACTED]"), (b"plain", b"plain"),
+            (b"\xff" + token.encode(), b"\xff" + token.encode()),
+        ):
+            assert temp_store.load(temp_store.store(data, metadata)) == expected
+
+    def test_deeply_nested_content_is_stored_redacted(self, temp_store):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        content = {"password": "x" * 3}
+        for _ in range(900):
+            content = [content]
+        loaded = temp_store.load(temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1")))
+        for _ in range(900):
+            loaded = loaded[0]
+        assert loaded == {"password": "[REDACTED]"}
+
+    @pytest.mark.parametrize("content,stored", [
+        (b"found gho_" + b"a1B2" * 9 + b" here", b"found [REDACTED] here"),
+        (f"caf\u00e9 password={'x1' * 4}\r\n".encode(), "caf\u00e9 password=[REDACTED]\r\n".encode()),
+        (b"\x89PNG\xff password=" + b"x1" * 4, b"\x89PNG\xff password=" + b"x1" * 4),
+    ])
+    def test_text_in_bytes_is_redacted_and_binary_is_kept(self, temp_store, content, stored):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        ref = temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert temp_store.load(ref) == stored
+
+    def test_configured_patterns_are_used(self, tmp_path):
+        from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        config = QueueConfig(secret_patterns=[r"ACCT-\d+", "("])  # the invalid one is skipped
+        store = FileSystemArtifactStore(str(tmp_path), config)
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        for content, stored in (("for ACCT-12 x", "for [REDACTED] x"), (b"ACCT-12 x", b"[REDACTED] x")):
+            assert store.load(store.store(content, metadata)) == stored
 
 
 class TestOutputQueue:

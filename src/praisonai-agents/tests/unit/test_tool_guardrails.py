@@ -106,6 +106,8 @@ def send_sms(to: str, body: str) -> str:
 
 
 def _agent(*tools, **kwargs):
+    # send_email is approval-gated by default; these tests are about guardrails.
+    kwargs.setdefault("approval", True)
     return Agent(name="Ops", instructions="test", llm="gpt-4o-mini",
                  tools=list(tools), **kwargs)
 
@@ -275,6 +277,13 @@ def _run_stubbed_turn(agent, tool_name, arguments):
     completions = _StubCompletions(tool_name, arguments)
     client._sync_client = type(
         "StubOpenAI", (), {"chat": type("Chat", (), {"completions": completions})()})()
+
+    class _AsyncCompletions:  # the sync entry point runs the async loop (G-16)
+        async def create(self, **kwargs):
+            return completions.create(**kwargs)
+
+    client._async_client = type(
+        "StubAsyncOpenAI", (), {"chat": type("Chat", (), {"completions": _AsyncCompletions()})()})()
 
     client.chat_completion_with_tools(
         messages=[{"role": "user", "content": "go"}],

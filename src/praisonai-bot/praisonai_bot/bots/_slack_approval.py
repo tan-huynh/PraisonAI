@@ -19,6 +19,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import time
@@ -29,8 +30,11 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    enforce_deny_only,
+    format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
@@ -89,11 +93,7 @@ class SlackApproval(DurableApprovalMixin):
         self._channel = channel or os.environ.get("SLACK_CHANNEL", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("SLACK_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "SLACK_APPROVERS")
         self._init_store(store)
 
     def __repr__(self) -> str:
@@ -173,6 +173,7 @@ class SlackApproval(DurableApprovalMixin):
             # 1. Post approval message
             blocks = self._build_blocks(request)
             fallback = self._build_fallback_text(request)
+            _, deny_only = self._format_arguments(request)
 
             try:
                 post_data = await self._slack_api("chat.postMessage", {
@@ -196,6 +197,7 @@ class SlackApproval(DurableApprovalMixin):
                 decision = await self._poll_for_response(
                     msg_channel, msg_ts, request=request, session=session,
                 )
+                decision = enforce_deny_only(decision, deny_only)
 
                 # 3. Update original message with result
                 await self._update_message(
@@ -220,6 +222,10 @@ class SlackApproval(DurableApprovalMixin):
 
     # ── Block Kit Builder ───────────────────────────────────────────────
 
+    def _format_arguments(self, request) -> tuple[str, bool]:
+        # A section takes 3000 characters. Slack parses &, < and > even in a code block.
+        return format_arguments(request, 2900, lambda s: html.escape(s, quote=False))
+
     def _build_blocks(self, request) -> List[Dict[str, Any]]:
         """Build Slack Block Kit blocks for the approval message."""
         risk_emoji = {
@@ -231,14 +237,11 @@ class SlackApproval(DurableApprovalMixin):
         emoji = risk_emoji.get(request.risk_level, "⚪")
         risk_upper = request.risk_level.upper()
 
-        # Format arguments
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"  `{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "  _(none)_"
+        args_text, deny_only = self._format_arguments(request)
+        hint = "Reply *no* to deny. " if deny_only else (
+            "Reply *yes* to approve or *no* to deny. "
+            "You can also reply with modifications (e.g. _yes, but use ~/Downloads_) "
+        )
 
         agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
 
@@ -253,6 +256,7 @@ class SlackApproval(DurableApprovalMixin):
             {
                 "type": "section",
                 "text": {"type": "mrkdwn", "text": header_text},
+                "expand": True,  # don't hide the end behind "See more"
             },
             {"type": "divider"},
             {
@@ -261,9 +265,7 @@ class SlackApproval(DurableApprovalMixin):
                     {
                         "type": "mrkdwn",
                         "text": (
-                            f"Reply *yes* to approve or *no* to deny. "
-                            f"You can also reply with modifications "
-                            f"(e.g. _yes, but use ~/Downloads_) "
+                            f"{hint}"
                             f"(timeout: {int(self._timeout) if self._timeout is not None else '∞'}s)"
                         ),
                     }
@@ -274,10 +276,11 @@ class SlackApproval(DurableApprovalMixin):
 
     def _build_fallback_text(self, request) -> str:
         """Build plain-text fallback for notifications."""
+        _, deny_only = self._format_arguments(request)
         return (
             f"🔒 Tool Approval Required: `{request.tool_name}` "
             f"(risk: {request.risk_level}). "
-            f"Reply yes to approve or no to deny."
+            f"Reply {'no' if deny_only else 'yes to approve or no'} to deny."
         )
 
     # ── Polling ─────────────────────────────────────────────────────────
@@ -293,7 +296,8 @@ class SlackApproval(DurableApprovalMixin):
 
         Uses ``conversations.replies`` when available so concurrent approval
         requests on the same channel don't cross-talk.  Falls back to
-        ``conversations.history`` if replies returns an error (e.g. DMs).
+        ``conversations.history`` if replies returns an error (e.g. DMs); in a
+        non-DM channel that fallback accepts only replies in the approval thread.
 
         When a reply is not a simple yes/no keyword, the text is sent to an
         LLM to classify intent and extract any modified arguments (e.g.
@@ -314,13 +318,17 @@ class SlackApproval(DurableApprovalMixin):
                     "limit": 20,
                 }, session=session)
 
-                # Fallback to history if replies fails (some DM contexts)
+                # Fallback to history if replies fails (some DM contexts).
+                # Only a DM (``D…``) is private to the approver; in a shared
+                # channel only messages in the approval's thread may count.
+                thread_only = False
                 if not data.get("ok"):
                     data = await self._slack_api("conversations.history", {
                         "channel": channel,
                         "oldest": message_ts,
                         "limit": 10,
                     }, session=session)
+                    thread_only = not str(channel).startswith("D")
 
                 if not data.get("ok"):
                     logger.warning(f"Slack poll error: {data.get('error')}")
@@ -332,6 +340,8 @@ class SlackApproval(DurableApprovalMixin):
                         continue
                     # Skip bot messages
                     if msg.get("bot_id"):
+                        continue
+                    if thread_only and msg.get("thread_ts") != message_ts:
                         continue
 
                     text = msg.get("text", "").strip()
@@ -377,7 +387,7 @@ class SlackApproval(DurableApprovalMixin):
                                 approved=llm_result["approved"],
                                 reason=llm_result["reason"],
                                 approver=user,
-                                modified_args=llm_result.get("modified_args", {}),
+                                **reply_edits(llm_result),
                                 metadata={
                                     "platform": "slack",
                                     "message_ts": msg.get("ts"),
@@ -413,6 +423,10 @@ class SlackApproval(DurableApprovalMixin):
         if decision.approved:
             status_emoji = "✅"
             status_text = "Approved"
+        elif (decision.metadata or {}).get("timeout"):
+            # Unanswered: make it explicit nothing ran, not a human denial.
+            status_emoji = "⌛"
+            status_text = "Timed out — not run"
         else:
             status_emoji = "❌"
             status_text = "Denied"

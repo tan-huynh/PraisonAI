@@ -9,8 +9,8 @@ Prerequisites:
 3. Start RouteLLM server:
    python -m routellm.openai_server \
      --routers mf \
-     --strong-model gpt-4o \
-     --weak-model gpt-4o-mini \
+     --strong-model gpt-6.1-terra \
+     --weak-model gpt-6-luna \
      --port 6060
 """
 
@@ -19,7 +19,7 @@ from praisonaiagents import Agent
 # Basic usage with RouteLLM routing
 agent = Agent(
     instructions="You are a helpful assistant.",
-    llm="router-mf-0.5",
+    model="router-mf-0.5",
     base_url="http://localhost:6060/v1"
 )
 

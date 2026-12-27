@@ -5,6 +5,7 @@ Analyzes trace events to evaluate how effectively context was passed
 between agents and how well agents performed their tasks.
 
 DRY: Reuses BaseLLMGrader from praisonaiagents.eval for LLM-as-judge logic.
+     Completions go through the core praisonaiagents LLM client.
 """
 
 import json
@@ -14,12 +15,44 @@ import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 
-def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
+def _complete(
+    prompt: Any,
+    *,
+    model: str,
+    max_tokens: int,
+    temperature: Optional[float] = None,
+) -> str:
+    """Run a non-streaming completion through the core LLM client."""
+    from praisonaiagents.llm import LLM
+    from praisonai.capabilities._openai_params import core_llm_options, prepare_chat_options
+
+    configure = getattr(LLM, "_ensure_configured", None)
+    if configure is None:
+        # Supported older SDKs reset application callbacks on first use.
+        # Preserve the judge's prior completion path until those SDKs age out.
+        from litellm import completion
+
+        options = {"temperature": temperature} if temperature is not None else {}
+        response = completion(**prepare_chat_options(dict(
+            model=model, messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens, **options,
+        )))
+        return response.choices[0].message.content or ""
+
+    configure(keep_callbacks=True)
+    model, options = core_llm_options(model)
+    llm = LLM(model=model, max_tokens=max_tokens)
+    return llm.response(
+        prompt, temperature=temperature, stream=False, verbose=False, **options,
+    ) or ""
+
+
+def _read_image_for_judge(image_path: str, model: str = "gpt-6-luna") -> str:
     """
     Read and describe an image for judge context.
     
@@ -37,8 +70,6 @@ def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
     import os
     
     try:
-        import litellm
-        
         # Prepare image content
         if image_path.startswith(('http://', 'https://')):
             # URL - pass directly
@@ -68,19 +99,14 @@ def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
             return f"[Image not found: {image_path}]"
         
         # Use vision model to describe the image
-        response = litellm.completion(
+        description = _complete(
+            [
+                {"type": "text", "text": "Describe this image in detail. Include: main subject, colors, text visible, key elements, and overall composition. Be factual and specific."},
+                image_content,
+            ],
             model=model,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image in detail. Include: main subject, colors, text visible, key elements, and overall composition. Be factual and specific."},
-                    image_content
-                ]
-            }],
             max_tokens=500,
         )
-        
-        description = response.choices[0].message.content or ""
         return f"[IMAGE DESCRIPTION: {description}]"
         
     except Exception as e:
@@ -125,11 +151,11 @@ def _crawl_url_for_judge(url: str) -> str:
     except ImportError:
         # Fallback to basic HTTP fetch
         try:
-            import urllib.request
             import re
-            
-            with urllib.request.urlopen(url, timeout=30) as response:
-                content = response.read().decode('utf-8', errors='ignore')
+            from praisonaiagents.tools.url_safety import safe_fetch
+
+            # URL comes from agent output: address checked, pinned, redirects re-checked.
+            content = safe_fetch(url, timeout=30).text
             
             # Basic HTML to text
             content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
@@ -194,7 +220,7 @@ def _estimate_tokens(text: str) -> int:
 def _llm_summarize(
     text: str,
     max_chars: int = 2000,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     context: str = "tool result",
 ) -> str:
     """
@@ -218,8 +244,6 @@ def _llm_summarize(
         return text
     
     try:
-        import litellm
-        
         prompt = f"""Summarize this {context} concisely while preserving ALL key information, facts, and data points.
 Keep the summary under {max_chars} characters. Preserve any lists, numbers, URLs, and specific details.
 
@@ -228,14 +252,12 @@ CONTENT TO SUMMARIZE:
 
 SUMMARY (preserve all key facts and data):"""
         
-        response = litellm.completion(
+        summary = _complete(
+            prompt,
             model=model,
-            messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
             max_tokens=max_chars // 3,  # ~3 chars per token
         )
-        
-        summary = response.choices[0].message.content or ""
         if summary and len(summary) < len(text):
             return f"[LLM SUMMARY of {len(text):,} chars]\n{summary}"
         
@@ -301,6 +323,53 @@ def _is_content_truncated(text: str) -> bool:
     return False
 
 
+def _unpack_event(event: Any, default_agent: Optional[str] = None) -> tuple:
+    """Return (event type, agent name, data, sequence number) of an event object or dict.
+
+    ``default_agent`` is the name for a dict without one.
+    """
+    if hasattr(event, 'event_type'):
+        event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
+        data = getattr(event, 'data', None) or {}
+        return event_type, event.agent_name, data, getattr(event, 'sequence_num', 0)
+    return (
+        event.get('event_type', ''),
+        event.get('agent_name', default_agent),
+        event.get('data', {}),
+        event.get('sequence_num', 0),
+    )
+
+
+def _agent_lookup(events: List[Any]) -> Callable[[int], Optional[str]]:
+    """Return a function that finds the agent for a sequence number.
+
+    It is the agent that runs at that point, else the one whose span is nearest.
+    """
+    agent_spans = []
+    current_agent = None
+    current_start = None
+    
+    for event in events:
+        event_type, agent_name, _, seq_num = _unpack_event(event)
+        if event_type == "agent_start" and agent_name:
+            current_agent = agent_name
+            current_start = seq_num
+        elif event_type == "agent_end" and current_agent:
+            agent_spans.append((current_start, seq_num, current_agent))
+            current_agent = None
+            current_start = None
+    
+    def find_agent_for_seq(seq: int) -> Optional[str]:
+        if not agent_spans:
+            return None
+        # Distance is 0 inside a span; the first span wins a tie
+        return min(
+            agent_spans, key=lambda span: span[0] - seq if seq < span[0] else max(seq - span[1], 0)
+        )[2]
+    
+    return find_agent_for_seq
+
+
 def chunk_split(
     text: str,
     max_chars: int = 8000,
@@ -324,6 +393,9 @@ def chunk_split(
     Returns:
         List of text chunks (or dicts with metadata if include_metadata=True)
     """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
     if not text or len(text) <= max_chars:
         if include_metadata:
             return [{"content": text, "chunk_index": 0, "total_chunks": 1}]
@@ -372,7 +444,10 @@ def chunk_split(
             chunk_index += 1
         
         # Move start position, accounting for overlap
-        start = end - overlap if overlap > 0 and end < len(text) else end
+        next_start = end - overlap if overlap > 0 and end < len(text) else end
+        # An overlap as large as the chunk would move start back to (or before) where
+        # this chunk began, so the loop never advances: drop the overlap in that case.
+        start = next_start if next_start > start else end
     
     # If we hit max_chunks but have remaining text, append it to last chunk
     if start < len(text) and chunks:
@@ -449,7 +524,7 @@ class ChunkedEvaluator:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         temperature: float = 0.1,
         max_tokens: int = 800,
         chunk_size: int = 8000,
@@ -468,6 +543,7 @@ class ChunkedEvaluator:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -497,8 +573,6 @@ class ChunkedEvaluator:
         Returns:
             Dict with score and reasoning
         """
-        litellm = self._get_litellm()
-        
         # Add chunk context to the prompt
         chunk_context = f"\n[CHUNK {chunk_index + 1} of {total_chunks}]\n"
         if chunk_index > 0:
@@ -511,14 +585,12 @@ class ChunkedEvaluator:
         )
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return {
                 "score": self._extract_score(response_text),
                 "chunk_size": len(chunk),
@@ -874,7 +946,7 @@ SUGGESTIONS:
         Initialize the judge.
         
         Args:
-            model: LLM model for judging (default: gpt-4o-mini)
+            model: LLM model for judging (default: gpt-6-luna)
             temperature: LLM temperature
             max_tokens: Max tokens for LLM response
             reports_dir: Directory to save judge reports
@@ -890,7 +962,7 @@ SUGGESTIONS:
                 - 'min': Use minimum score (conservative)
                 - 'max': Use maximum score (optimistic)
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reports_dir = reports_dir or Path.home() / ".praison" / "judge_reports"
@@ -916,6 +988,7 @@ SUGGESTIONS:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -935,31 +1008,13 @@ SUGGESTIONS:
         # First pass: identify actual agents from agent_start events
         actual_agents = set()
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                agent_name = event.agent_name
-            else:
-                event_type = event.get('event_type', '')
-                agent_name = event.get('agent_name')
-            
+            event_type, agent_name, _, _ = _unpack_event(event)
             if event_type == "agent_start" and agent_name:
                 actual_agents.add(agent_name)
         
         # Second pass: extract data only for actual agents
         for event in events:
-            # Handle both objects and dicts
-            if hasattr(event, 'agent_name'):
-                agent_name = event.agent_name
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                data = event.data or {}
-                prompt_tokens = getattr(event, 'prompt_tokens', 0) or 0
-                completion_tokens = getattr(event, 'completion_tokens', 0) or 0
-            else:
-                agent_name = event.get('agent_name')
-                event_type = event.get('event_type', '')
-                data = event.get('data', {})
-                prompt_tokens = event.get('prompt_tokens', 0) or 0
-                completion_tokens = event.get('completion_tokens', 0) or 0
+            event_type, agent_name, data, _ = _unpack_event(event)
             
             if not agent_name:
                 continue
@@ -979,8 +1034,9 @@ SUGGESTIONS:
                     "completion_tokens": 0,
                 }
             
-            agent_data[agent_name]["prompt_tokens"] += prompt_tokens
-            agent_data[agent_name]["completion_tokens"] += completion_tokens
+            for key in ("prompt_tokens", "completion_tokens"):
+                count = event.get(key) if isinstance(event, dict) else getattr(event, key, 0)
+                agent_data[agent_name][key] += count or 0
             
             if event_type == "llm_request":
                 messages = data.get("messages", [])
@@ -1035,81 +1091,17 @@ SUGGESTIONS:
         """
         memory_data: Dict[str, Dict[str, Any]] = {}
         
-        # First pass: build list of agent spans (start_seq, end_seq, agent_name)
-        agent_spans = []
-        current_agent = None
-        current_start = None
-        max_seq = 0
+        find_agent_for_seq = _agent_lookup(events)
         
+        # Extract memory events and associate with nearest agent
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                agent_name = event.agent_name
-                seq_num = getattr(event, 'sequence_num', 0)
-            else:
-                event_type = event.get('event_type', '')
-                agent_name = event.get('agent_name')
-                seq_num = event.get('sequence_num', 0)
-            
-            max_seq = max(max_seq, seq_num)
-            
-            if event_type == "agent_start" and agent_name:
-                current_agent = agent_name
-                current_start = seq_num
-            elif event_type == "agent_end" and current_agent:
-                agent_spans.append((current_start, seq_num, current_agent))
-                current_agent = None
-                current_start = None
-        
-        # Helper to find the best agent for a sequence number
-        def find_agent_for_seq(seq: int) -> Optional[str]:
-            # Check if within any span
-            for start, end, name in agent_spans:
-                if start <= seq <= end:
-                    return name
-            
-            # Find nearest span (prefer next agent for pre-agent events)
-            nearest_agent = None
-            nearest_dist = float('inf')
-            
-            for start, end, name in agent_spans:
-                # Distance to span start (for events before agent)
-                if seq < start:
-                    dist = start - seq
-                    if dist < nearest_dist:
-                        nearest_dist = dist
-                        nearest_agent = name
-                # Distance to span end (for events after agent)
-                elif seq > end:
-                    dist = seq - end
-                    if dist < nearest_dist:
-                        nearest_dist = dist
-                        nearest_agent = name
-            
-            return nearest_agent
-        
-        # Second pass: extract memory events and associate with nearest agent
-        for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                event_agent_name = event.agent_name or "unknown"
-                data = event.data or {}
-                seq_num = getattr(event, 'sequence_num', 0)
-            else:
-                event_type = event.get('event_type', '')
-                event_agent_name = event.get('agent_name', 'unknown')
-                data = event.get('data', {})
-                seq_num = event.get('sequence_num', 0)
+            event_type, event_agent_name, data, seq_num = _unpack_event(event)
             
             if event_type not in ("memory_store", "memory_search"):
                 continue
             
-            # Find the best agent for this memory event
-            agent_name = find_agent_for_seq(seq_num)
-            
-            # Fallback to event's agent_name if no agent found
-            if not agent_name:
-                agent_name = event_agent_name
+            # Find the best agent for this memory event, else keep the event's own name
+            agent_name = find_agent_for_seq(seq_num) or event_agent_name or "unknown"
             
             if agent_name not in memory_data:
                 memory_data[agent_name] = {
@@ -1144,76 +1136,17 @@ SUGGESTIONS:
         """
         knowledge_data: Dict[str, Dict[str, Any]] = {}
         
-        # First pass: build list of agent spans (start_seq, end_seq, agent_name)
-        agent_spans = []
-        current_agent = None
-        current_start = None
+        find_agent_for_seq = _agent_lookup(events)
         
+        # Extract knowledge events and associate with nearest agent
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                agent_name = event.agent_name
-                seq_num = getattr(event, 'sequence_num', 0)
-            else:
-                event_type = event.get('event_type', '')
-                agent_name = event.get('agent_name')
-                seq_num = event.get('sequence_num', 0)
-            
-            if event_type == "agent_start" and agent_name:
-                current_agent = agent_name
-                current_start = seq_num
-            elif event_type == "agent_end" and current_agent:
-                agent_spans.append((current_start, seq_num, current_agent))
-                current_agent = None
-                current_start = None
-        
-        # Helper to find the best agent for a sequence number
-        def find_agent_for_seq(seq: int) -> Optional[str]:
-            # Check if within any span
-            for start, end, name in agent_spans:
-                if start <= seq <= end:
-                    return name
-            
-            # Find nearest span
-            nearest_agent = None
-            nearest_dist = float('inf')
-            
-            for start, end, name in agent_spans:
-                if seq < start:
-                    dist = start - seq
-                    if dist < nearest_dist:
-                        nearest_dist = dist
-                        nearest_agent = name
-                elif seq > end:
-                    dist = seq - end
-                    if dist < nearest_dist:
-                        nearest_dist = dist
-                        nearest_agent = name
-            
-            return nearest_agent
-        
-        # Second pass: extract knowledge events and associate with nearest agent
-        for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                event_agent_name = event.agent_name or "unknown"
-                data = event.data or {}
-                seq_num = getattr(event, 'sequence_num', 0)
-            else:
-                event_type = event.get('event_type', '')
-                event_agent_name = event.get('agent_name', 'unknown')
-                data = event.get('data', {})
-                seq_num = event.get('sequence_num', 0)
+            event_type, event_agent_name, data, seq_num = _unpack_event(event)
             
             if event_type not in ("knowledge_search", "knowledge_add"):
                 continue
             
-            # Find the best agent for this knowledge event
-            agent_name = find_agent_for_seq(seq_num)
-            
-            # Fallback to event's agent_name if no agent found
-            if not agent_name:
-                agent_name = event_agent_name
+            # Find the best agent for this knowledge event, else keep the event's own name
+            agent_name = find_agent_for_seq(seq_num) or event_agent_name or "unknown"
             
             if agent_name not in knowledge_data:
                 knowledge_data[agent_name] = {
@@ -1242,14 +1175,7 @@ SUGGESTIONS:
         tool_events = []
         
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                agent_name = event.agent_name
-                data = event.data or {}
-            else:
-                event_type = event.get('event_type', '')
-                agent_name = event.get('agent_name')
-                data = event.get('data', {})
+            event_type, agent_name, data, _ = _unpack_event(event)
             
             if event_type == "tool_call_end":
                 result = str(data.get("result", ""))
@@ -1268,8 +1194,6 @@ SUGGESTIONS:
     
     def _evaluate_tool_call(self, tool_event: Dict[str, Any]) -> ToolEvaluation:
         """Evaluate a single tool call using LLM judge."""
-        litellm = self._get_litellm()
-        
         tool_name = tool_event.get("tool_name", "unknown")
         agent_name = tool_event.get("agent_name", "unknown")
         result = str(tool_event.get("result", ""))[:2000]
@@ -1296,14 +1220,12 @@ REASONING: [brief explanation]
 """
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
                 max_tokens=300,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return self._parse_tool_evaluation(response_text, tool_name, agent_name, was_truncated)
             
         except Exception as e:
@@ -1431,14 +1353,7 @@ REASONING: [brief explanation]
         agent_inputs: Dict[str, str] = {}
 
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                agent_name = event.agent_name
-                data = event.data or {}
-            else:
-                event_type = event.get('event_type', '')
-                agent_name = event.get('agent_name')
-                data = event.get('data', {})
+            event_type, agent_name, data, _ = _unpack_event(event)
 
             if not agent_name:
                 continue
@@ -1508,14 +1423,7 @@ REASONING: [brief explanation]
         content_loss_details = []
         
         for event in events:
-            if hasattr(event, 'event_type'):
-                event_type = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                data = event.data or {}
-                agent_name = event.agent_name
-            else:
-                event_type = event.get('event_type', '')
-                data = event.get('data', {})
-                agent_name = event.get('agent_name', 'unknown')
+            event_type, agent_name, data, _ = _unpack_event(event, default_agent='unknown')
             
             # Check for truncated tool results using intelligent detection
             if event_type == "tool_call_end":
@@ -1587,6 +1495,96 @@ REASONING: [brief explanation]
         
         return "\n".join(lines)
     
+    def _prompt_fields(
+        self,
+        agent_name: str,
+        agent_info: Dict[str, Any],
+        raw_input: str,
+        raw_context: str,
+        context_chars: int,
+        yaml_info: Optional[Dict[str, Any]],
+        previous_scores: Optional[List[ContextEffectivenessScore]],
+        recipe_goal: str,
+        input_validation_issues: Optional[List[str]],
+    ) -> Dict[str, Any]:
+        """Build every field of the prompt template except the output."""
+        # Format tool calls and extract errors (can be dicts or strings)
+        raw_tool_calls = agent_info.get("tool_calls", [])[:5]
+        tool_calls_strs = []
+        tool_errors_list = []
+        for tc in raw_tool_calls:
+            if isinstance(tc, dict):
+                tool_calls_strs.append(f"{tc.get('tool_name', 'unknown')}({str(tc.get('args', ''))[:100]})")
+                # Check for errors in tool result
+                result = tc.get('result', '')
+                if isinstance(result, dict) and result.get('error'):
+                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result.get('error')}")
+                elif isinstance(result, str) and 'error' in result.lower():
+                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result[:200]}")
+            else:
+                tool_calls_strs.append(str(tc))
+        tool_calls = "\n".join(tool_calls_strs) or "No tool calls recorded"
+        tool_errors = "\n".join(tool_errors_list) or "No errors"
+        
+        # Extract YAML-aware fields
+        agent_goal = "Complete the assigned task effectively"
+        task_description = "Not specified"
+        expected_output = "Not specified"
+        
+        if yaml_info:
+            agent_map = yaml_info.get("agent_map", {})
+            yaml_key = agent_map.get(agent_name, agent_name)
+            roles = yaml_info.get("roles", {})
+            
+            if yaml_key in roles:
+                role_data = roles[yaml_key]
+                agent_goal = role_data.get("goal", agent_goal)
+                
+                # Get first task's description and expected_output
+                tasks = role_data.get("tasks", {})
+                if tasks:
+                    first_task = list(tasks.values())[0]
+                    if isinstance(first_task, dict):
+                        task_description = first_task.get("description", task_description)[:500]
+                        expected_output = first_task.get("expected_output", expected_output)[:300]
+        
+        # Build previous steps context
+        previous_steps_context = self._build_previous_steps_context(previous_scores or [])
+        
+        # Build input validation status
+        if input_validation_issues:
+            input_validation_status = "⚠️ INPUT ISSUES DETECTED:\n" + "\n".join(f"  - {issue}" for issue in input_validation_issues[:5])
+        else:
+            input_validation_status = "✅ All inputs appear to be properly provided"
+        
+        return dict(
+            agent_name=agent_name,
+            agent_goal=_smart_truncate(agent_goal, max_chars=200),
+            task_description=_smart_truncate(task_description, max_chars=500),
+            expected_output=_smart_truncate(expected_output, max_chars=300),
+            input_text=_smart_truncate(raw_input, max_chars=800),
+            input_tokens=agent_info.get("prompt_tokens", 0),
+            context_summary=_smart_truncate(raw_context, max_chars=context_chars),
+            output_tokens=agent_info.get("completion_tokens", 0),
+            tool_calls=_smart_truncate(tool_calls, max_chars=500),
+            tool_errors=_smart_truncate(tool_errors, max_chars=500),
+            # Enhanced fields for context mode
+            recipe_goal=recipe_goal or "Not specified",
+            previous_steps_context=previous_steps_context,
+            input_validation_status=input_validation_status,
+            input_content=yaml_info.get("input_context", "Not provided") if yaml_info else "Not provided",
+            # Memory-specific fields (used in memory mode)
+            memory_store_count=agent_info.get("memory_store_count", 0),
+            memory_search_count=agent_info.get("memory_search_count", 0),
+            memory_store_details=agent_info.get("memory_store_details", "None"),
+            memory_search_details=agent_info.get("memory_search_details", "None"),
+            # Knowledge-specific fields (used in knowledge mode)
+            knowledge_search_count=agent_info.get("knowledge_search_count", 0),
+            knowledge_add_count=agent_info.get("knowledge_add_count", 0),
+            knowledge_search_details=agent_info.get("knowledge_search_details", "None"),
+            knowledge_sources=agent_info.get("knowledge_sources", "None"),
+        )
+    
     def _judge_agent(
         self,
         agent_name: str,
@@ -1606,8 +1604,6 @@ REASONING: [brief explanation]
             recipe_goal: The overall recipe/workflow goal
             input_validation_issues: List of input validation issues (unresolved templates)
         """
-        litellm = self._get_litellm()
-        
         # Get raw data - handle multimodal content (lists) gracefully
         def _normalize_content(items):
             """Convert items to strings, handling multimodal content."""
@@ -1666,102 +1662,19 @@ REASONING: [brief explanation]
             )
         
         # Standard evaluation with smart truncation
-        input_text = _smart_truncate(raw_input, max_chars=800)
-        output = _smart_truncate(raw_output, max_chars=2000)
-        context_summary = _smart_truncate(raw_context, max_chars=1500)
-        
-        # Format tool calls and extract errors (can be dicts or strings)
-        raw_tool_calls = agent_info.get("tool_calls", [])[:5]
-        tool_calls_strs = []
-        tool_errors_list = []
-        for tc in raw_tool_calls:
-            if isinstance(tc, dict):
-                tool_calls_strs.append(f"{tc.get('tool_name', 'unknown')}({str(tc.get('args', ''))[:100]})")
-                # Check for errors in tool result
-                result = tc.get('result', '')
-                if isinstance(result, dict) and result.get('error'):
-                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result.get('error')}")
-                elif isinstance(result, str) and 'error' in result.lower():
-                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result[:200]}")
-            else:
-                tool_calls_strs.append(str(tc))
-        tool_calls = "\n".join(tool_calls_strs) or "No tool calls recorded"
-        tool_errors = "\n".join(tool_errors_list) or "No errors"
-        
-        # Extract YAML-aware fields
-        agent_goal = "Complete the assigned task effectively"
-        task_description = "Not specified"
-        expected_output = "Not specified"
-        
-        if yaml_info:
-            agent_map = yaml_info.get("agent_map", {})
-            yaml_key = agent_map.get(agent_name, agent_name)
-            roles = yaml_info.get("roles", {})
-            
-            if yaml_key in roles:
-                role_data = roles[yaml_key]
-                agent_goal = role_data.get("goal", agent_goal)
-                
-                # Get first task's description and expected_output
-                tasks = role_data.get("tasks", {})
-                if tasks:
-                    first_task = list(tasks.values())[0]
-                    if isinstance(first_task, dict):
-                        task_description = first_task.get("description", task_description)[:500]
-                        expected_output = first_task.get("expected_output", expected_output)[:300]
-        
-        # Build previous steps context
-        previous_steps_context = self._build_previous_steps_context(previous_scores or [])
-        
-        # Build input validation status
-        if input_validation_issues:
-            input_validation_status = "⚠️ INPUT ISSUES DETECTED:\n" + "\n".join(f"  - {issue}" for issue in input_validation_issues[:5])
-        else:
-            input_validation_status = "✅ All inputs appear to be properly provided"
-        
-        # Use mode-specific prompt template
-        # Note: input_text, output, context_summary already smart-truncated above
-        # Get input context (image/URL descriptions) if available
-        input_content = yaml_info.get("input_context", "Not provided") if yaml_info else "Not provided"
-        
-        prompt = self.prompt_template.format(
-            agent_name=agent_name,
-            agent_goal=_smart_truncate(agent_goal, max_chars=200),
-            task_description=_smart_truncate(task_description, max_chars=500),
-            expected_output=_smart_truncate(expected_output, max_chars=300),
-            input_text=input_text,  # Already smart-truncated
-            input_tokens=agent_info.get("prompt_tokens", 0),
-            context_summary=context_summary,  # Already smart-truncated
-            output_tokens=agent_info.get("completion_tokens", 0),
-            output=output,  # Already smart-truncated
-            tool_calls=_smart_truncate(tool_calls, max_chars=500),
-            tool_errors=_smart_truncate(tool_errors, max_chars=500),
-            # Enhanced fields for context mode
-            recipe_goal=recipe_goal or "Not specified",
-            previous_steps_context=previous_steps_context,
-            input_validation_status=input_validation_status,
-            input_content=input_content,  # Image/URL descriptions for validation
-            # Memory-specific fields (used in memory mode)
-            memory_store_count=agent_info.get("memory_store_count", 0),
-            memory_search_count=agent_info.get("memory_search_count", 0),
-            memory_store_details=agent_info.get("memory_store_details", "None"),
-            memory_search_details=agent_info.get("memory_search_details", "None"),
-            # Knowledge-specific fields (used in knowledge mode)
-            knowledge_search_count=agent_info.get("knowledge_search_count", 0),
-            knowledge_add_count=agent_info.get("knowledge_add_count", 0),
-            knowledge_search_details=agent_info.get("knowledge_search_details", "None"),
-            knowledge_sources=agent_info.get("knowledge_sources", "None"),
+        fields = self._prompt_fields(
+            agent_name, agent_info, raw_input, raw_context, 1500, yaml_info,
+            previous_scores, recipe_goal, input_validation_issues,
         )
+        prompt = self.prompt_template.format(output=_smart_truncate(raw_output, max_chars=2000), **fields)
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return self._parse_response(response_text, agent_name, agent_info)
             
         except Exception as e:
@@ -1810,8 +1723,6 @@ REASONING: [brief explanation]
         Returns:
             ContextEffectivenessScore with aggregated scores from all chunks
         """
-        litellm = self._get_litellm()
-        
         # Split output into chunks (output is usually the largest)
         output_chunks = chunk_split(
             raw_output,
@@ -1823,54 +1734,10 @@ REASONING: [brief explanation]
         logger.info(f"Chunked evaluation for {agent_name}: {len(output_chunks)} chunks")
         
         # Prepare common fields (these don't need chunking)
-        input_text = _smart_truncate(raw_input, max_chars=800)
-        context_summary = _smart_truncate(raw_context, max_chars=1000)
-        
-        # Format tool calls
-        raw_tool_calls = agent_info.get("tool_calls", [])[:5]
-        tool_calls_strs = []
-        tool_errors_list = []
-        for tc in raw_tool_calls:
-            if isinstance(tc, dict):
-                tool_calls_strs.append(f"{tc.get('tool_name', 'unknown')}({str(tc.get('args', ''))[:100]})")
-                result = tc.get('result', '')
-                if isinstance(result, dict) and result.get('error'):
-                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result.get('error')}")
-                elif isinstance(result, str) and 'error' in result.lower():
-                    tool_errors_list.append(f"{tc.get('tool_name', 'unknown')}: {result[:200]}")
-            else:
-                tool_calls_strs.append(str(tc))
-        tool_calls = "\n".join(tool_calls_strs) or "No tool calls recorded"
-        tool_errors = "\n".join(tool_errors_list) or "No errors"
-        
-        # Extract YAML-aware fields
-        agent_goal = "Complete the assigned task effectively"
-        task_description = "Not specified"
-        expected_output = "Not specified"
-        
-        if yaml_info:
-            agent_map = yaml_info.get("agent_map", {})
-            yaml_key = agent_map.get(agent_name, agent_name)
-            roles = yaml_info.get("roles", {})
-            
-            if yaml_key in roles:
-                role_data = roles[yaml_key]
-                agent_goal = role_data.get("goal", agent_goal)
-                tasks = role_data.get("tasks", {})
-                if tasks:
-                    first_task = list(tasks.values())[0]
-                    if isinstance(first_task, dict):
-                        task_description = first_task.get("description", task_description)[:500]
-                        expected_output = first_task.get("expected_output", expected_output)[:300]
-        
-        # Build previous steps context
-        previous_steps_context = self._build_previous_steps_context(previous_scores or [])
-        
-        # Build input validation status
-        if input_validation_issues:
-            input_validation_status = "⚠️ INPUT ISSUES DETECTED:\n" + "\n".join(f"  - {issue}" for issue in input_validation_issues[:5])
-        else:
-            input_validation_status = "✅ All inputs appear to be properly provided"
+        fields = self._prompt_fields(
+            agent_name, agent_info, raw_input, raw_context, 1000, yaml_info,
+            previous_scores, recipe_goal, input_validation_issues,
+        )
         
         # Evaluate each chunk
         chunk_results = []
@@ -1895,45 +1762,16 @@ REASONING: [brief explanation]
             
             output_with_header = chunk_header + chunk
             
-            # Get input context (image/URL descriptions) if available
-            input_content = yaml_info.get("input_context", "Not provided") if yaml_info else "Not provided"
-            
             # Build prompt for this chunk
-            prompt = self.prompt_template.format(
-                agent_name=agent_name,
-                agent_goal=_smart_truncate(agent_goal, max_chars=200),
-                task_description=_smart_truncate(task_description, max_chars=500),
-                expected_output=_smart_truncate(expected_output, max_chars=300),
-                input_text=input_text,
-                input_tokens=agent_info.get("prompt_tokens", 0),
-                context_summary=context_summary,
-                output_tokens=agent_info.get("completion_tokens", 0),
-                output=output_with_header,
-                tool_calls=_smart_truncate(tool_calls, max_chars=500),
-                tool_errors=_smart_truncate(tool_errors, max_chars=500),
-                recipe_goal=recipe_goal or "Not specified",
-                previous_steps_context=previous_steps_context,
-                input_validation_status=input_validation_status,
-                input_content=input_content,  # Image/URL descriptions for validation
-                memory_store_count=agent_info.get("memory_store_count", 0),
-                memory_search_count=agent_info.get("memory_search_count", 0),
-                memory_store_details=agent_info.get("memory_store_details", "None"),
-                memory_search_details=agent_info.get("memory_search_details", "None"),
-                knowledge_search_count=agent_info.get("knowledge_search_count", 0),
-                knowledge_add_count=agent_info.get("knowledge_add_count", 0),
-                knowledge_search_details=agent_info.get("knowledge_search_details", "None"),
-                knowledge_sources=agent_info.get("knowledge_sources", "None"),
-            )
+            prompt = self.prompt_template.format(output=output_with_header, **fields)
             
             try:
-                response = litellm.completion(
+                response_text = _complete(
+                    prompt,
                     model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
                 )
-                
-                response_text = response.choices[0].message.content or ""
                 chunk_score = self._parse_response(response_text, agent_name, agent_info)
                 
                 # Collect scores from this chunk
@@ -2575,6 +2413,7 @@ def _detect_yaml_structure(yaml_file: str) -> dict:
     """
     from pathlib import Path
     import yaml
+    from praisonaiagents.utils.text_file import open_text
     
     result = {"structure": "simple", "agent_map": {}, "roles": {}, "recipe_goal": ""}
     
@@ -2583,7 +2422,7 @@ def _detect_yaml_structure(yaml_file: str) -> dict:
         if not yaml_path.exists():
             return result
         
-        with open(yaml_path) as f:
+        with open_text(yaml_path) as f:
             data = yaml.safe_load(f)
         
         if not data:

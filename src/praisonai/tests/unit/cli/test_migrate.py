@@ -241,26 +241,24 @@ class TestDirectoryScanning:
             assert len(files) == 2
             assert all(f.endswith(".py") for f in files)
     
-    def test_scan_excludes_venv_and_pycache(self):
-        """Scan should exclude venv and __pycache__ directories."""
+    def test_scan_excludes_venv_and_pycache(self, tmp_path):
+        """Scan only the project Python files, even when the root contains 'venv'."""
         from praisonai.cli.features.migrate import CodeConverter
-        
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Create test structure
-            (Path(tmpdir) / "main.py").write_text('role = "Test"')
-            venv = Path(tmpdir) / "venv"
-            venv.mkdir()
-            (venv / "lib.py").write_text('# venv file')
-            pycache = Path(tmpdir) / "__pycache__"
-            pycache.mkdir()
-            (pycache / "cache.pyc").write_text('# cache')
-            
-            converter = CodeConverter()
-            files = converter.scan_directory(tmpdir)
-            
-            assert len(files) == 1
-            assert "venv" not in files[0]
-            assert "__pycache__" not in files[0]
+
+        root = tmp_path / "project-venv-example"
+        root.mkdir()
+        source = root / "main.py"
+        source.write_text('role = "Test"')
+        venv = root / "venv"
+        venv.mkdir()
+        (venv / "lib.py").write_text("# venv file")
+        pycache = root / "__pycache__"
+        pycache.mkdir()
+        (pycache / "cache.py").write_text("# cache file")
+
+        files = CodeConverter().scan_directory(str(root))
+
+        assert [Path(file) for file in files] == [source]
 
 
 class TestYAMLMigration:
@@ -349,11 +347,23 @@ class TestCLIIntegration:
                 to_format="praisonai"
             )
             
-            # Should not raise
-            try:
-                handle_migrate_command(args)
-            except SystemExit:
-                pass  # CLI may exit
+            # Stub the agent flow: this checks the CLI wiring, and a live LLM
+            # call here took 17-90 s against a blocked network.
+            from unittest import mock
+            # The same module object the handler's relative import resolves to.
+            from praisonai.cli.features import migration_flow
+            seen = {}
+
+            def fake_run(flow):
+                seen["dry_run"] = flow.dry_run
+                return migration_flow.MigrationResult(success=True, files_converted=1, iterations=1)
+
+            with mock.patch.object(migration_flow.MigrationFlow, "run", autospec=True, side_effect=fake_run):
+                try:
+                    handle_migrate_command(args)
+                except SystemExit:
+                    pass  # CLI may exit
+            assert seen == {"dry_run": True}
 
 
 class TestValidation:

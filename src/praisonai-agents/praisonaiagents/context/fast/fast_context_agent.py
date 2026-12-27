@@ -4,7 +4,7 @@ FastContextAgent - Specialized subagent for rapid code search.
 This agent is designed for fast context retrieval using:
 - Parallel tool execution (up to 8 concurrent calls)
 - Limited turns (max 4) for fast response
-- Lightweight model (gpt-4o-mini by default)
+- Lightweight model (gpt-6-luna by default)
 - Restricted tool set (grep, glob, read, list_dir)
 """
 
@@ -12,6 +12,7 @@ import os
 import json
 from praisonaiagents._logging import get_logger
 from typing import List, Dict, Any, Optional
+from ...llm.model_providers import DEFAULT_MODEL
 
 from praisonaiagents.context.fast.result import (
     FastContextResult,
@@ -42,7 +43,7 @@ class FastContextAgent:
         workspace_path: Root directory for searches
         max_turns: Maximum search turns (default: 4)
         max_parallel: Maximum parallel tool calls (default: 8)
-        model: LLM model for intelligent search (default: gpt-4o-mini)
+        model: LLM model for intelligent search (default: gpt-6-luna)
         timeout: Timeout per tool call in seconds
     """
     
@@ -51,7 +52,7 @@ class FastContextAgent:
         workspace_path: str,
         max_turns: int = 4,
         max_parallel: int = 8,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         timeout: float = 30.0,
         verbose: bool = False
     ):
@@ -142,6 +143,7 @@ class FastContextAgent:
         if tool_name not in tools:
             return {"error": f"Unknown tool: {tool_name}"}
         
+        kwargs["workspace_root"] = self.workspace_path  # model cannot widen it
         try:
             return tools[tool_name](**kwargs)
         except Exception as e:
@@ -178,11 +180,15 @@ class FastContextAgent:
             include_patterns=include_patterns,
             exclude_patterns=exclude_patterns,
             max_results=max_results,
-            context_lines=2
+            context_lines=2,
+            workspace_root=self.workspace_path,
         )
         
         # Convert to FastContextResult format
         for match in grep_results:
+            if not match["path"]:  # says how many files were left out
+                result.note = match["content"]
+                continue
             file_match = FileMatch(
                 path=match["path"],
                 relevance_score=1.0,
@@ -272,11 +278,15 @@ Be efficient - use parallel tool calls to explore multiple paths at once."""
                     logger.info(f"Search turn {turn + 1}/{self.max_turns}")
                 
                 # Get LLM response with tool calls
+                from ...llm.openai_client import _normalize_chat_params
+
                 response = llm.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    tools=[{"type": "function", "function": t} for t in self.get_tools()],
-                    tool_choice="auto"
+                    **_normalize_chat_params({
+                        "model": self.model,
+                        "messages": messages,
+                        "tools": [{"type": "function", "function": t} for t in self.get_tools()],
+                        "tool_choice": "auto",
+                    })
                 )
                 
                 message = response.choices[0].message
@@ -293,6 +303,7 @@ Be efficient - use parallel tool calls to explore multiple paths at once."""
                 for tool_call in message.tool_calls[:self.max_parallel]:
                     try:
                         args = json.loads(tool_call.function.arguments)
+                        args["workspace_root"] = self.workspace_path  # pin the root
                         batch.add(tool_call.function.name, **args)
                         tool_call_map[tool_call.id] = len(batch.tasks) - 1
                     except json.JSONDecodeError:
@@ -325,6 +336,9 @@ Be efficient - use parallel tool calls to explore multiple paths at once."""
                             if tool_call.function.name == "grep_search":
                                 if isinstance(tool_result, list):
                                     for match in tool_result:
+                                        if not match.get("path"):  # says how many files were left out
+                                            result.note = match.get("content", "")
+                                            continue
                                         file_match = FileMatch(
                                             path=match.get("path", ""),
                                             relevance_score=1.0,

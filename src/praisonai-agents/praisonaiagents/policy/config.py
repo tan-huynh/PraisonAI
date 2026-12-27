@@ -2,7 +2,7 @@
 Policy Configuration for PraisonAI Agents.
 
 Extends the policy engine with learning capabilities:
-- ``learn=True`` auto-persists "always allow" decisions
+- ``learn=True`` also applies the rules saved with ``save_learned_rule``
 - ``rules=`` inline rules for static policy
 - ``rules_file=`` path to persistent rules file
 """
@@ -24,36 +24,35 @@ DEFAULT_RULES_FILE = os.path.join(DEFAULT_RULES_DIR, "default.rules")
 class PolicyConfig:
     """Configuration for the policy engine.
     
-    Follows PraisonAI's ``False/True/Config`` progressive-disclosure pattern:
-    
-    - ``policy=False`` — disabled (no policy checks)
-    - ``policy=True`` — enabled with defaults
-    - ``policy=PolicyConfig(...)`` — full control
+    Set it as an agent's ``policy``: the agent makes a ``PolicyEngine`` of it.
+    This replaces the engine that holds the rules of policy plugins. To keep
+    them, use ``agent.policy.add_policy(...)`` when ``agent.policy`` is set.
     
     Attributes:
         enabled: Whether policy evaluation is enabled.
         default_action: Action when no rule matches ("allow" or "deny").
         log_decisions: Whether to log policy decisions.
         strict_mode: If True, deny when no policy matches.
-        learn: When True, auto-persist user "always allow" decisions to
-            ``rules_file``. Only writes when user explicitly approves.
+        learn: When True, the rules in ``rules_file`` apply too. The program
+            adds one with ``save_learned_rule``; nothing is saved by itself.
         rules: Inline list of rule dicts or PolicyRule objects for static
             policy. Each dict should have at minimum ``resource`` and ``action``.
+            Policies added with ``PolicyEngine.add_policy`` are checked first.
         rules_file: Path to persistent rules file. Defaults to
             ``~/.praisonai/rules/default.rules``.
     
     Usage::
     
-        # Simple — learn from user decisions
-        Agent(policy=PolicyConfig(learn=True))
+        # Also apply the rules saved with save_learned_rule
+        agent.policy = PolicyConfig(learn=True)
         
         # With inline rules
-        Agent(policy=PolicyConfig(
+        agent.policy = PolicyConfig(
             rules=[
-                {"resource": "tool:pip *", "action": "allow"},
-                {"resource": "tool:rm *", "action": "deny"},
+                {"resource": "tool:pip*", "action": "allow"},
+                {"resource": "tool:rm*", "action": "deny"},
             ],
-        ))
+        )
     """
     enabled: bool = True
     default_action: str = "allow"  # Default action when no policy matches
@@ -87,7 +86,8 @@ class PolicyConfig:
     def save_learned_rule(self, resource: str, action: str = "allow") -> bool:
         """Persist a learned rule to the rules file.
         
-        Uses atomic write (tmp + rename) for safety.
+        Uses a locked, atomic read-modify-write so concurrent savers keep
+        each other's rules.
         
         Args:
             resource: Resource pattern (e.g., "tool:pip install *")
@@ -100,27 +100,24 @@ class PolicyConfig:
             return False
         
         try:
-            # Load existing rules
-            existing = self.load_learned_rules()
-            
-            # Check for duplicates
-            for rule in existing:
-                if rule.get("resource") == resource:
-                    return True  # Already exists
-            
-            # Add new rule
-            existing.append({"resource": resource, "action": action})
-            
             # Ensure directory exists
             rules_dir = os.path.dirname(self.rules_file)
-            os.makedirs(rules_dir, exist_ok=True)
-            
-            # Atomic write: tmp file + rename
-            tmp_file = self.rules_file + ".tmp"
-            with open(tmp_file, "w") as f:
-                json.dump({"rules": existing}, f, indent=2)
-            os.replace(tmp_file, self.rules_file)
-            
+            if rules_dir:
+                os.makedirs(rules_dir, exist_ok=True)
+
+            # Read, dedupe and append under the per-path lock so concurrent
+            # writers never drop each other's rules (last-writer-wins).
+            def _add(data):
+                rules = data.setdefault("rules", [])
+                for rule in rules:
+                    if rule.get("resource") == resource:
+                        rule["action"] = action  # The latest answer wins.
+                        return
+                rules.append({"resource": resource, "action": action})
+
+            from ..utils.atomic_io import update_json
+            update_json(self.rules_file, _add, default=lambda: {"rules": []}, indent=2)
+
             logger.debug(f"Saved learned rule: {resource} -> {action}")
             return True
         except OSError as e:

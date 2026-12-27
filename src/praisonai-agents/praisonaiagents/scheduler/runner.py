@@ -15,6 +15,14 @@ from .due import is_due as _is_due_shared
 
 logger = get_logger(__name__)
 
+def _set_run_recorded(job: ScheduleJob, recorded: bool) -> None:
+    try:
+        job._run_recorded = recorded
+    except AttributeError:
+        # Custom stores may return a slotted job without internal markers.
+        pass
+
+
 class ScheduleRunner:
     """Stateless helper that inspects a store and returns due jobs.
 
@@ -62,8 +70,10 @@ class ScheduleRunner:
 
         Args:
             owner_id: Stable identifier for this ticker (process/host).
-            lease_seconds: Lease window; a claim not completed expires after
-                this so a crashed run is eventually retried.
+            lease_seconds: Lease window. A claim not completed within it is
+                recorded as an ``abandoned`` run: a one-shot / spent job is
+                retried once (at-least-once), a recurring job runs at its next
+                slot (at-most-once per slot).
         """
         claim = getattr(self._store, "claim_due", None)
         if callable(claim):
@@ -76,6 +86,14 @@ class ScheduleRunner:
         if callable(complete):
             complete(job_id, owner_id)
 
+    def complete_claim(self, job: ScheduleJob, owner_id: str) -> None:
+        """Release the exact reservation when supported by the backing store."""
+        complete = getattr(self._store, "_complete_claim", None)
+        if callable(complete):
+            complete(job, owner_id)
+        else:
+            self.complete_run(job.id, owner_id)
+
     def mark_run(
         self,
         job: ScheduleJob,
@@ -85,7 +103,11 @@ class ScheduleRunner:
         duration: float = 0.0,
         delivered: bool = False,
     ) -> None:
-        """Update ``last_run_at``, log history, and optionally delete one-shot jobs.
+        """Update ``last_run_at``, log history, and retire spent jobs.
+
+        A spent job (one-shot, ``max_runs`` met) is removed after a run that
+        did not fail; a failed one is kept, disabled, so it stays visible in
+        ``schedule list`` and can be re-enabled or removed by the user.
 
         Args:
             job: The job that was executed.
@@ -95,12 +117,12 @@ class ScheduleRunner:
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
         """
+        _set_run_recorded(job, True)
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
-        # incremented ``run_count`` when it reserved the job (and needs to, so
-        # ``should_retire()`` can drop a spent job before a competitor reclaims
-        # it); it flags the job with ``_run_counted`` so we do not double-count
-        # here. The non-atomic ``get_due_jobs`` path never sets that flag, so
+        # incremented ``run_count`` when it reserved the job (so
+        # ``should_retire()`` can mark a spent job as retiring); it flags the
+        # job with ``_run_counted`` so we do not double-count here. The non-atomic ``get_due_jobs`` path never sets that flag, so
         # ``mark_run`` remains the single incrementer there.
         if getattr(job, "_run_counted", False):
             job._run_counted = False
@@ -119,8 +141,39 @@ class ScheduleRunner:
                 job_name=job.name,
             )
 
-        if job.should_retire(job.last_run_at):
-            self._store.remove(job.id)
+        # The run already happened (its claim was persisted), so a failed write
+        # here is reported, not raised: one bad write must not stop the loop.
+        try:
+            if not job.should_retire(job.last_run_at):
+                self._write_run_state(job)
+            elif status != "failed":
+                retire = getattr(self._store, "_retire_run", None)
+                if callable(retire):
+                    retire(job)
+                else:
+                    self._store.remove(job.id)
+            else:
+                # Keep a failed spent job visible (disabled) instead of
+                # deleting it, so the user can see and re-run it. Undo the
+                # spent fire (history keeps the failed row) so resuming it
+                # runs it again instead of retiring it unrun.
+                job.enabled = False
+                job._retiring = 0
+                job.run_count = max(0, job.run_count - 1)
+                job.last_run_at = None
+                self._write_run_state(job)
+        except OSError as e:
+            logger.error("Failed to persist run state for job %r: %s", job.id, e)
+
+    def _write_run_state(self, job: ScheduleJob) -> None:
+        """Save a run's outcome without undoing edits made while it ran.
+
+        Uses the store's ``record_run_state`` when available; third-party
+        stores without it keep the previous whole-object ``update``.
+        """
+        record = getattr(self._store, "record_run_state", None)
+        if callable(record):
+            record(job)
         else:
             self._store.update(job)
 

@@ -14,6 +14,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
@@ -78,6 +80,93 @@ def test_scheduled_delivery_routes_through_router():
 
     assert gw.delivery_router is not None
     assert bot.sends == [("-100123", "daily report", None)]
+
+
+@pytest.mark.parametrize("interruption", ["retry", "restart", "cancel"])
+async def test_scheduled_telegram_resumes_after_confirmed_chunks(tmp_path, monkeypatch, interruption):
+    from unittest.mock import AsyncMock
+
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots._resilience import BackoffPolicy
+    from praisonai_bot.bots.telegram import TelegramBot
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    successes = []
+    attempts = []
+    fail = True
+
+    async def send_message(**kwargs):
+        text = kwargs["text"]
+        attempts.append(text)
+        assert len(text) <= 20
+        assert kwargs["message_thread_id"] == 42
+        if text == "third part three" and fail:
+            if interruption == "cancel":
+                raise asyncio.CancelledError
+            raise ConnectionError("connection reset")
+        successes.append(text)
+        return SimpleNamespace(message_id=len(successes))
+
+    def gateway(limit):
+        bot = TelegramBot("offline-test", config=BotConfig(max_message_length=limit))
+        bot._application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+        bot._outbound_backoff = BackoffPolicy(max_attempts=1)
+        bot._outbound_dlq = SimpleNamespace(enqueue_outbound=AsyncMock())
+        gw = _make_gateway_with_bot(bot, outbox_path=tmp_path / "outbox.sqlite")
+        gw.delivery_router._rate_limiter_for = lambda platform: None
+        return gw, bot._outbound_dlq
+
+    text = "first part one\n\nsecond part two\n\nthird part three"
+    delivery = SimpleNamespace(
+        channel="telegram", channel_id="123", thread_id="42", continuable=False,
+    )
+    first, first_dlq = gateway(20)
+    if interruption == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await first._deliver_scheduled_result(delivery, text)
+    else:
+        assert await first._deliver_scheduled_result(delivery, text) is False
+    assert successes == ["first part one", "second part two"]
+    first_dlq.enqueue_outbound.assert_not_awaited()
+
+    fail = False
+    retry, _ = gateway(40) if interruption != "retry" else (first, first_dlq)
+    assert await retry._deliver_scheduled_result(delivery, text) is True
+    assert await retry._deliver_scheduled_result(delivery, text) is True
+    assert successes == ["first part one", "second part two", "third part three"]
+    assert attempts == ["first part one", "second part two", "third part three", "third part three"]
+
+
+@pytest.mark.parametrize(
+    "text, chunk",
+    [("```\n" + "`" * 200, "```\n\n```"), ("report" + "\n" * 200, "report")],
+    ids=["empty fence", "trailing blank lines"],
+)
+def test_scheduled_delivery_sends_the_only_chunk_of_an_over_cap_text(text, chunk):
+    """The chunk is sent, not the original text, also by a retry after a restart."""
+    path = _fresh_outbox_path()
+    delivery = SimpleNamespace(
+        channel="telegram", channel_id="-100123", thread_id=None,
+        session_id="cron_job1",
+    )
+    first, second = _RecordingBot(), _RecordingBot(fail_times=1)
+    restarted = _RecordingBot()
+    for bot in (first, second, restarted):
+        bot.platform_capabilities = SimpleNamespace(
+            max_message_length=100, length_unit="codepoints"
+        )
+
+    asyncio.run(_make_gateway_with_bot(first)._deliver_scheduled_result(delivery, text))
+    assert first.sends == [("-100123", chunk, None)]
+
+    gw = _make_gateway_with_bot(second, outbox_path=path)
+    asyncio.run(gw._deliver_scheduled_result(delivery, text))
+    assert second.sends == []
+    gw = _make_gateway_with_bot(restarted, outbox_path=path)
+    asyncio.run(gw._deliver_scheduled_result(delivery, text))
+    assert restarted.sends == [("-100123", chunk, None)]
 
 
 def test_scheduled_delivery_dedupes_refired_job():

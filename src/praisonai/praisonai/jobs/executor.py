@@ -11,11 +11,12 @@ from typing import Optional, Callable, Any, Dict
 
 from .models import Job, JobStatus
 from .store import JobStore
+from praisonai._errors import _WrapperError
 
 logger = logging.getLogger(__name__)
 
 
-class JobQueueFull(Exception):
+class JobQueueFull(_WrapperError):
     """Raised when the executor is at its admission ceiling.
 
     The router maps this to an HTTP 503 with a ``Retry-After`` header so
@@ -28,6 +29,38 @@ class JobQueueFull(Exception):
         super().__init__(
             f"Job queue is full; retry after {retry_after}s"
         )
+
+
+
+def _without_exit(fn, *args):
+    """Run a job's blocking call; a ``sys.exit`` in CLI code fails the job
+    instead of reaching (and stopping) the server's event loop."""
+    try:
+        return fn(*args)
+    except SystemExit as e:
+        raise RuntimeError(f"job exited with status {e.code}") from None
+
+
+def _count_steps(agent_file: str) -> Optional[int]:
+    """How many steps an agents file asks for, or None if that is not clear."""
+    try:
+        from praisonaiagents.utils.text_file import read_text
+        from ..agents_generator import _normalize_yaml_config, _yaml_safe_load
+
+        # Normalised as for the run: named lists become mappings, and a
+        # top-level ``tasks`` list moves to the agents it names.
+        config = _normalize_yaml_config(_yaml_safe_load(read_text(agent_file)), strict=False)
+        steps = config.get("steps")
+        if isinstance(steps, list) and steps:
+            return len(steps)
+        roles = {**(config.get("agents") or {}), **(config.get("roles") or {})}
+        # A role without tasks gets one, except in a workflow file.
+        least = 0 if config.get("process") == "workflow" else 1
+        return sum(len((role or {}).get("tasks") or ()) or least for role in roles.values()) or None
+    except Exception as e:
+        # Only the type: a YAML error quotes the file, which can hold a key.
+        logger.debug(f"Could not count the steps of {agent_file}: {type(e).__name__}")
+        return None
 
 
 class JobExecutor:
@@ -68,25 +101,6 @@ class JobExecutor:
         # dashboard tabs streaming the same run), so keep a list of callbacks
         # per job and fan-out to all of them.
         self._progress_callbacks: Dict[str, list] = {}
-        # Shared webhook client: reused across every completed job so webhook
-        # POSTs share a keep-alive connection pool instead of doing a fresh TLS
-        # handshake per notification. Constructed lazily and closed on stop().
-        self._webhook_client = None
-        # Guards the lazy construction of ``_webhook_client`` so two concurrent
-        # first-time webhook sends can't each build a client and leak one that
-        # ``stop()`` never closes. Created lazily inside the running loop.
-        self._webhook_client_lock: Optional[asyncio.Lock] = None
-    
-    async def _get_webhook_client(self):
-        """Return the shared webhook client, building it once under a lock."""
-        import httpx
-        if self._webhook_client_lock is None:
-            self._webhook_client_lock = asyncio.Lock()
-        async with self._webhook_client_lock:
-            if self._webhook_client is None:
-                self._webhook_client = httpx.AsyncClient(timeout=30.0)
-            return self._webhook_client
-
     def _get_semaphore(self) -> asyncio.Semaphore:
         """Lazily create semaphore to avoid event loop issues."""
         if self._semaphore is None:
@@ -120,19 +134,6 @@ class JobExecutor:
                 pass
         
         self._running_tasks.clear()
-        
-        # Release the shared webhook connection pool. Take the same lock a send
-        # uses so we never close the client out from under an in-flight POST.
-        if self._webhook_client_lock is not None:
-            async with self._webhook_client_lock:
-                client, self._webhook_client = self._webhook_client, None
-        else:
-            client, self._webhook_client = self._webhook_client, None
-        if client is not None:
-            try:
-                await client.aclose()
-            except Exception as e:
-                logger.warning(f"Error closing webhook client: {e}")
         
         logger.info("JobExecutor stopped")
     
@@ -412,7 +413,7 @@ class JobExecutor:
         await self._notify_progress(job)
         
         # Execute the recipe
-        result = await asyncio.to_thread(execute_resolved_recipe, resolved)
+        result = await asyncio.to_thread(_without_exit, execute_resolved_recipe, resolved)
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
@@ -440,8 +441,10 @@ class JobExecutor:
         
         job.agent_id = job.agent_id or f"yaml:{os.path.basename(agent_file)}"
         
+        total = await asyncio.to_thread(_count_steps, agent_file)
+
         # Update progress
-        job.update_progress(percentage=30.0, step="Running agent workflow")
+        job.update_progress(percentage=30.0, step="Running agent workflow", steps_total=total)
         await self.store.save(job)
         await self._notify_progress(job)
         
@@ -457,12 +460,54 @@ class JobExecutor:
             cli_config.update(job.config)
 
         from ..framework_adapters.registry import get_default_registry
-        result = await arun(
-            agent_file=agent_file,
-            framework=get_default_registry().resolve_or_default(job.framework),
-            cli_config=cli_config or None,
-        )
-        
+
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        stopped = False
+
+        def advance():
+            if stopped or job.is_terminal:  # a worker thread can outlive its run
+                return
+            done = job.steps_completed + 1
+            known = total and done <= total
+            job.update_progress(
+                percentage=30.0 + 60.0 * min(done, total) / total if total else None,
+                step=f"Completed {done} of {total} steps" if known else f"Completed {done} step(s)",
+                steps_completed=done,
+            )
+            changed.set()
+
+        def on_task_complete(_output):
+            # Runs in the worker thread of the step, so only wake the loop.
+            loop.call_soon_threadsafe(advance)
+
+        async def publish():
+            while True:
+                await changed.wait()
+                changed.clear()
+                if stopped:
+                    return
+                try:
+                    await self.store.save(job)
+                    await self._notify_progress(job)
+                except Exception as e:
+                    logger.warning(f"Could not publish progress for {job.id}: {e}")
+
+        publisher = asyncio.create_task(publish())
+        try:
+            result = await arun(
+                agent_file=agent_file,
+                framework=get_default_registry().resolve_or_default(job.framework),
+                cli_config=cli_config or None,
+                task_callback=on_task_complete,
+            )
+        finally:
+            # Let a save in progress end first, so that it cannot replace the
+            # finished, failed or cancelled state that is saved next.
+            stopped = True
+            changed.set()
+            await publisher
+
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
         await self.store.save(job)
@@ -494,7 +539,7 @@ class JobExecutor:
         await self._notify_progress(job)
         
         # Run in executor (blocking call)
-        result = await asyncio.to_thread(praisonai.run)
+        result = await asyncio.to_thread(_without_exit, praisonai.run)
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
@@ -525,19 +570,6 @@ class JobExecutor:
             return
         
         try:
-            # Re-validate immediately before delivery. Submit-time validation
-            # can be stale (jobs run for minutes/hours); an attacker-controlled
-            # DNS record could flip a public answer to an internal one in the
-            # meantime (DNS rebinding / TOCTOU) and exfiltrate ``job.result``.
-            from .models import resolve_validated_webhook_targets
-            try:
-                safe_ips = await asyncio.to_thread(
-                    resolve_validated_webhook_targets, job.webhook_url
-                )
-            except ValueError as exc:
-                logger.warning(f"Webhook target rejected for {job.id}: {exc}")
-                return
-
             payload = {
                 "job_id": job.id,
                 "status": job.status.value,
@@ -546,28 +578,19 @@ class JobExecutor:
                 "completed_at": job.completed_at.isoformat() if job.completed_at else None,
                 "duration_seconds": job.duration_seconds
             }
-
-            # Pin the connection to an address we just screened so the kernel
-            # never re-resolves the hostname (which could return a freshly
-            # rebound internal address between this check and the connect).
-            # We build the request against the original URL (so the Host header
-            # and TLS SNI stay correct), then rewrite only the connect host to
-            # the validated IP and preserve SNI via the ``sni_hostname``
-            # extension.
-            client = await self._get_webhook_client()
-            request = client.build_request(
-                "POST",
-                job.webhook_url,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            original_host = request.url.host
-            request.headers.setdefault("Host", request.url.netloc.decode("ascii"))
-            request.extensions["sni_hostname"] = original_host
-            request.url = request.url.copy_with(host=safe_ips[0])
-            # Never follow redirects: a 3xx to an internal URL must not be
-            # silently chased past the validated target.
-            response = await client.send(request, follow_redirects=False)
+            # Resolved, screened and pinned at delivery time (submit-time
+            # validation can be stale: DNS rebinding); a POST never follows
+            # a redirect.
+            from praisonaiagents.tools.url_safety import UnsafeURLError, safe_fetch
+            try:
+                response = await asyncio.to_thread(
+                    safe_fetch, job.webhook_url, method="POST", json=payload,
+                    headers={"Content-Type": "application/json"}, timeout=30.0,
+                    allow_local=False,
+                )
+            except UnsafeURLError as exc:
+                logger.warning(f"Webhook target rejected for {job.id}: {exc}")
+                return
 
             if response.status_code >= 400:
                 logger.warning(f"Webhook failed for {job.id}: {response.status_code}")

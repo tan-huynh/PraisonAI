@@ -20,7 +20,7 @@ import json
 import base64
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
-from praisonaiagents import Agent, Task, AgentTeam, Memory
+from praisonaiagents import Agent, Task, AgentTeam, Memory, OutputConfig
 
 # Load environment variables from .env.local
 if not load_dotenv(dotenv_path=".env.local"):
@@ -162,9 +162,9 @@ manager_agent = Agent(
     Your primary responsibility is to ensure all agents maintain focus on {domain} throughout the workflow.
     """,
     tools=[],
-    llm="gpt-4o-mini",
-    markdown=True,
-    memory={"short_term": {"target_domain": domain}, "long_term": qdrant_client},
+    model="gpt-6-luna",
+    output=OutputConfig(markdown=True),
+    memory=True,
 )
 
 tool_agent = Agent(
@@ -185,9 +185,9 @@ tool_agent = Agent(
     Remember: You are a specialist for {domain} only. No generic examples or other domains.
     """,
     tools=domain_tools,  # Use domain-aware tools
-    llm="gpt-4o-mini",
-    markdown=True,
-    memory={"short_term": {"target_domain": domain}, "long_term": qdrant_client},
+    model="gpt-6-luna",
+    output=OutputConfig(markdown=True),
+    memory=True,
 )
 
 sr_pentester_agent = Agent(
@@ -207,9 +207,9 @@ sr_pentester_agent = Agent(
     Your expertise is domain-specific to {domain}. All analysis must be relevant to this domain only.
     """,
     tools=[],
-    llm="gpt-4o-mini",
-    markdown=True,
-    memory={"short_term": {"target_domain": domain}, "long_term": qdrant_client},
+    model="gpt-6-luna",
+    output=OutputConfig(markdown=True),
+    memory=True,
 )
 
 ciso_agent = Agent(
@@ -229,9 +229,9 @@ ciso_agent = Agent(
     Your strategic insights must be domain-specific to {domain}. No generic recommendations.
     """,
     tools=[],
-    llm="gpt-4o-mini",
-    markdown=True,
-    memory={"short_term": {"target_domain": domain}, "long_term": qdrant_client},
+    model="gpt-6-luna",
+    output=OutputConfig(markdown=True),
+    memory=True,
 )
 
 # SOLUTION 3: Tasks with Domain Context Parameter
@@ -264,7 +264,7 @@ agents = AgentTeam(
     agents=[manager_agent, tool_agent, sr_pentester_agent, ciso_agent],
     tasks=[tool_query_task, pentester_analysis_task, ciso_review_task],
     process="hierarchical",
-    manager_llm="gpt-4o-mini",
+    manager_llm="gpt-6-luna",
     memory={
         "backend": "sqlite",
         "config": {

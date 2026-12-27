@@ -9,7 +9,7 @@ This enables:
 
 These protocols are lightweight and have zero performance impact.
 """
-from typing import Protocol, runtime_checkable, Optional, Any, AsyncIterator, Dict, List
+from typing import Protocol, runtime_checkable, Optional, Any, AsyncIterator, Callable, Dict, List
 from enum import Enum
 from dataclasses import dataclass
 
@@ -259,7 +259,7 @@ class HttpLauncherProtocol(Protocol):
     Example:
         ```python
         class FastAPILauncher:
-            def launch(self, agent, path="/", port=8000, host="0.0.0.0", debug=False):
+            def launch(self, agent, path="/", port=8000, host="127.0.0.1", debug=False):
                 # FastAPI implementation
                 pass
         
@@ -274,7 +274,7 @@ class HttpLauncherProtocol(Protocol):
         agent: Any,
         path: str = "/",
         port: int = 8000,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         debug: bool = False
     ) -> None:
         """
@@ -284,7 +284,7 @@ class HttpLauncherProtocol(Protocol):
             agent: The agent instance to serve
             path: API endpoint path (default: '/')
             port: Server port (default: 8000)
-            host: Server host (default: '0.0.0.0')
+            host: Server host (default: '127.0.0.1')
             debug: Enable debug mode (default: False)
         """
         ...
@@ -305,7 +305,7 @@ class McpLauncherProtocol(Protocol):
         agent: Any,
         path: str = "/",
         port: int = 8000,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         debug: bool = False
     ) -> None:
         """
@@ -315,7 +315,7 @@ class McpLauncherProtocol(Protocol):
             agent: The agent instance to serve
             path: Base path for MCP endpoints
             port: Server port (default: 8000)
-            host: Server host (default: '0.0.0.0')
+            host: Server host (default: '127.0.0.1')
             debug: Enable debug mode (default: False)
         """
         ...
@@ -553,17 +553,19 @@ class AgentSteeringProtocol(Protocol):
     allowing real-time message injection during execution.
     """
     
-    def steer(self, message: str, priority: int = 5) -> str:
+    def steer(self, message: str, priority: int = 5, *, source: Optional[str] = None) -> str:
         """
         Send a steering message to the agent during execution.
-        
+
         This can be called while the agent is running to provide
         real-time guidance or course corrections.
-        
+
         Args:
             message: The steering message
             priority: Message priority (higher = more urgent)
-            
+            source: Name of the outside system the message comes from, if it
+                is external data instead of user guidance
+
         Returns:
             Message ID for tracking
         """
@@ -584,6 +586,52 @@ class AgentSteeringProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class RealtimeSessionProtocol(Protocol):
+    """Protocol for bidirectional multimodal realtime sessions.
+
+    Defines the minimal async transport contract for streaming text, audio,
+    video/screen frames, and tool outputs to a realtime model session while
+    receiving asynchronous events via ``on_event``.
+    """
+
+    async def connect(self) -> None:
+        """Open the realtime session connection."""
+        ...
+
+    async def disconnect(self) -> None:
+        """Close the realtime session connection and release resources."""
+        ...
+
+    async def send_text(self, text: str) -> None:
+        """Send a text utterance or instruction into the active session."""
+        ...
+
+    async def send_audio(self, pcm_bytes: bytes, sample_rate: int = 16000) -> None:
+        """Send raw PCM audio bytes into the active session."""
+        ...
+
+    async def send_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+    ) -> None:
+        """Send an encoded image/frame into the active session."""
+        ...
+
+    async def send_tool_result(self, tool_call_id: str, output: Any) -> None:
+        """Return a tool execution output matching ``tool_call_id``."""
+        ...
+
+    async def cancel_response(self) -> None:
+        """Cancel or interrupt the model's currently streaming response."""
+        ...
+
+    def on_event(self, callback: Callable[[Any], Any]) -> None:
+        """Register a callback invoked for each incoming realtime event."""
+        ...
+
+
 __all__ = [
     'AgentProtocol',
     'RunnableAgentProtocol', 
@@ -594,6 +642,7 @@ __all__ = [
     'HttpLauncherProtocol',
     'McpLauncherProtocol',
     'ManagedBackendProtocol',
+    'RealtimeSessionProtocol',
     'SteeringPriority',
     'SteeringMessage',
     'MessageSteeringProtocol',

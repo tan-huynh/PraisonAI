@@ -8,11 +8,15 @@ Provides both legacy API (classify_error) and new structured classification
 (classify_llm_error) with explicit recovery routing hints.
 """
 
+import errno as _errno
 import re
+import math
 import random
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
+
+from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
 
 __all__ = [
     "ErrorCategory",
@@ -21,6 +25,8 @@ __all__ = [
     "classify_llm_error",
     "should_retry", 
     "is_replay_unsafe",
+    "is_replay_unsafe_chain",
+    "is_unverified_stream_error",
     "get_retry_delay",
     "extract_retry_after",
     "get_error_context",
@@ -54,6 +60,12 @@ class LLMErrorClassification:
     user_message: str             # Human-readable hint for the end user
 
 
+def _in_order(*parts: str) -> str:
+    """``first.*second.*...`` as a pattern that finds each part once per line, so long text is read once."""
+    found = "".join(rf"(?=(.*?{part}))\{i}" for i, part in enumerate(parts[:-1], 1))
+    return rf"(?m)^{found}.*{parts[-1]}"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
@@ -84,25 +96,25 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"401", 
         r"403",
         r"invalid.?api.?key",
-        r"api.?key.*invalid",
+        _in_order("api.?key", "invalid"),
         r"permission.?denied", 
         r"access.?denied",
         r"forbidden",
         r"unauthorized",
         r"invalid.?token",
-        r"expired.*token",
+        _in_order("expired", "token"),
     ],
     
     ErrorCategory.INVALID_REQUEST: [
-        r"invalid.*request",
+        _in_order("invalid", "request"),
         r"bad.?request",
         r"400",
         r"malformed",
-        r"invalid.*parameter",
-        r"unsupported.*model",
-        r"model.*not.*found",
-        r"validation.*error",
-        r"schema.*error",
+        _in_order("invalid", "parameter"),
+        _in_order("unsupported", "model"),
+        _in_order("model", "not", "found"),
+        _in_order("validation", "error"),
+        _in_order("schema", "error"),
     ],
     
     ErrorCategory.TRANSIENT: [
@@ -113,13 +125,127 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"bad.?gateway", 
         r"service.?unavailable",
         r"gateway.?timeout",
-        r"connection.*error",
-        r"network.*error",
-        r"temporary.*unavailable",
+        _in_order("connection", "error"),
+        _in_order("network", "error"),
+        _in_order("temporary", "unavailable"),
         r"server.?overload",
         r"retry.?after",
     ],
 }
+
+
+def is_shutdown_error(error: object) -> bool:
+    """True if a call was cut off because the process is stopping (e.g. Ctrl-C mid-call).
+
+    Retrying fails the same way, and it is not a model failure worth a panel.
+    """
+    return "cannot schedule new futures after" in str(error)
+
+
+def is_programming_error(error: Exception) -> bool:
+    """True if a call failed on a mistake in the code (e.g. a wrong argument), which a retry repeats.
+
+    An error with an HTTP status, or marked ``is_retryable = True``, does not count.
+    ``ValueError``, ``KeyError`` and ``IndexError`` are left out on purpose: one
+    malformed provider answer can cause them, and a second try can succeed.
+    """
+    return (isinstance(error, (TypeError, NameError, AttributeError, ImportError))
+            and _extract_status_code(error) is None
+            and getattr(error, "is_retryable", None) is not True)
+
+
+def is_unverified_stream_error(exc: BaseException) -> bool:
+    """True when OpenAI rejects ``stream=True`` for an unverified organization."""
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if "must be verified to stream" in msg or ("verified" in msg and "stream" in msg and "organization" in msg):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _refuses_to_stream(exc: BaseException, params: Dict) -> bool:
+    """True when the server may take the request ``params``, but not as a stream.
+
+    A 400 or 422 counts only when it names the stream. Others are wrong in themselves.
+    """
+    status = _extract_status_code(exc)
+    return bool(params.get("stream")) and (status in (405, 406, 415, 501) or (
+        status in (400, 422) and re.search(r"\bstream", str(exc), re.IGNORECASE) is not None))
+
+
+def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    """The request ``params`` without streaming, or None when ``exc`` does not call for that."""
+    plain = {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
+    if not is_unverified_stream_error(exc):
+        return plain if _refuses_to_stream(exc, params) else None
+    seen = getattr(owner, "_unverified_stream_logged", None)
+    if seen is None:
+        seen = set()
+        setattr(owner, "_unverified_stream_logged", seen)
+    if model not in seen:
+        seen.add(model)
+        log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
+    return plain
+
+
+def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:
+    """True if nothing accepted the connection (``ConnectionRefusedError`` in the chain).
+
+    An async connect to a name with several addresses (``localhost``: IPv6 and
+    IPv4) reports an exception group; it counts when every attempt was refused.
+    """
+    seen = 0
+    while exc is not None and seen < 8 and _depth < 4:
+        if isinstance(exc, ConnectionRefusedError):
+            return True
+        # An error with a status code may be a server's answer (a proxy's 502
+        # "connection refused") or a wrapper around a real refusal (litellm):
+        # do not trust its text, keep walking to the cause.
+        if getattr(exc, "status_code", None) is None and "connection refused" in str(exc).lower():
+            return True
+        group = getattr(exc, "exceptions", None)
+        if isinstance(group, (list, tuple)) and group:
+            return all(_is_connection_refused(e, _depth + 1) for e in group)
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
+
+
+# The request could not leave this host (DNS failure, no route): no provider saw
+# it, so retrying for longer than the general budget is safe (#6636). Refused
+# connections and mid-response resets are deliberately not listed here.
+_UNREACHABLE_ERRNOS = frozenset({
+    getattr(_errno, name) for name in ("ENETUNREACH", "EHOSTUNREACH", "ENETDOWN")
+    if hasattr(_errno, name)
+})
+_UNREACHABLE_TEXT = re.compile(
+    r"temporary failure in name resolution|name or service not known|"
+    r"nodename nor servname|getaddrinfo failed|enotfound|eai_again|"
+    r"network is unreachable|no route to host|enetunreach|ehostunreach",
+    re.IGNORECASE,
+)
+
+
+def _is_unreachable(exc: BaseException, _depth: int = 0) -> bool:
+    """True if the request failed before reaching any server (DNS / no route)."""
+    seen = 0
+    while exc is not None and seen < 8 and _depth < 4:
+        if type(exc).__name__ == "gaierror":
+            return True
+        if isinstance(exc, OSError) and exc.errno in _UNREACHABLE_ERRNOS:
+            return True
+        # An error with a status code is a server's answer, except litellm's
+        # APIConnectionError, which carries a synthetic 500.
+        if (getattr(exc, "status_code", None) is None
+                or type(exc).__name__ == "APIConnectionError") and _UNREACHABLE_TEXT.search(str(exc)):
+            return True
+        group = getattr(exc, "exceptions", None)
+        if isinstance(group, (list, tuple)) and group:
+            return all(_is_unreachable(e, _depth + 1) for e in group)
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
 
 
 def classify_llm_error(
@@ -151,7 +277,21 @@ def classify_llm_error(
     from .retry_utils import jittered_backoff
     
     error_str = str(exc).lower()
-    
+
+    # A refused connection means no server is listening: retrying the same
+    # endpoint only delays the error (P-2/G-12), so it is not retryable. A
+    # fallback to another model is still allowed.
+    if _is_connection_refused(exc) and not is_hook_failure(exc):
+        return LLMErrorClassification(
+            error_category="overloaded",
+            is_retryable=False,
+            should_compress_context=False,
+            should_rotate_credential=False,
+            should_fallback_model=True,
+            backoff_seconds=0.0,
+            user_message=f"Could not connect to {provider}: connection refused. Is the server running and the base URL right?",
+        )
+
     # Use existing classification as base
     category = classify_error(exc)
     
@@ -359,12 +499,71 @@ def _extract_status_code(error: Exception) -> Optional[int]:
     return None
 
 
+def _is_fatal_model_error(error: BaseException) -> bool:
+    """True when ``error`` means the model doesn't exist (404 / model not found).
+
+    Such an error fails the same way on every call, so it must reach the caller
+    instead of being turned into a ``None`` reply (#5956). Other invalid
+    requests, auth, rate-limit and transient errors keep today's behaviour.
+    """
+    from ..errors import LLMError
+    if isinstance(error, LLMError) and not error.is_retryable and error.error_category == "model_not_found":
+        return True
+    if _extract_status_code(error) == 404 or any(
+        cls.__name__ == "NotFoundError" for cls in type(error).__mro__
+    ):
+        return True
+    # LLM.get_response wraps provider errors (``raise LLMResponseError(...) from e``)
+    return error.__cause__ is not None and _is_fatal_model_error(error.__cause__)
+
+
 # Status codes that some providers overload to encode a more specific
 # condition (e.g. OpenAI returns ``context_length_exceeded`` as an HTTP 400).
 # For these we let the message text refine the classification before falling
 # back to the generic bucket, so context overflow still triggers compression
 # and auth failures are not retried as invalid requests.
 _AMBIGUOUS_STATUS_CODES = frozenset({400})
+
+# Provider error codes for an unfunded / disabled account (OpenAI-style).
+_BILLING_CODES = frozenset({
+    "insufficient_quota", "billing_not_active", "billing_hard_limit_reached",
+    "credit_balance_exhausted",
+})
+
+
+def _has_billing_code(*values: object) -> bool:
+    return any(isinstance(value, str) and value.lower() in _BILLING_CODES for value in values)
+
+
+def _is_billing_error(error: BaseException) -> bool:
+    """True when the provider's structured error code says the account cannot pay."""
+    return _has_billing_code(getattr(error, "code", None), getattr(error, "type", None))
+
+
+def _is_billing_response(response) -> bool:
+    """:func:`_is_billing_error` for an HTTP response whose body has been read; False if it is not JSON."""
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RuntimeError):  # RuntimeError: not read yet, or nested too deep
+        return False
+    error = body.get("error", body) if isinstance(body, dict) else None  # as the SDK reads it
+    return isinstance(error, dict) and _has_billing_code(error.get("code"), error.get("type"))
+
+
+def _is_missing_scope_error(error: BaseException) -> bool:
+    """True when OpenAI accepted the key but its permissions leave out this endpoint.
+
+    The answer is a 401 whose code is ``missing_scope`` or, just as often, null,
+    so its fixed wording counts too: "You have insufficient permissions for this
+    operation. Missing scopes: api.responses.write."
+    """
+    code, message = getattr(error, "code", None), str(error).lower()
+    if code == "invalid_api_key" or "invalid_api_key" in message:
+        return False
+    return (code == "missing_scope" or "missing scopes:" in message
+            or "insufficient permissions for this operation" in message)
 
 
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
@@ -383,6 +582,11 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
     Returns ``None`` when neither the exception class hierarchy nor a status
     code yields a match, so the caller can fall back to message matching.
     """
+    # 0. Exhausted credit arrives as a 429 but never succeeds on retry; the
+    #    provider's structured error code says so (not the message text).
+    if _is_billing_error(error):
+        return ErrorCategory.PERMANENT
+
     # 1. HTTP status code is the most stable signal across providers.
     status_code = _extract_status_code(error)
     if status_code is not None and status_code in _STATUS_CODE_CATEGORIES:
@@ -426,13 +630,24 @@ def classify_error(error: Exception) -> ErrorCategory:
         >>> classify_error(Exception("Invalid API key"))
         ErrorCategory.AUTH
     """
+    if is_hook_failure(error):
+        return ErrorCategory.PERMANENT
     # 1. Classify by exception type / status code first (stable across providers).
     typed = _classify_by_type_and_code(error)
     if typed is not None:
         return typed
 
     # 2. Fall back to message/regex matching for plain/unknown exceptions.
-    error_text = f"{type(error).__name__} {error}".lower()
+    # Structured SDK errors append run and agent IDs to their display string.
+    # Digits in those IDs are not provider status codes.
+    from ..errors import PraisonAIError
+
+    message = getattr(error, "message", None) if isinstance(error, PraisonAIError) else None
+    if isinstance(message, str):
+        message = f"[{error.error_category}] {message}"
+    else:
+        message = str(error)
+    error_text = f"{type(error).__name__} {message}".lower()
     
     # Check each category's patterns
     for category, patterns in _ERROR_PATTERNS.items():
@@ -478,6 +693,11 @@ _REPLAY_UNSAFE_EXCEPTION_NAMES = frozenset({
 
 # Signals that a transient failure happened BEFORE the request was dispatched,
 # so the provider provably did not process it — safe to replay automatically.
+# ``sslerror`` is deliberately NOT listed here: the stdlib ``ssl.SSLError`` is
+# also raised for mid-response failures (e.g. "SSL connection reset by peer"),
+# so a bare SSLError class is not proof of a pre-dispatch failure. It is treated
+# as safe only when the message carries an explicit pre-dispatch TLS signal
+# (handshake / certificate verification) and no post-dispatch signal — see below.
 _REPLAY_SAFE_EXCEPTION_NAMES = frozenset({
     "connecttimeout",           # TCP connect never completed
     "connecttimeouterror",      # urllib3 connect timeout
@@ -485,14 +705,14 @@ _REPLAY_SAFE_EXCEPTION_NAMES = frozenset({
     "connecterror",             # httpx connect error (pre-dispatch)
     "newconnectionerror",       # urllib3: connection never established
     "gaierror",                 # DNS resolution failure
-    "sslerror",                 # TLS handshake failure (pre-dispatch)
-    "sslcertverificationerror",
+    "sslcertverificationerror", # certificate verification fails before dispatch
 })
 
 _REPLAY_UNSAFE_MESSAGE_PATTERNS = (
     r"read.?timed?.?out",
     r"read.?timeout",
     r"connection.?reset",
+    r"reset.?by.?peer",
     r"peer.?closed",
     r"incomplete.?read",
     r"chunked",
@@ -500,6 +720,25 @@ _REPLAY_UNSAFE_MESSAGE_PATTERNS = (
     r"server.?disconnected",
 )
 
+# Phase-specific pre-dispatch signals. The TLS handshake and certificate
+# verification both complete *before* any request byte is written, so a failure
+# naming either phase is pre-dispatch even when it also mentions a reset or
+# disconnect (e.g. "connection reset by peer during TLS handshake"). These win
+# over the generic post-dispatch patterns below, which otherwise match the bare
+# "reset"/"disconnect" token. Kept deliberately narrow — only phases that are
+# provably pre-request — so a true mid-response reset stays replay-unsafe.
+_REPLAY_SAFE_PHASE_PATTERNS = (
+    r"handshake",
+    r"certificate.?verif",
+    r"certificate.?verify.?failed",
+    r"cert.?verif",
+)
+
+# Explicit pre-dispatch signals. These establish that the request never reached
+# the provider (connect never completed, TLS handshake/certificate failed) and
+# therefore win even over a generic transport label. A bare "tls"/"ssl" token is
+# intentionally excluded: a transport label alone does not prove pre-dispatch
+# failure, and matching it would mask a post-dispatch read/reset signal.
 _REPLAY_SAFE_MESSAGE_PATTERNS = (
     r"connect.?timed?.?out",
     r"connection.?timed?.?out",
@@ -507,26 +746,56 @@ _REPLAY_SAFE_MESSAGE_PATTERNS = (
     r"name.?resolution",
     r"failed.?to.?resolve",
     r"getaddrinfo",
-    r"ssl",
-    r"handshake",
-    r"tls",
-)
+) + _REPLAY_SAFE_PHASE_PATTERNS
 
 
 def is_replay_unsafe(error: Exception) -> bool:
     """Return True if replaying the request could double-execute the turn.
 
     Distinguishes *pre-dispatch* failures (the request provably never reached
-    the provider — DNS/connect/TLS failures) which are safe to replay, from
-    *post-dispatch* failures (read timeout, connection reset mid-response) where
-    the provider may already have produced output and any side-effecting tool
-    calls may already have run. Post-dispatch failures are replay-unsafe.
+    the provider — DNS/connect failures, TLS handshake and certificate
+    verification failures) which are safe to replay, from *post-dispatch*
+    failures (read timeout, connection reset mid-response) where the provider
+    may already have produced output and any side-effecting tool calls may
+    already have run. Post-dispatch failures are replay-unsafe.
+
+    A generic TLS/SSL transport label does NOT establish a pre-dispatch failure:
+    ``ssl.SSLError`` is raised both for handshake failures (pre-dispatch) and for
+    mid-response read/reset failures (post-dispatch). So an explicit post-dispatch
+    signal (read timeout, connection reset) always wins over the transport label,
+    while explicit connect-timeout, TLS handshake and certificate-verification
+    signals remain safe.
+
+    A *phase-specific* pre-dispatch signal (TLS handshake, certificate
+    verification) is the one exception that wins over a post-dispatch token: both
+    phases complete before any request byte is written, so a reset or disconnect
+    *during the handshake* (e.g. "connection reset by peer during TLS handshake")
+    is pre-dispatch and safe to replay, not a mid-response failure.
 
     Defaults to ``False`` (safe/retryable) for ambiguous transient errors so
     existing auto-retry behaviour is preserved unless a post-dispatch signal is
     present. Callers should only block the retry when the turn is side-effecting.
     """
-    # 1. Exception type (walk the MRO to catch provider subclasses) — most stable.
+    error_text = f"{type(error).__name__} {error}".lower()
+
+    # 1. A phase-specific pre-dispatch signal (TLS handshake / certificate
+    #    verification) wins first: these phases finish before any request byte is
+    #    sent, so a reset/disconnect naming the handshake is pre-dispatch and
+    #    safe to replay — it must not be masked by the post-dispatch patterns.
+    for pattern in _REPLAY_SAFE_PHASE_PATTERNS:
+        if re.search(pattern, error_text):
+            return False
+
+    # 2. An explicit post-dispatch signal in the message wins next — even when
+    #    the error is an SSLError or carries a generic TLS/SSL label. A read
+    #    timeout or connection reset means bytes were already on the wire.
+    for pattern in _REPLAY_UNSAFE_MESSAGE_PATTERNS:
+        if re.search(pattern, error_text):
+            return True
+
+    # 3. Exception type (walk the MRO to catch provider subclasses) — stable, and
+    #    checked only after ruling out a post-dispatch message signal above so a
+    #    mid-response SSLError is not misclassified as a pre-dispatch handshake.
     for cls in type(error).__mro__:
         name = cls.__name__.lower()
         if name in _REPLAY_SAFE_EXCEPTION_NAMES:
@@ -534,15 +803,34 @@ def is_replay_unsafe(error: Exception) -> bool:
         if name in _REPLAY_UNSAFE_EXCEPTION_NAMES:
             return True
 
-    # 2. Message text — pre-dispatch signals win over the generic "timeout".
-    error_text = f"{type(error).__name__} {error}".lower()
+    # 4. Explicit pre-dispatch message signals (connect timeout, handshake,
+    #    certificate verification) establish the request never reached the
+    #    provider — safe to replay.
     for pattern in _REPLAY_SAFE_MESSAGE_PATTERNS:
         if re.search(pattern, error_text):
             return False
-    for pattern in _REPLAY_UNSAFE_MESSAGE_PATTERNS:
-        if re.search(pattern, error_text):
-            return True
 
+    return False
+
+
+def is_replay_unsafe_chain(error: BaseException) -> bool:
+    """Like :func:`is_replay_unsafe` but also inspects the exception cause chain.
+
+    A streaming attempt often re-raises a post-dispatch failure wrapped in a
+    generic exception (``raise Exception(...) from read_timeout``), so the
+    replay-unsafe signal lives on ``__cause__``/``__context__`` rather than the
+    outermost exception. Returning ``True`` when *any* link in the chain is
+    replay-unsafe keeps a wrapped read timeout from being silently replayed by a
+    higher-level fallback. A pre-dispatch (replay-safe) link does not override an
+    unsafe one found elsewhere in the chain; the chain is unsafe if any link is.
+    """
+    seen: set = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if is_replay_unsafe(current):
+            return True
+        current = current.__cause__ or current.__context__
     return False
 
 
@@ -642,9 +930,17 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
-                return min(float(retry_after), cap_seconds)
+                delay = float(retry_after)
+                if math.isfinite(delay) and delay >= 0:
+                    return min(delay, cap_seconds)
             except (ValueError, TypeError):
                 # Not a plain delta-seconds value — RFC 7231 also permits an
                 # HTTP-date. Parse it so a provider that sends an absolute reset
@@ -658,24 +954,44 @@ def extract_retry_after(
     # 2. Some SDKs expose a numeric ``retry_after`` attribute directly.
     retry_after_attr = getattr(error, "retry_after", None)
     if isinstance(retry_after_attr, (int, float)):
-        return min(float(retry_after_attr), cap_seconds)
+        try:
+            delay = float(retry_after_attr)
+        except OverflowError:
+            delay = float("inf")
+        if math.isfinite(delay) and delay >= 0:
+            return min(delay, cap_seconds)
 
     error_str = str(error)
     
     # 3. Fall back to parsing common Retry-After patterns from the message.
+    #    Capture the full signed token so a negative hint (e.g. "-3600 seconds")
+    #    is rejected by the finite/non-negative check below instead of being
+    #    silently read as a positive delay. Match a whole numeric token so
+    #    leading-dot fractions, exponents and malformed suffixes cannot be
+    #    mistaken for an unrelated positive integer.
+    # A period may terminate a sentence, but may not split an embedded token.
+    number = (
+        r"(?<![\w.+-])([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)"
+        r"(?![\deE+-]|\.(?!\s|$|[\"')\]}])|\.\s*(?:seconds?|s)\b)"
+    )
     patterns = [
-        r"retry.?after[:\s]+(\d+)",
-        r"retry[:\s]+(\d+)",
-        r"wait[:\s]+(\d+)",
-        r"(\d+).*second",
+        # Quoted duration values must close immediately after the unit.
+        r'"?retryDelay"?\s*:\s*"' + number + r's"',
+        r'"?retryDelay"?\s*:\s*' + number + r's(?=$|[\s,;}\]])',
+        r"try again in\s+" + number,
+        r"retry.?after[:\s]+" + number,
+        r"retry[:\s]+" + number,
+        r"wait[:\s]+" + number,
+        number + r"\s*second",
     ]
     
     for pattern in patterns:
-        match = re.search(pattern, error_str, re.IGNORECASE)
-        if match:
+        # Invalid earlier hints must not hide a later valid hint of this form.
+        for match in re.finditer(pattern, error_str, re.IGNORECASE):
             try:
                 delay = float(match.group(1))
-                return min(delay, cap_seconds)
+                if math.isfinite(delay) and delay >= 0:
+                    return min(delay, cap_seconds)
             except (ValueError, IndexError):
                 continue
     

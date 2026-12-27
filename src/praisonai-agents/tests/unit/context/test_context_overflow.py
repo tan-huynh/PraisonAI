@@ -8,6 +8,7 @@ TDD: These tests define the expected behavior for:
 4. Tool output limits
 """
 
+import pytest
 
 
 class TestContextConfigRecipePreset:
@@ -134,6 +135,89 @@ class TestEmergencyTruncation:
         # Allow some margin for system message preservation
         assert result_tokens <= target_tokens * 1.5
 
+    @pytest.mark.parametrize("body", ["字" * 200, "word " * 200])
+    def test_emergency_truncate_counts_marker_and_message_overhead(self, body):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        prompt = "START " + body + " END"
+        user = {"role": "user", "name": "client", "content": prompt}
+
+        result = manager.emergency_truncate([user], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0]["content"].startswith("START ")
+        assert result[0]["content"].endswith(" END")
+        assert result[0]["content"].count(" END") == 1
+        assert result[0]["name"] == "client"
+        assert user["content"] == prompt
+
+    def test_emergency_truncate_shortens_long_text_parts(self):
+        """A prompt with attachments is a list of parts; its long texts must shrink too."""
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        question = {"type": "text", "text": "What do these files say?"}
+        files = [{"type": "text", "text": f"START {body} END"} for body in ("字" * 900, "word " * 900)]
+        image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        user = {"role": "user", "content": [question, *files, image]}
+
+        result = manager.emergency_truncate([user], target_tokens=400)
+
+        assert estimate_messages_tokens(result) <= 400
+        parts = result[0]["content"]
+        assert (parts[0], parts[3]) == (question, image)
+        for part, original in zip(parts[1:3], files):
+            assert part["text"].startswith("START ")
+            assert part["text"].endswith(" END")
+            assert len(part["text"]) < len(original["text"])
+        assert files[0]["text"] == "START " + "字" * 900 + " END"
+
+    def test_emergency_truncate_reserves_room_for_system_and_recent_turn(self):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        system = {"role": "system", "content": "Be concise."}
+        older = {"role": "user", "content": "example " * 200}
+        latest = {"role": "user", "content": "Summarize it."}
+
+        result = manager.emergency_truncate([system, older, latest], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0] == system
+        assert "showing first/last portions" in result[1]["content"]
+        assert result[-1] == latest
+
+    def test_emergency_truncate_skips_orphan_tool_results(self):
+        """A budget cut must not start the transcript on a tool result."""
+        from praisonaiagents.context import ContextManager
+
+        manager = ContextManager(model="gpt-4o-mini")
+
+        calls = [
+            {"id": i, "type": "function",
+             "function": {"name": "search", "arguments": "q " * 1000}}
+            for i in ("call_1", "call_2")
+        ]
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Search twice."},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "call_1", "content": "first"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second"},
+            {"role": "user", "content": "Now summarize."},
+        ]
+
+        truncated = manager.emergency_truncate(messages, 100)
+
+        assert truncated == [messages[0], messages[-1]]
+
 
 class TestApplyContextManagementFallback:
     """Regression tests for issue #4240.
@@ -246,8 +330,8 @@ class TestToolOutputLimits:
 class TestMessageDeduplication:
     """Tests for message deduplication in ContextManager."""
     
-    def test_deduplicate_messages_removes_duplicates(self):
-        """Should remove duplicate content from messages."""
+    def test_deduplicate_messages_preserves_tool_results(self):
+        """Identical tool results still belong to separate calls."""
         from praisonaiagents.context import ContextManager
         
         manager = ContextManager(model="gpt-4o-mini")
@@ -263,8 +347,7 @@ class TestMessageDeduplication:
         
         deduped = manager._deduplicate_messages(messages)
         
-        # Should have removed one duplicate
-        assert len(deduped) == 4
+        assert deduped == messages
     
     def test_deduplicate_preserves_system_messages(self):
         """Should always keep system messages."""
@@ -379,6 +462,141 @@ class TestSessionDeduplicationCache:
         # After clear, same hash should not be duplicate
         is_dup = cache.check_and_add("hash1", "agent3", 100)
         assert is_dup is False
+
+    def test_session_cache_same_agent_not_duplicate(self):
+        """An agent's own previously registered history must not be treated as a duplicate."""
+        from praisonaiagents.context import SessionDeduplicationCache
+
+        cache = SessionDeduplicationCache()
+        assert cache.check_and_add("hash1", "agent1", 500) is False
+        assert cache.check_and_add("hash1", "agent1", 500) is False
+        assert cache.get_stats()["duplicates_prevented"] == 0
+        assert cache.get_stats()["tokens_saved"] == 0
+
+        # A different agent with the same hash is still detected as cross-agent duplicate.
+        assert cache.check_and_add("hash1", "agent2", 500) is True
+        assert cache.get_stats()["duplicates_prevented"] == 1
+        assert cache.get_stats()["tokens_saved"] == 500
+
+    def test_shared_cache_still_compacts_on_second_call_and_keeps_own_history(self):
+        """Regression for #7777 Gap 2: shared session cache must not drop an agent's own
+        earlier turns or bypass auto-compaction on the second LLM request."""
+        from praisonaiagents.context.manager import (
+            ContextManager,
+            SessionDeduplicationCache,
+        )
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        def blob(tag: str, n: int) -> str:
+            return f"{tag}: " + " ".join(f"{tag}-fact-{i}" for i in range(n))
+
+        # Part A: plain over-budget chat history must still compact on call 2.
+        hist = []
+        for i in range(6):
+            hist.append({"role": "user", "content": blob(f"Q{i}", 4000)})
+            hist.append({"role": "assistant", "content": blob(f"A{i}", 4000)})
+
+        cm_a = ContextManager(
+            model="gpt-4o-mini",
+            agent_name="worker_a",
+            session_cache=SessionDeduplicationCache(),
+        )
+        r1 = cm_a.process(
+            messages=hist + [{"role": "user", "content": "follow-up 1"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        r2 = cm_a.process(
+            messages=hist + [{"role": "user", "content": "follow-up 2"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        assert r1["optimized"] is True
+        assert r2["optimized"] is True
+        assert estimate_messages_tokens(r2["messages"]) <= cm_a._budget.history_budget
+
+        # Part B: tool-heavy history must keep the agent's own TASK-SPEC and PLAN turns.
+        tool_hist = [
+            {"role": "user", "content": blob("TASK-SPEC", 300)},
+            {"role": "assistant", "content": blob("PLAN", 300)},
+        ]
+        for i in range(30):
+            tool_hist.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"c{i}",
+                            "type": "function",
+                            "function": {"name": "fetch", "arguments": "{}"},
+                        }
+                    ],
+                }
+            )
+            tool_hist.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": f"c{i}",
+                    "name": "fetch",
+                    "content": blob(f"page{i}", 900),
+                }
+            )
+
+        cm_b = ContextManager(
+            model="gpt-4o-mini",
+            agent_name="worker_b",
+            session_cache=SessionDeduplicationCache(),
+        )
+        cm_b.process(
+            messages=tool_hist + [{"role": "user", "content": "follow-up 1"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        out2 = cm_b.process(
+            messages=tool_hist + [{"role": "user", "content": "follow-up 2"}],
+            system_prompt="sys",
+            tools=[],
+        )["messages"]
+        assert any(
+            isinstance(m.get("content"), str) and m["content"].startswith("TASK-SPEC")
+            for m in out2
+        )
+        assert any(
+            isinstance(m.get("content"), str) and m["content"].startswith("PLAN")
+            for m in out2
+        )
+
+    def test_fitting_history_preserves_turns_and_distinct_session_owners(self):
+        from praisonaiagents.context.manager import ContextManager, SessionDeduplicationCache
+
+        cache = SessionDeduplicationCache()
+        first = ContextManager(agent_name="worker", session_cache=cache)
+        second = ContextManager(agent_name="worker", session_cache=cache)
+        paragraph = "Repeated paragraph " + ("details " * 40)
+        history = [
+            {"role": "user", "content": paragraph},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": paragraph},
+            {"role": "user", "content": "latest question"},
+        ]
+
+        first.process(history)
+        prior_hits = cache.get_stats()["duplicates_prevented"]
+        same = first.process(history, system_prompt="Instructions")
+        assert same["messages"] == history
+        assert same["tokens_after"] == same["tokens_before"]
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+
+        assert second.process(history)["messages"] == history
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+        second.config.auto_compact = True
+        second.config.compact_threshold = 0.00001
+        optimized = second.process(history, system_prompt="Instructions")
+        assert optimized["optimized"] is True
+        assert optimized["messages"][-1] == history[-1]
+        assert optimized["tokens_saved"] == optimized["tokens_before"] - optimized["tokens_after"]
+        assert cache.get_stats()["duplicates_prevented"] > prior_hits
 
 
 class TestOverflowRecovery:

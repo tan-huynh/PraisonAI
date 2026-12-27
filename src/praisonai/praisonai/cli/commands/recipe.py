@@ -9,6 +9,24 @@ import typer
 app = typer.Typer(help="Recipe management")
 
 
+def _run_recipe_handler(args: list) -> None:
+    """Dispatch to the recipe feature handler with already-parsed values.
+
+    Calling the handler directly (instead of rebuilding ``sys.argv`` and
+    re-entering the legacy ``PraisonAI().main()``) keeps the legacy global
+    parser from consuming recipe flags such as ``--tools``/``--output``, and
+    surfaces the handler's exit code instead of always exiting 0.
+    """
+    from praisonai_code.cli.legacy.env_security import _load_env_once
+
+    from praisonai.cli.features.recipe import handle_recipe_command
+
+    _load_env_once()
+    exit_code = handle_recipe_command(args)
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
 @app.command("create")
 def recipe_create(
     goal: str = typer.Argument(..., help="Natural language goal for the recipe"),
@@ -28,55 +46,29 @@ def recipe_create(
         praisonai recipe create "Research AI" --agents "researcher:role=AI Researcher,goal=Find papers"
         praisonai recipe create "Research AI" --tools "researcher:internet_search,arxiv"
     """
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'create', goal]
+    args = ['create', goal]
     if output != ".":
-        argv.extend(['--output', output])
+        args.extend(['--output', output])
     if no_optimize:
-        argv.append('--no-optimize')
+        args.append('--no-optimize')
     if iterations != 3:
-        argv.extend(['--iterations', str(iterations)])
+        args.extend(['--iterations', str(iterations)])
     if threshold != 8.0:
-        argv.extend(['--threshold', str(threshold)])
+        args.extend(['--threshold', str(threshold)])
     if agents:
-        argv.extend(['--agents', agents])
+        args.extend(['--agents', agents])
     if tools:
-        argv.extend(['--tools', tools])
+        args.extend(['--tools', tools])
     if agent_types:
-        argv.extend(['--agent-types', agent_types])
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+        args.extend(['--agent-types', agent_types])
+
+    _run_recipe_handler(args)
 
 
 @app.command("list")
 def recipe_list():
     """List available recipes."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'list']
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    _run_recipe_handler(['list'])
 
 
 @app.command("run")
@@ -103,53 +95,34 @@ def recipe_run(
         praisonai recipe run ai-wordpress-post-generator --save --verbose
         praisonai recipe run ai-topic-gatherer --save --name my-test-run --var topic="AI"
     """
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'run', name]
+    args = ['run', name]
     if model:
-        argv.extend(['--model', model])
-    
-    # Pass --var directly to the recipe handler (features/recipe.py)
-    # Don't convert to --workflow-var as that gets consumed by main.py's parser
+        args.extend(['--model', model])
     if var:
-        for v in var:
-            argv.extend(['--var', v])
-    
-    # Forward all flags to the recipe handler
+        for value in var:
+            args.extend(['--var', value])
     if save:
-        argv.append('--save')
+        args.append('--save')
     if trace_name:
-        argv.extend(['--name', trace_name])
+        args.extend(['--name', trace_name])
     if verbose:
-        argv.append('--verbose')
+        args.append('--verbose')
     if output:
-        argv.extend(['--output', output])
+        args.extend(['--output', output])
     if debug:
-        argv.append('--debug')
+        args.append('--debug')
     if profile:
-        argv.append('--profile')
+        args.append('--profile')
     if deep_profile:
-        argv.append('--deep-profile')
+        args.append('--deep-profile')
     if dry_run:
-        argv.append('--dry-run')
+        args.append('--dry-run')
     if force:
-        argv.append('--force')
+        args.append('--force')
     if json_output:
-        argv.append('--json')
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+        args.append('--json')
 
-
+    _run_recipe_handler(args)
 
 
 @app.command("runs")
@@ -237,6 +210,7 @@ def recipe_info(
     from rich.panel import Panel
     from rich.syntax import Syntax
     import yaml
+    from praisonaiagents.utils.text_file import open_text, read_text
     
     console = Console()
     
@@ -280,7 +254,7 @@ def recipe_info(
     # Load agents.yaml
     yaml_path = recipe_path / "agents.yaml"
     try:
-        with open(yaml_path) as f:
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]❌ Error loading recipe: {e}[/red]")
@@ -360,9 +334,7 @@ def recipe_info(
     # Full YAML if verbose
     if verbose:
         console.print("\n[bold]Full YAML:[/bold]")
-        with open(yaml_path) as f:
-            yaml_content = f.read()
-        syntax = Syntax(yaml_content, "yaml", theme="monokai", line_numbers=True)
+        syntax = Syntax(read_text(yaml_path), "yaml", theme="monokai", line_numbers=True)
         console.print(syntax)
     
     # Path
@@ -374,21 +346,7 @@ def recipe_install(
     source: str = typer.Argument(..., help="Recipe source (path or URL)"),
 ):
     """Install a recipe."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'install', source]
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    _run_recipe_handler(['install', source])
 
 
 @app.command("judge")
@@ -403,7 +361,7 @@ def recipe_judge(
     goal: str = typer.Option(None, "--goal", "-g", help="Override recipe goal for evaluation (extracted from YAML if not provided)"),
     chunked: bool = typer.Option(False, "--chunked", help="Use chunked evaluation for large outputs (preserves all content)"),
     no_auto_chunk: bool = typer.Option(False, "--no-auto-chunk", help="Disable automatic chunking (auto-chunk is enabled by default)"),
-    chunk_size: int = typer.Option(8000, "--chunk-size", help="Max characters per chunk (default: 8000)"),
+    chunk_size: int = typer.Option(8000, "--chunk-size", min=1, help="Max characters per chunk (default: 8000)"),
     max_chunks: int = typer.Option(5, "--max-chunks", help="Max chunks per agent (default: 5)"),
     aggregation: str = typer.Option("weighted_average", "--aggregation", help="Score aggregation: weighted_average, average, min, max"),
 ):
@@ -692,7 +650,7 @@ def recipe_serve(
         
     except ImportError as e:
         print(f"❌ Missing dependency: {e}")
-        print("   Install with: pip install praisonai[serve]")
+        print("   Install with: pip install praisonai[api]")
         raise typer.Exit(1)
     except Exception as e:
         print(f"❌ Error: {e}")

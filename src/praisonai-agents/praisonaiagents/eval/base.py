@@ -14,6 +14,18 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+def agent_output(agent: Any, input_text: str) -> str:
+    """Run ``agent`` on ``input_text`` and return its answer as text."""
+    if hasattr(agent, 'chat'):
+        return str(agent.chat(input_text))
+    elif hasattr(agent, 'start'):
+        result = agent.start(input_text)
+        if hasattr(result, 'raw'):
+            return str(result.raw)
+        return str(result)
+    else:
+        raise ValueError("Agent must have 'chat' or 'start' method")
+
 class BaseEvaluator(ABC):
     """
     Abstract base class for all evaluators in PraisonAI Agents.
@@ -102,6 +114,16 @@ class BaseEvaluator(ABC):
         """
         return self.run(**kwargs)
     
+    async def _run_sync_with_async_hooks(self, print_summary: bool = False) -> Any:
+        """Shared body of the evaluators' ``run_async``: the async hooks around
+        the sync ``run()``, then the optional summary."""
+        await self.async_before_run()
+        result = self.run(print_summary=False)
+        await self.async_after_run(result)
+        if print_summary:
+            result.print_summary()
+        return result
+
     def _save_result(self, result: Any) -> None:
         """
         Save evaluation result to file.

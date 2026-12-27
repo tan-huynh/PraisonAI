@@ -2,7 +2,7 @@
 Unit tests for AutoGenerator and WorkflowAutoGenerator classes.
 
 Tests cover:
-- Default model value (gpt-4o-mini)
+- Default model value (capability-ranked OpenAI default when only OPENAI_API_KEY is set)
 - Tools preservation (not replaced with [''])
 - LiteLLM fallback to OpenAI
 - Lazy loading of client
@@ -26,16 +26,33 @@ except ImportError as e:
 
 from pydantic import BaseModel
 
+# Capture the module AutoGenerator actually lives in: other suites purge
+# ``praisonai.*`` from sys.modules, after which string-based
+# ``patch('praisonai.auto.X')`` targets a fresh copy and misses these globals.
+_auto_mod = sys.modules[AutoGenerator.__module__]
+
+
 class DummyModel(BaseModel):
     pass
+
+# Sentinel returned by a mocked capability ranking, so tests assert the
+# zero-config default comes from ModelCatalogue.best_available().
+_RANKED_OPENAI = "gpt-ranked-test"
+
+
+def _patch_best_available():
+    return patch(
+        "praisonai_code.llm.catalogue.ModelCatalogue.best_available",
+        lambda self, provider: _RANKED_OPENAI if provider == "openai" else None,
+    )
 
 class TestAutoGeneratorDefaultModel:
     """Test suite for default model configuration."""
     
     def test_default_model_is_gpt4o_mini(self):
-        """Test that default model is gpt-4o-mini, not gpt-5-nano."""
+        """Zero-config OpenAI default is capability-ranked (not gpt-4o-mini)."""
         # Clear environment variables to test defaults
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, {}, clear=True), _patch_best_available():
             # Set required API key
             os.environ['OPENAI_API_KEY'] = 'test-key'
             
@@ -44,8 +61,7 @@ class TestAutoGeneratorDefaultModel:
                 framework="praisonai"
             )
             
-            # Check that default model is gpt-4o-mini
-            assert generator.config_list[0]['model'] == 'gpt-4o-mini'
+            assert generator.config_list[0]['model'] == _RANKED_OPENAI
     
     def test_model_from_environment_variable(self):
         """Test that MODEL_NAME environment variable is respected."""
@@ -66,6 +82,45 @@ class TestAutoGeneratorDefaultModel:
             )
             
             assert generator.config_list[0]['model'] == 'gpt-4'
+
+
+class TestAutoGeneratorTaskScopedAllowList:
+    """The prompt allow-list is enforced on the model's output (#5904)."""
+
+    def _generator(self):
+        with patch.dict(os.environ, {'OPENAI_API_KEY': 'test-key'}):
+            return AutoGenerator(topic="Summarise a local file", framework="praisonai")
+
+    def test_out_of_scope_tool_is_dropped(self):
+        generator = self._generator()
+        generator._allowed_tools = ["read_file"]
+        with patch.object(generator, "_dangerous_tool_names", return_value=set()):
+            out = generator._enforce_tool_allowlist(
+                {"tools": ["read_file", "scrape_page"]}
+            )
+        assert out["tools"] == ["read_file"]
+
+    def test_no_prompt_allow_list_keeps_tools(self):
+        generator = self._generator()
+        with patch.object(generator, "_dangerous_tool_names", return_value=set()):
+            out = generator._enforce_tool_allowlist(
+                {"tools": ["read_file", "scrape_page"]}
+            )
+        assert out["tools"] == ["read_file", "scrape_page"]
+
+    def test_prompt_fallback_list_is_the_enforced_list(self):
+        # With no recommended tools the prompt falls back to read_file/write_file;
+        # the saved YAML must be filtered by that same list, not left open.
+        generator = self._generator()
+        with patch.object(generator, "_available_tools", return_value=[]), \
+             patch.object(generator, "_discover_tools_for_topic", return_value=[]):
+            prompt = generator.get_user_content()
+        assert "read_file, write_file" in prompt
+        with patch.object(generator, "_dangerous_tool_names", return_value=set()):
+            out = generator._enforce_tool_allowlist(
+                {"tools": ["read_file", "write_file", "scrape_page"]}
+            )
+        assert out["tools"] == ["read_file", "write_file"]
 
 
 class TestAutoGeneratorToolsPreservation:
@@ -203,8 +258,8 @@ class TestAutoGeneratorLiteLLMFallback:
     """Test suite for LiteLLM fallback to OpenAI."""
 
     def test_uses_litellm_when_available(self):
-        with patch('praisonai.auto.is_available', side_effect=lambda x: x == "litellm"):
-            with patch('praisonai.auto._get_litellm') as mock_litellm:
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"):
+            with patch.object(_auto_mod, '_get_litellm') as mock_litellm:
 
                 mock_response = Mock()
                 mock_response.choices = [
@@ -224,6 +279,129 @@ class TestAutoGeneratorLiteLLMFallback:
                 )
 
                 mock_litellm.return_value.completion.assert_called_once()
+
+    def test_litellm_retries_transient_errors(self):
+        class RateLimitError(Exception):
+            status_code = 429
+
+        mock_response = Mock()
+        mock_response.choices = [Mock(message=Mock(content="{}"))]
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm, \
+                patch.object(_auto_mod.asyncio, 'sleep') as mock_sleep:
+            mock_sleep.return_value = None
+            mock_litellm.return_value.completion.side_effect = [
+                RateLimitError("429"), mock_response,
+            ]
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            generator._structured_completion(response_model=DummyModel, messages=[])
+
+            assert mock_litellm.return_value.completion.call_count == 2
+            mock_sleep.assert_called_once_with(1.0)
+
+    def test_litellm_does_not_retry_terminal_errors(self):
+        class AuthenticationError(Exception):
+            status_code = 401
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm:
+            mock_litellm.return_value.completion.side_effect = AuthenticationError("401")
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            with pytest.raises(AuthenticationError):
+                generator._structured_completion(response_model=DummyModel, messages=[])
+
+            mock_litellm.return_value.completion.assert_called_once()
+
+    def test_litellm_retry_exhaustion_falls_back_to_openai(self):
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x in ("litellm", "openai")), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm, \
+                patch.object(_auto_mod.asyncio, 'sleep') as mock_sleep, \
+                patch.object(AutoGenerator, '_get_core_client') as mock_client:
+            mock_sleep.return_value = None
+            mock_litellm.return_value.completion.side_effect = ServiceUnavailableError("503")
+            mock_client.return_value.parse_structured_output.return_value = DummyModel()
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            generator._structured_completion(response_model=DummyModel, messages=[])
+
+            assert mock_litellm.return_value.completion.call_count == 3
+            assert [c.args[0] for c in mock_sleep.call_args_list] == [1.0, 2.0]
+            mock_client.return_value.parse_structured_output.assert_called_once()
+
+    def test_litellm_retry_exhaustion_raises_without_openai(self):
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm, \
+                patch.object(_auto_mod.asyncio, 'sleep') as mock_sleep:
+            mock_sleep.return_value = None
+            mock_litellm.return_value.completion.side_effect = ServiceUnavailableError("503")
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            with pytest.raises(ServiceUnavailableError):
+                generator._structured_completion(response_model=DummyModel, messages=[])
+
+            assert mock_litellm.return_value.completion.call_count == 3
+
+    def test_retry_after_http_date(self):
+        from email.utils import format_datetime
+        from datetime import datetime, timedelta, timezone
+
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
+        exc = Exception("429")
+        exc.response = Mock(headers={"retry-after": when})
+        assert 0 < _auto_mod._retry_after_seconds(exc) <= 10
+
+        exc.response = Mock(headers={"retry-after": "5"})
+        assert _auto_mod._retry_after_seconds(exc) == 5.0
+
+        exc.response = Mock(headers={"retry-after": "garbage"})
+        assert _auto_mod._retry_after_seconds(exc) is None
+
+        exc.response = Mock(headers={"retry-after": "120"})
+        assert _auto_mod._retry_after_seconds(exc) == _auto_mod._LLM_RETRY_MAX_DELAY
+
+    def test_litellm_retry_honours_retry_after_header(self):
+        class RateLimitError(Exception):
+            status_code = 429
+
+        exc = RateLimitError("rate limited")
+        exc.response = Mock(headers={"retry-after": "7"})
+        mock_response = Mock()
+        mock_response.choices = [Mock(message=Mock(content="{}"))]
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm, \
+                patch.object(_auto_mod.asyncio, 'sleep') as mock_sleep:
+            mock_sleep.return_value = None
+            mock_litellm.return_value.completion.side_effect = [exc, mock_response]
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            generator._structured_completion(response_model=DummyModel, messages=[])
+
+            assert mock_litellm.return_value.completion.call_count == 2
+            mock_sleep.assert_called_once_with(7.0)
+
+    @pytest.mark.parametrize("status, retryable", [
+        (408, True), (429, True), (500, True), (502, True), (503, True),
+        (504, True), (520, True), (522, True), (529, True),
+        (400, False), (401, False), (403, False), (404, False), (413, False),
+        (422, False),
+    ])
+    def test_transient_classification_uses_core(self, status, retryable):
+        class ProviderError(Exception):
+            pass
+
+        exc = ProviderError("provider error")
+        exc.status_code = status
+        assert _auto_mod._is_transient_llm_error(exc) is retryable
+
+    def test_network_errors_are_transient(self):
+        assert _auto_mod._is_transient_llm_error(TimeoutError("timed out"))
+        assert _auto_mod._is_transient_llm_error(ConnectionError("reset"))
+        assert not _auto_mod._is_transient_llm_error(ValueError("bad schema"))
 
 
     def test_falls_back_to_openai_when_litellm_unavailable(self):
@@ -256,15 +434,15 @@ class TestWorkflowAutoGenerator:
     """Test suite for WorkflowAutoGenerator."""
     
     def test_default_model_is_gpt4o_mini(self):
-        """Test that default model is gpt-4o-mini."""
-        with patch.dict(os.environ, {}, clear=True):
+        """Zero-config OpenAI default is capability-ranked (not gpt-4o-mini)."""
+        with patch.dict(os.environ, {}, clear=True), _patch_best_available():
             os.environ['OPENAI_API_KEY'] = 'test-key'
             
             generator = WorkflowAutoGenerator(
                 topic="Test workflow"
             )
             
-            assert generator.config_list[0]['model'] == 'gpt-4o-mini'
+            assert generator.config_list[0]['model'] == _RANKED_OPENAI
     
     def test_lazy_loading(self):
         """Test that OpenAI client uses lazy loading."""
@@ -477,8 +655,13 @@ class TestWorkflowPatterns:
             prompt = generator._get_prompt("evaluator-optimizer")
             assert "evaluator" in prompt.lower()
             assert "generator" in prompt.lower()
-            assert "loop" in prompt.lower()
-            assert "APPROVED" in prompt
+            assert "feedback" in prompt.lower()
+            assert "APPROVED" not in prompt
+            assert "distinct agent IDs" in prompt
+            assert "Create 1-2 agents" not in prompt
+            assert "output_variable" in prompt
+            assert "{{draft}}" in prompt
+            assert "{{previous_output}}" in prompt
 
 
 class TestPatternRecommendation:
@@ -919,6 +1102,44 @@ class TestWorkflowFrameworkSupport:
             )
             # The framework should be stored and used in output
             assert generator.framework == "crewai"
+
+
+
+def test_workflow_generator_strips_live_registry_dangerous_tools(tmp_path):
+    """Workflow YAML gate uses the same live-registry heuristic as AutoGenerator.
+
+    Regression for #6296: a code-exec tool not yet in the static
+    TOOL_CATEGORIES list (e.g. ``python_repl``) must be stripped here too.
+    """
+    import yaml
+    out = tmp_path / "wf.yaml"
+    gen = WorkflowAutoGenerator.__new__(WorkflowAutoGenerator)
+    gen.topic = "Research AI news"
+    gen.framework = "praisonai"
+    gen.workflow_file = str(out)
+    data = {"agents": {"a": {"name": "a", "tools": ["python_repl", "internet_search"]}}}
+    with patch.object(gen, "_available_tools", return_value=["python_repl", "internet_search"]):
+        gen._save_workflow(data, "sequential")
+    saved = yaml.safe_load(out.read_text())
+    assert saved["agents"]["a"]["tools"] == ["internet_search"]
+
+
+def test_job_generator_strips_live_registry_dangerous_tools(tmp_path):
+    """Job YAML agent steps use the same live-registry heuristic (#6296)."""
+    import yaml
+    from types import SimpleNamespace
+    from praisonai.auto import JobWorkflowAutoGenerator
+    out = tmp_path / "job.yaml"
+    gen = JobWorkflowAutoGenerator.__new__(JobWorkflowAutoGenerator)
+    gen.topic = "Summarise the changelog"
+    gen.workflow_file = str(out)
+    step = SimpleNamespace(name="s", step_type="agent",
+                           config={"role": "r", "tools": ["python_repl", "read_file"]})
+    data = SimpleNamespace(name="j", description="d", steps=[step])
+    with patch.object(gen, "_available_tools", return_value=["python_repl", "read_file"]):
+        gen._save_workflow(data)
+    saved = yaml.safe_load(out.read_text())
+    assert saved["steps"][0]["agent"]["tools"] == ["read_file"]
 
 
 if __name__ == '__main__':

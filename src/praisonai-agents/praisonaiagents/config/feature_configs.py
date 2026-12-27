@@ -85,10 +85,10 @@ def available_memory_backends() -> List[str]:
 def validate_memory_backend(backend: Union[str, "MemoryBackend"]) -> str:
     """Normalise a backend name; raise rather than substitute a different store."""
     from .parse_utils import make_preset_error
-    from ..memory.adapters.registry import MEMORY_PROVIDER_ALIASES
+    from ..memory.adapters import registry  # the package first: see _lazy._import_module
 
     name = backend.value if isinstance(backend, MemoryBackend) else str(backend)
-    name = MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
+    name = registry.MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
     valid = available_memory_backends()
     if name in valid:
         return name
@@ -278,13 +278,16 @@ class MemoryConfig:
     # Continuous learning configuration
     learn: Optional[Union[bool, LearnConfig]] = None
     
-    # History injection (auto-inject session history into context)
+    # History injection (auto-inject session history into context).
+    # history_limit counts user and assistant messages, not their tool calls.
     history: bool = False
     history_limit: int = 10
 
-    # Turn-start long-term memory retrieval. Disabled by default so existing
-    # agents incur no backend query or prompt changes.
-    prefetch: bool = False
+    # Turn-start long-term memory retrieval. None = auto: on for query-based
+    # backends (sqlite/chroma/mem0), whose system-prompt context is empty
+    # without a query; off for FileMemory, which injects recent items itself.
+    # True/False force it on/off.
+    prefetch: Optional[bool] = None
     prefetch_limit: int = 5
     prefetch_token_budget: int = 512
     
@@ -295,6 +298,29 @@ class MemoryConfig:
     def __post_init__(self):
         # Reject a backend we cannot provide instead of substituting another.
         self.backend = validate_memory_backend(self.backend)
+        # Fail fast on a non-adapter ``db``. The memory bridge drives this object
+        # through the ``DbAdapter`` lifecycle hooks
+        # (``on_agent_start``/``on_user_message``/``on_agent_message``). A bare
+        # path string or other non-adapter used to flow through, where each hook
+        # raised ``'str' object has no attribute 'on_agent_start'`` and was
+        # swallowed as a warning -- memory looked enabled while every message was
+        # silently dropped (Issue #5668). A valid ``db`` is a DbAdapter or a
+        # ``db(...)`` backend instance; both implement these hooks. Require the
+        # hooks themselves (callable), not a weaker signal like ``database_url``
+        # that a half-built object could expose while still dropping messages.
+        if self.db is not None and not all(
+            callable(getattr(self.db, hook, None))
+            for hook in ("on_agent_start", "on_user_message", "on_agent_message")
+        ):
+            raise TypeError(
+                "MemoryConfig.db must be a DbAdapter instance (e.g. db(...) / "
+                "db.SQLiteDB(path=...)) implementing the on_agent_start/"
+                "on_user_message/on_agent_message hooks, not "
+                f"{type(self.db).__name__}. For a SQLite file use "
+                'db(database_url="sqlite:///path/to.db") or '
+                'MemoryConfig(backend="sqlite", config={"short_db": "short.db", '
+                '"long_db": "long.db"}).'
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -404,6 +430,11 @@ class KnowledgeConfig:
     # Full config dict (for advanced use)
     config: Optional[Dict[str, Any]] = None
     
+    # Name of the partition ``sources`` are stored in, next to the user_id.
+    # None (default) keeps them with the agent, under a key that is stable
+    # across restarts. Give several agents the same value to share sources.
+    agent_id: Optional[str] = None
+    
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         return {
@@ -420,6 +451,7 @@ class KnowledgeConfig:
             "rerank_model": self.rerank_model,
             "auto_retrieve": self.auto_retrieve,
             "vector_store": self.vector_store,
+            "agent_id": self.agent_id,
             "config": self.config,
         }
 
@@ -567,17 +599,20 @@ class GuardrailConfig:
         # With validator function
         Agent(guardrails=my_validator_fn)
         
-        # With string preset
-        Agent(guardrails="strict")  # Uses strict preset
+        # With a string: an LLM-validation prompt (not a preset name)
+        Agent(guardrails="Ensure the response is polite")
 
-        # For tool policy enforcement, use the dedicated `policy` param instead:
-        Agent(policy=PolicyEngine(...))  # policy strings on guardrails are NOT enforced
+        # With a preset (sets max_retries only) plus a validator
+        Agent(guardrails=["strict", {"validator": my_validator_fn}])
+
+        # For tool policy enforcement, set the agent's `policy` instead:
+        agent.policy = PolicyEngine(...)  # policy strings on guardrails are NOT enforced
 
         # With config
         Agent(guardrails=GuardrailConfig(
             validator=my_validator_fn,
             max_retries=3,
-            on_fail="retry",
+            on_fail="retry",  # only "retry" is implemented
         ))
         
         # With LLM-based validation
@@ -886,7 +921,8 @@ class ExecutionConfig:
     # ``rate_limiter`` explicitly for burst/TPM control (it takes precedence).
     max_rpm: Optional[int] = None
     
-    # Time limits
+    # Time limits: per-turn wall-clock seconds for the loop guard.
+    # None = loop-guard default (600s); 0 = no time limit.
     max_execution_time: Optional[int] = None
     
     # Retry settings
@@ -895,7 +931,7 @@ class ExecutionConfig:
     retry_backoff_factor: float = 2.0
     retry_jitter: float = 0.1  # fraction of computed delay
     
-    # Tool call limits (loop protection)
+    # Tool-call budget; see resolved_max_tool_calls for provider and resume limits.
     max_tool_calls_per_turn: int = 10
     
     # Code execution (consolidated from allow_code_execution + code_execution_mode)
@@ -948,6 +984,11 @@ class ExecutionConfig:
     # in __post_init__) so the Agent can tell an explicit False from an omitted one
     # and reject a conflicting ToolConfig(parallel=True) instead of silently winning.
     parallel_tool_calls: Optional[bool] = None
+
+    # Auto-continue a final answer cut off by the output-token limit
+    # (finish_reason="length"): True = up to 3 continuations (default),
+    # False/0 = disabled (surface ``length_truncated`` immediately), int = cap.
+    output_continuation: Union[bool, int] = True
 
     # Durable tool-loop replay. Default-off keeps the execution hot path free
     # of journal construction and SQLite writes.
@@ -1038,13 +1079,14 @@ class ExecutionConfig:
         return self.max_iter
 
     def resolved_max_tool_calls(self) -> int:
-        """Per-turn tool-call guardrail (max parallel tool calls in one response).
+        """Return the configured tool-call budget.
 
-        This is intentionally *independent* of ``max_steps``: ``max_steps``
-        bounds outer-loop iterations (one LLM round-trip each), whereas this
-        caps how many tool calls may fire within a single LLM response. Coupling
-        them would let a single parallel-tool response exhaust the step budget
-        (e.g. ``max_steps=5`` truncating after one round of 5 parallel calls).
+        LiteLLM tool loops count calls across model responses, not just calls
+        in one parallel batch. Their counter starts fresh on durable resume,
+        so an interrupted and resumed turn may exceed the configured budget
+        in total. The native OpenAI tool loop enforces the same budget.
+        ``max_steps`` separately bounds loop iterations rather than tool calls,
+        since one model response can request multiple tools.
         """
         return self.max_tool_calls_per_turn
 
@@ -1078,6 +1120,7 @@ class ExecutionConfig:
             "compaction_strategy": self.compaction_strategy.value if self.compaction_strategy and hasattr(self.compaction_strategy, 'value') else (str(self.compaction_strategy) if self.compaction_strategy else None),
             "max_budget": self.max_budget,
             "parallel_tool_calls": self.parallel_tool_calls,
+            "output_continuation": self.output_continuation,
             "durable": self.durable,
             "journal_path": self.journal_path,
             "resume_run_id": self.resume_run_id,
@@ -1123,10 +1166,20 @@ class ExecutionConfig:
             compaction_strategy=compaction_strategy,
             max_budget=data.get("max_budget", None),
             parallel_tool_calls=data.get("parallel_tool_calls", None),
+            output_continuation=data.get("output_continuation", True),
             durable=data.get("durable", False),
             journal_path=data.get("journal_path", None),
             resume_run_id=data.get("resume_run_id", None),
         )
+
+
+def _mask_profile_key(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep ``${ENV}`` and secret refs as written; mask a literal key like AuthProfile.to_dict."""
+    profile = dict(profile)
+    key = profile.get("api_key")
+    if isinstance(key, str) and key and not (key.startswith("${") and key.endswith("}")):
+        profile["api_key"] = "***" + key[-4:]
+    return profile
 
 
 @dataclass
@@ -1169,6 +1222,10 @@ class LLMConfig:
     
     # Additional auth headers (optional)
     auth: Optional[Dict[str, str]] = None
+
+    # Credential failover profiles: dicts of AuthProfile fields. api_key may be
+    # plaintext, ${ENV} or a secret ref; to_dict() masks plaintext keys.
+    auth_profiles: Optional[List[Dict[str, Any]]] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -1178,6 +1235,7 @@ class LLMConfig:
             "base_url": self.base_url,
             "api_key": self.api_key,
             "auth": dict(self.auth) if self.auth else None,
+            "auth_profiles": [_mask_profile_key(p) for p in self.auth_profiles] if self.auth_profiles is not None else None,
         }
     
     @classmethod
@@ -1189,6 +1247,7 @@ class LLMConfig:
             base_url=data.get("base_url"),
             api_key=data.get("api_key"),
             auth=dict(data["auth"]) if data.get("auth") else None,
+            auth_profiles=[dict(p) for p in data["auth_profiles"]] if data.get("auth_profiles") is not None else None,
         )
 
 
@@ -1222,7 +1281,7 @@ class ToolConfig:
     timeout: Optional[int] = None
     
     # Retry policy for tool execution with exponential backoff
-    retry_policy: Optional[Any] = None  # RetryPolicy instance
+    retry_policy: Optional[Any] = None  # RetryPolicy, or a dict of its fields
     
     # DEPRECATED ALIAS for ExecutionConfig.parallel_tool_calls, which is the
     # single source of truth for "run batched LLM tool calls in parallel".
@@ -1249,6 +1308,9 @@ class ToolConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration after initialization."""
+        if isinstance(self.retry_policy, dict):
+            from ..tools.retry import RetryPolicy
+            self.retry_policy = RetryPolicy.from_dict(self.retry_policy)
         if self.output_limit <= 0:
             raise ValueError("tool_config.output_limit must be > 0")
         if self.output_max_lines is not None and self.output_max_lines <= 0:
@@ -1281,18 +1343,9 @@ class ToolConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ToolConfig":
         """Create ToolConfig from dictionary."""
-        retry_policy = data.get("retry_policy")
-        if isinstance(retry_policy, dict):
-            try:
-                from ..tools.retry import RetryPolicy
-                retry_policy = RetryPolicy.from_dict(retry_policy)
-            except ImportError:
-                # Keep as dict if RetryPolicy not available
-                pass
-                
         return cls(
             timeout=data.get("timeout"),
-            retry_policy=retry_policy,
+            retry_policy=data.get("retry_policy"),
             parallel=data.get("parallel"),
             output_limit=data.get("output_limit", DEFAULT_TOOL_OUTPUT_LIMIT),
             output_max_lines=data.get("output_max_lines"),
@@ -1310,7 +1363,11 @@ class TemplateConfig:
     """
     Configuration for prompt templates.
     
-    Consolidates: system_template, prompt_template, response_template, use_system_prompt
+    The system template replaces the default persona. Other system context,
+    such as rules and memory, is still included when use_system_prompt is true.
+    The prompt template substitutes literal {input} or prefixes the input if
+    that placeholder is absent. The response template adds a format instruction
+    to the model request.
     
     Usage:
         Agent(templates=TemplateConfig(
@@ -1818,30 +1875,6 @@ def resolve_autonomy(value: AutonomyParam) -> Optional["AutonomyConfig"]:
     return _resolve(value, AutonomyConfig)
 
 
-def resolve_tool_search(value: ToolSearchParam) -> Optional["ToolSearchConfig"]:
-    """
-    Resolve tool_search= parameter following precedence ladder.
-    
-    NOTE: This resolver has zero references in the codebase but is kept
-    for backward compatibility. Consider removing in a future version.
-    """
-    # Simple implementation since it's unused
-    if value is None or value is False:
-        return None
-    # Lazy-load ToolSearchConfig only when tool search is actually configured,
-    # so the tools subsystem is not imported on the `import Agent` path.
-    ToolSearchConfig = _resolve_tool_search_config()
-    if value is True:
-        return ToolSearchConfig()
-    if isinstance(value, str):
-        return ToolSearchConfig(enabled=value)
-    if isinstance(value, dict):
-        return ToolSearchConfig(**value)
-    if isinstance(value, ToolSearchConfig):
-        return value
-    return value
-
-
 def resolve_tools(value: ToolParam) -> Optional[ToolConfig]:
     """Resolve tools= parameter following precedence ladder."""
     if value is None or value is False:
@@ -2062,7 +2095,6 @@ __all__ = [
     "resolve_web",
     "resolve_caching",
     "resolve_autonomy",
-    "resolve_tool_search",
     "resolve_tools",
     "resolve_runtime",
     "canonical_runtime_name",

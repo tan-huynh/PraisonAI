@@ -8,7 +8,7 @@ import logging
 import signal
 import sys
 import os
-from typing import Dict, Optional, Set
+from typing import Dict, Optional, Set, Tuple
 from dataclasses import dataclass
 
 logger = logging.getLogger("praisonai.browser.server")
@@ -39,6 +39,11 @@ def _port_in_use(host: str, port: int) -> bool:
     return False
 
 
+# What this bridge speaks, and what an extension must handle to run a goal.
+BRIDGE_PROTOCOL = 1
+REQUIRED_COMMANDS = ("start_automation",)
+
+
 @dataclass
 class ClientConnection:
     """Represents a connected WebSocket client."""
@@ -46,7 +51,21 @@ class ClientConnection:
     session_id: Optional[str] = None
     connected_at: float = 0.0
     is_extension: bool = False
-    is_cli: bool = False  # True for CLI clients (no Origin header from localhost)
+    is_cli: bool = False  # True for no-Origin localhost clients until they register as extension
+    no_origin: bool = False  # Fixed at handshake; gates role registration
+    # What the extension said about itself in its last "register" message
+    protocol: Optional[int] = None
+    version: Optional[str] = None
+    commands: Tuple[str, ...] = ()
+
+    @property
+    def compatibility(self) -> str:
+        """``unverified`` (no protocol sent), ``compatible`` or ``incompatible``."""
+        if self.protocol is None:
+            return "unverified"
+        if self.protocol == BRIDGE_PROTOCOL and set(REQUIRED_COMMANDS) <= set(self.commands):
+            return "compatible"
+        return "incompatible"
 
 
 class BrowserServer:
@@ -66,7 +85,7 @@ class BrowserServer:
         self,
         host: str = "127.0.0.1",  # Security: Default to localhost only
         port: int = 8765,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 20,
         verbose: bool = False,
     ):
@@ -88,6 +107,15 @@ class BrowserServer:
                     f"Falling back to 127.0.0.1"
                 )
                 host = "127.0.0.1"
+
+        # Remote mode is token-gated: clients off loopback must send ?token=
+        # or ``Authorization: Bearer`` (an Origin header can be forged).
+        from praisonaiagents.agent.launch_security import require_bind_token
+
+        self._token = require_bind_token(
+            host, os.environ.get("PRAISONAI_BROWSER_TOKEN"),
+            server="praisonai-browser server", hint="Set PRAISONAI_BROWSER_TOKEN",
+        )
         
         self.host = host
         self.port = port
@@ -168,6 +196,10 @@ class BrowserServer:
                 "sessions": len(self._agents),
                 "extension_busy": busy_conn is not None,
                 "active_session_id": busy_conn.session_id if busy_conn else None,
+                "extensions": [
+                    {"version": c.version, "protocol": c.protocol, "compatibility": c.compatibility}
+                    for c in extension_conns
+                ],
             }
         
         @app.websocket("/ws")
@@ -199,6 +231,17 @@ class BrowserServer:
                     "http://127.0.0.1:3000", "http://127.0.0.1:8000"
                 ]
         
+        client_ip = websocket.client.host if websocket.client else None
+        if self._token and client_ip not in ("127.0.0.1", "localhost", "::1"):
+            from praisonaiagents.agent.launch_security import token_matches
+
+            auth = websocket.headers.get("authorization", "")
+            supplied = websocket.query_params.get("token") or (auth[7:] if auth.startswith("Bearer ") else None)
+            if not token_matches(supplied, self._token):
+                logger.warning(f"[SECURITY] Rejecting remote WebSocket without token from {client_ip}")
+                await websocket.close(code=1008)
+                return
+
         origin = websocket.headers.get("origin")
         # CLI clients connect from localhost without an Origin header; extensions
         # always send a chrome-extension:// Origin. Track this to distinguish them.
@@ -242,6 +285,7 @@ class BrowserServer:
             connected_at=time.time(),
             is_extension=is_extension,
             is_cli=is_cli,
+            no_origin=is_cli,
         )
         self._connections[conn_id] = conn
         
@@ -292,7 +336,10 @@ class BrowserServer:
                 if disconnected_session in self._agents:
                     del self._agents[disconnected_session]
                 if self._sessions:
-                    self._sessions.update_session(disconnected_session, status="cancelled")
+                    # A client that leaves after the result keeps the final status.
+                    stored = self._sessions.get_session(disconnected_session)
+                    if stored and stored["status"] == "running":
+                        self._sessions.update_session(disconnected_session, status="cancelled")
                 # Release the session lock held by any other connection (e.g. the
                 # extension) so a stale session_id does not deadlock future runs.
                 for other in self._connections.values():
@@ -322,6 +369,9 @@ class BrowserServer:
         elif msg_type == "cancel_session":
             return await self._handle_stop_session(message, conn)
         
+        elif msg_type == "register":
+            return self._handle_register(message, conn)
+        
         elif msg_type == "ping":
             return {"type": "pong"}
         
@@ -336,6 +386,43 @@ class BrowserServer:
                 "code": "UNKNOWN_TYPE",
             }
     
+    def _handle_register(self, message: Dict, conn: ClientConnection) -> Dict:
+        """Let a localhost no-Origin client declare its role.
+
+        Chrome MV3 offscreen documents often omit the Origin header, so they are
+        classified as CLI at handshake. Sending ``{"type": "register",
+        "client": "extension"}`` after connect marks the socket as the extension.
+        Only sockets that connected without an Origin (``no_origin``, fixed at
+        handshake) may change role; web-origin sockets cannot, even by first
+        registering as ``cli``.
+
+        An extension may also send ``protocol``, ``version`` and ``commands``;
+        values of the wrong type or size are ignored.
+        """
+        role = message.get("client")
+        if role == "extension" and (conn.no_origin or conn.is_extension):
+            conn.is_extension, conn.is_cli = True, False
+            protocol, version, commands = (message.get(k) for k in ("protocol", "version", "commands"))
+            conn.protocol = protocol if type(protocol) is int else None  # a bool is not a version
+            # /health cannot encode a lone surrogate, which isprintable() rejects.
+            conn.version = version if isinstance(version, str) and len(version) <= 32 and version.isprintable() else None
+            if not isinstance(commands, list) or len(commands) > 50:
+                commands = []
+            conn.commands = tuple(c for c in commands if isinstance(c, str) and len(c) <= 64)
+        elif role == "cli" and conn.no_origin and not conn.session_id:
+            conn.is_extension, conn.is_cli = False, True
+        else:
+            return {
+                "type": "error",
+                "error": f"Cannot register as client: {role}",
+                "code": "INVALID_ROLE",
+            }
+        logger.info(f"[SERVER][REGISTER] Connection registered as {role}")
+        reply = {"type": "status", "status": "registered", "role": role}
+        if role == "extension" and conn.protocol is not None:
+            reply.update(protocol=BRIDGE_PROTOCOL, compatibility=conn.compatibility)
+        return reply
+
     async def _handle_start_session(
         self,
         message: Dict,
@@ -364,14 +451,12 @@ class BrowserServer:
         # silently reporting "running" and hanging with zero steps executed.
         #
         # The caller itself may be the extension (side panel sends start_session on
-        # its own websocket), so include the caller when it is not a CLI client;
-        # otherwise a legitimate side-panel run is wrongly rejected as NO_EXTENSION.
-        extension_conns = [
-            c
-            for c in self._connections.values()
-            if not c.is_cli and (c is not conn or not conn.is_cli)
-        ]
-        if not extension_conns:
+        # its own websocket), so the caller is not left out; otherwise a legitimate
+        # side-panel run is wrongly rejected as NO_EXTENSION. Web pages are never
+        # extensions, even when their origin is allowed.
+        extensions = [c for c in self._connections.values() if c.is_extension]
+        extension_conns = [c for c in extensions if c.compatibility != "incompatible"]
+        if not extensions:
             logger.warning("[SERVER][START] No Chrome extension connected")
             return {
                 "type": "error",
@@ -379,7 +464,18 @@ class BrowserServer:
                          "the side panel first.",
                 "code": "NO_EXTENSION",
             }
-        if any(c.session_id for c in extension_conns):
+        # A side panel runs its own goal, so another extension cannot stand in for it.
+        if not extension_conns or (conn.is_extension and conn.compatibility == "incompatible"):
+            refused = conn if conn.is_extension else extensions[0]
+            logger.warning("[SERVER][START] Extension is not compatible with this bridge")
+            return {
+                "type": "error",
+                "error": "Update the Chrome extension or use --engine cdp: it speaks bridge "
+                         f"protocol {refused.protocol}, this bridge needs protocol {BRIDGE_PROTOCOL} "
+                         f"with the commands: {', '.join(REQUIRED_COMMANDS)}.",
+                "code": "EXTENSION_INCOMPATIBLE",
+            }
+        if any(c.session_id for c in extensions):
             logger.warning("[SERVER][START] Extension already running a session")
             return {
                 "type": "error",
@@ -396,10 +492,9 @@ class BrowserServer:
         logger.debug(f"[SERVER][CALL] SessionManager.create_session:server.py goal='{goal[:30]}...'")
         session = self._sessions.create_session(goal)
         session_id = session["session_id"]
-        # Tag the CLI caller so action broadcasts reach it. The extension caller
-        # (side panel) is claimed by the delivery loop below to keep the "idle
-        # extension" check meaningful and avoid skipping the sole connection.
-        if conn.is_cli:
+        # Tag a caller that is not the extension (CLI or web page) so action
+        # broadcasts reach it. The side panel is claimed further below.
+        if not conn.is_extension:
             conn.session_id = session_id
         
         # Create agent for this session
@@ -412,6 +507,23 @@ class BrowserServer:
         self._agents[session_id] = agent
         
         logger.info(f"[SERVER][DATA] _handle_start_session:server.py session_id={session_id}, agent_model={agent.model}")
+
+        # Side panel already runs CDP + observation after start_session. Echoing
+        # start_automation on the same WebSocket fails on some Windows stacks
+        # (OSError: [Errno 22]) and duplicates the automation loop.
+        if conn.is_extension:
+            conn.session_id = session_id
+            logger.info(
+                "[SERVER][START] Extension-originated start_session; "
+                "skipping start_automation echo"
+            )
+            return {
+                "type": "status",
+                "status": "running",
+                "session_id": session_id,
+                "message": f"Session started with goal: {goal}",
+                "start_automation_sent": False,
+            }
         
         # Send start_automation to ONE extension client (first available without a session)
         # Only send to ONE to prevent duplicate debugger attachment
@@ -423,8 +535,6 @@ class BrowserServer:
         sent_to_extension = False
         
         logger.debug(f"[SERVER][SCAN] _handle_start_session:server.py checking {len(extension_conns)} extension connection(s)")
-
-        import json as json_mod
 
         # Deliver to ONE idle extension connection only (never a CLI client) to
         # avoid duplicate debugger attachment. Extension availability was already
@@ -439,7 +549,7 @@ class BrowserServer:
             client_conn.session_id = session_id
             try:
                 logger.info("[SERVER][START] Sending start_automation to extension")
-                await client_conn.websocket.send_text(json_mod.dumps(start_msg))
+                await client_conn.websocket.send_json(start_msg)
                 logger.info(f"[SERVER][START] start_automation sent, session={session_id[:8]}")
                 sent_to_extension = True
                 break  # Only send to ONE extension
@@ -458,7 +568,7 @@ class BrowserServer:
                     continue
                 client_conn.session_id = session_id
                 try:
-                    await client_conn.websocket.send_text(json_mod.dumps(start_msg))
+                    await client_conn.websocket.send_json(start_msg)
                     logger.info("[SERVER][START] Retry: start_automation delivered")
                     sent_to_extension = True
                     break
@@ -697,7 +807,7 @@ class BrowserServer:
 async def run_browser_agent(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 20,
     timeout: float = 120.0,
     debug: bool = False,
@@ -821,7 +931,7 @@ async def run_browser_agent(
 async def run_browser_agent_with_progress(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 20,
     timeout: float = 120.0,
     debug: bool = False,
@@ -891,6 +1001,7 @@ async def run_browser_agent_with_progress(
     if not skip_extension_wait:
         try:
             import aiohttp
+            from .launcher import count_extensions
             wait_start = time.time()
             while time.time() - wait_start < max_wait_for_extension:
                 try:
@@ -901,10 +1012,10 @@ async def run_browser_agent_with_progress(
                         ) as resp:
                             if resp.status == 200:
                                 health = await resp.json()
-                                connections = health.get("connections", 0)
+                                extensions = count_extensions(health)
                                 if debug:
-                                    logger.debug(f"[Extension] Health: {connections} connections")
-                                if connections >= 1:  # At least one extension connected
+                                    logger.debug(f"[Extension] Health: {extensions} extension connections")
+                                if extensions >= 1:  # At least one extension connected
                                     extension_connected = True
                                     if debug:
                                         logger.info(f"[Extension] Extension connected!")
@@ -1080,6 +1191,7 @@ async def run_browser_agent_with_progress(
                     continue
             
             # Timeout reached
+            result["status"] = "timeout"
             result["error"] = f"Timeout after {timeout}s"
             result["steps"] = step_count
             if step_count > 0:
@@ -1188,9 +1300,9 @@ if __name__ == "__main__":
     import argparse
     
     parser = argparse.ArgumentParser(description="PraisonAI Browser Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")
+    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
     parser.add_argument("--port", type=int, default=8765, help="Port to listen on")
-    parser.add_argument("--model", default="gpt-4o-mini", help="LLM model")
+    parser.add_argument("--model", default="gpt-6-luna", help="LLM model")
     parser.add_argument("--max-steps", type=int, default=20, help="Max steps per session")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     

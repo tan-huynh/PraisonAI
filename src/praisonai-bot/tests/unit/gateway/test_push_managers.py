@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import sqlite3
 import time
+from contextlib import closing
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,8 +27,9 @@ class MockGateway:
         self._delivery_mgr = None
         self._redis_pubsub = None
 
-    async def _send_to_client(self, client_id: str, data: dict) -> None:
+    async def _send_to_client(self, client_id: str, data: dict) -> bool:
         self._sent.append((client_id, data))
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +127,25 @@ class TestChannelManager:
         assert "c1" in mgr.get_subscribers("ch")
 
     @pytest.mark.asyncio
+    async def test_publish_receipt_counts_only_accepted_frames(self, mgr, gateway):
+        mgr.add_channel("updates")
+        for client_id in ("publisher", "connected", "disconnected"):
+            mgr.subscribe_client(client_id, "updates")
+
+        async def send(client_id, data):
+            return client_id == "connected"
+
+        gateway._send_to_client = AsyncMock(side_effect=send)
+        result = await mgr.handle_message(
+            "publisher", "channel.publish", {"channel": "updates", "data": {"text": "hi"}},
+        )
+
+        assert result == {"type": "channel.published", "channel": "updates", "delivered": 1}
+        assert {call.args[0] for call in gateway._send_to_client.await_args_list} == {
+            "connected", "disconnected",
+        }
+
+    @pytest.mark.asyncio
     async def test_handle_message_list(self, mgr, gateway):
         mgr.add_channel("a")
         mgr.add_channel("b")
@@ -197,6 +219,31 @@ class TestPresenceManager:
         resp = await mgr.handle_message("c1", "presence.heartbeat", {"status": "online"})
         assert resp["ok"] is True
         assert mgr.get_presence("c1") is not None
+
+    @pytest.mark.asyncio
+    async def test_sweeper_respects_heartbeat_during_leave_broadcast(self, mgr):
+        for client_id in ("c1", "c2", "c3"):
+            await mgr.track_presence(client_id)
+            mgr.get_presence(client_id).last_seen = 0
+
+        left = []
+
+        async def broadcast(client_id, event_type, status, channels):
+            if event_type == EventType.PRESENCE_LEAVE:
+                left.append(client_id)
+                if client_id == "c1":
+                    await mgr.handle_message("c2", "presence.heartbeat", {})
+
+        mgr._config.broadcast_changes = True
+        mgr._broadcast_presence_event = AsyncMock(side_effect=broadcast)
+        with patch(
+            "praisonai_bot.gateway.push_presence.asyncio.sleep",
+            side_effect=[None, asyncio.CancelledError()],
+        ):
+            await mgr._run_sweeper()
+
+        assert mgr.get_presence("c2").status == "online"
+        assert left == ["c1", "c3"]
 
     @pytest.mark.asyncio
     async def test_handle_query(self, mgr):
@@ -275,6 +322,15 @@ class TestDeliveryGuaranteeManager:
         assert gateway._sent[0][1]["_redelivered"] is True
 
     @pytest.mark.asyncio
+    async def test_retry_does_not_count_a_refused_frame(self, mgr, gateway):
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await mgr.track_delivery("c1", event)
+        gateway._send_to_client = AsyncMock(return_value=False)
+
+        assert await mgr.retry_unacknowledged("c1") == 0
+        assert await mgr.get_unacknowledged("c1") == [event]
+
+    @pytest.mark.asyncio
     async def test_purge_acknowledged(self, mgr):
         event = GatewayEvent(
             type=EventType.CHANNEL_MESSAGE, data={},
@@ -348,6 +404,206 @@ class TestSqlitePushStore:
         assert gw2._sent[0][0] == "c1"
 
     @pytest.mark.asyncio
+    async def test_fanout_keeps_each_recipient_pending_across_restarts(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        db = tmp_path / "push.sqlite"
+        config = DeliveryConfig(store_backend="sqlite")
+        manager = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "ready"})
+        for client_id in ("c1", "c2"):
+            await manager.track_delivery(client_id, event)
+
+        restarted = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await restarted.get_unacknowledged("c1") == [event]
+        assert await restarted.get_unacknowledged("c2") == [event]
+        assert await restarted.acknowledge("c2", event.event_id)
+
+        after_ack = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await after_ack.get_unacknowledged("c1") == [event]
+        assert await after_ack.get_unacknowledged("c2") == []
+
+    @pytest.mark.asyncio
+    async def test_dead_letter_does_not_replay_after_restart(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        db = tmp_path / "push.sqlite"
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=1)
+        gateway = MockGateway()
+        mgr = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        exhausted = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "retry"})
+        await mgr.track_delivery("c1", exhausted)
+
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]):
+            await mgr._run_sweeper()
+
+        assert [payload["event_id"] for _client, payload in gateway._sent] == [exhausted.event_id]
+        assert await mgr.get_unacknowledged("c1") == []
+
+        live = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "pending"})
+        await mgr.track_delivery("c1", live)
+        restarted_gateway = MockGateway()
+        restarted = DeliveryGuaranteeManager(restarted_gateway, cfg, sqlite_path=db)
+        assert await restarted.retry_unacknowledged("c1") == 1
+        assert [payload["event_id"] for _client, payload in restarted_gateway._sent] == [live.event_id]
+        with closing(sqlite3.connect(db)) as conn:
+            terminal = conn.execute(
+                "SELECT dead_lettered_at FROM push_delivery WHERE event_id = ?", (exhausted.event_id,)
+            ).fetchone()
+        assert terminal and terminal[0] is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_retries, remaining", [(1, []), (2, [2])])
+    async def test_retry_budget_survives_restart(self, tmp_path, max_retries, remaining):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+        from praisonai_bot.gateway.push_polling import PollManager
+
+        db = tmp_path / "push.sqlite"
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=max_retries)
+        gateway = MockGateway()
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("c1", event)
+
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+            await manager._run_sweeper()
+        assert [payload["_retry_count"] for _, payload in gateway._sent] == [1]
+
+        restarted_gateway = MockGateway()
+        restarted = DeliveryGuaranteeManager(restarted_gateway, cfg, sqlite_path=db)
+        restarted_gateway._delivery_mgr = restarted
+        poll = PollManager(restarted_gateway, PollingConfig(long_poll_timeout=0))
+        registration = poll.register_client(client_id="c1")
+        messages = await poll.poll_messages(registration["poll_token"], timeout=0)
+        assert [message["event_id"] for message in messages] == ([event.event_id] if remaining else [])
+        if not remaining:
+            assert await restarted.retry_unacknowledged("c1") == 0
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]):
+            await restarted._run_sweeper()
+
+        assert [payload["_retry_count"] for _, payload in restarted_gateway._sent] == remaining
+        assert await restarted.get_unacknowledged("c1") == []
+
+    @pytest.mark.asyncio
+    async def test_retry_count_write_recovers_without_resending(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=600, max_retries=2)
+        db = tmp_path / "push.sqlite"
+        gateway = MockGateway()
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("c1", event)
+        manager._pending_acks["c1"][event.event_id].next_retry_at = 0
+        record_retry = manager._sqlite_store.record_retry
+        write_failures = iter([sqlite3.OperationalError("busy")])
+
+        def fail_once(*args):
+            failure = next(write_failures, None)
+            if failure:
+                raise failure
+            record_retry(*args)
+
+        with (
+            patch.object(manager._sqlite_store, "record_retry", side_effect=fail_once) as save,
+            patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]),
+        ):
+            await manager._run_sweeper()
+
+        assert [payload["_retry_count"] for _, payload in gateway._sent] == [1]
+        assert save.call_count == 2
+        restarted = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        assert restarted._pending_acks["c1"][event.event_id].retry_count == 1
+
+    @pytest.mark.asyncio
+    async def test_polling_client_keeps_pending_event_when_websocket_retry_cannot_send(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+        from praisonai_bot.gateway.push_polling import PollManager
+
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=1)
+        db = tmp_path / "push.sqlite"
+        gateway = MockGateway()
+        gateway._send_to_client = AsyncMock(return_value=False)
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("poll-client", event)
+
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+            await manager._run_sweeper()
+
+        restarted = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        gateway._delivery_mgr = restarted
+        poll = PollManager(gateway, PollingConfig(long_poll_timeout=0))
+        token = poll.register_client(client_id="poll-client")["poll_token"]
+        messages = await poll.poll_messages(token, timeout=0)
+
+        assert [message["event_id"] for message in messages] == [event.event_id]
+
+    @pytest.mark.asyncio
+    async def test_dead_letter_write_failure_keeps_delivery_pending(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=0)
+        mgr = DeliveryGuaranteeManager(MockGateway(), cfg, sqlite_path=tmp_path / "push.sqlite")
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await mgr.track_delivery("c1", event)
+
+        with (
+            patch.object(mgr._sqlite_store, "mark_dead_letter", side_effect=sqlite3.OperationalError("busy")),
+            patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, asyncio.CancelledError]),
+        ):
+            await mgr._run_sweeper()
+
+        assert await mgr.get_unacknowledged("c1") == [event]
+        assert [saved.event_id for _client, saved in mgr._sqlite_store.load_all()] == [event.event_id]
+
+    def test_previous_schema_keeps_pending_events(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import SqlitePushStore
+
+        db = tmp_path / "push.sqlite"
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("CREATE TABLE push_delivery (event_id TEXT PRIMARY KEY, client_id TEXT, ts REAL, payload TEXT)")
+            conn.execute(
+                "INSERT INTO push_delivery VALUES (?, ?, ?, ?)",
+                (event.event_id, "c1", event.timestamp, json.dumps(event.to_dict())),
+            )
+
+        store = SqlitePushStore(db)
+
+        assert [(client_id, saved.event_id) for client_id, saved in store.load_all()] == [("c1", event.event_id)]
+
+    def test_migration_preserves_retry_and_terminal_state(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import SqlitePushStore
+
+        db = tmp_path / "push.sqlite"
+        pending = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        terminal = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE push_delivery (event_id TEXT PRIMARY KEY, ts REAL NOT NULL, "
+                "payload TEXT NOT NULL, client_id TEXT, dead_lettered_at REAL, "
+                "retry_count INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.executemany(
+                "INSERT INTO push_delivery VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (pending.event_id, pending.timestamp, json.dumps(pending.to_dict()), "c1", None, 2),
+                    (terminal.event_id, terminal.timestamp, json.dumps(terminal.to_dict()), "c2", 42.0, 3),
+                ],
+            )
+
+        store = SqlitePushStore(db)
+        assert [(client, event.event_id, retries) for client, event, retries in store.load_pending()] == [
+            ("c1", pending.event_id, 2),
+        ]
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(
+                "SELECT client_id, dead_lettered_at, retry_count FROM push_delivery WHERE event_id = ?",
+                (terminal.event_id,),
+            ).fetchone() == ("c2", 42.0, 3)
+
+    @pytest.mark.asyncio
     async def test_ack_evicts_from_sqlite(self, tmp_path):
         """An acknowledged event is removed from the durable store."""
         from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
@@ -401,6 +657,17 @@ class TestSqlitePushStore:
 # ---------------------------------------------------------------------------
 
 class TestPollManagerDurability:
+    def test_deregistering_old_poll_token_preserves_new_queue(self, poll_mgr):
+        old = poll_mgr.register_client(client_id="c1")
+        new = poll_mgr.register_client(client_id="c1")
+
+        assert poll_mgr.deregister_client(old["poll_token"]) is True
+        assert poll_mgr.enqueue_for_client("c1", {"sequence": 1}) is True
+        state = poll_mgr.get_client_state(new["poll_token"])
+        assert state.queue.get_nowait() == {"sequence": 1}
+        assert poll_mgr.deregister_client(new["poll_token"]) is True
+        assert poll_mgr.enqueue_for_client("c1", {"sequence": 2}) is False
+
     @pytest.fixture
     def gateway(self):
         return MockGateway()

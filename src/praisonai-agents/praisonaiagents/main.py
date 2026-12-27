@@ -3,10 +3,14 @@ import time
 import json
 import logging
 import threading
+import contextvars
 from praisonaiagents._logging import get_logger
-from typing import List, Optional, Dict, Any, Union, Literal, Type
-from pydantic import BaseModel, ConfigDict
+from typing import List, Optional, Dict, Any, Union, Literal, Type, TYPE_CHECKING
 import asyncio
+
+from ._lazy import create_lazy_getattr
+
+logger = logging.getLogger(__name__)
 
 def _rich():
     """Lazy-load Rich display classes (cached by sys.modules after first call)."""
@@ -34,6 +38,7 @@ _error_logs_lock = threading.Lock()
 sync_display_callbacks = {}
 async_display_callbacks = {}
 _callbacks_lock = threading.Lock()
+callbacks_lock = _callbacks_lock  # public name for other PraisonAI packages (G-22); the private name stays
 
 # Global approval callback registry
 approval_callback = None
@@ -154,79 +159,72 @@ def register_approval_callback(callback_fn):
 add_display_callback = register_display_callback
 add_approval_callback = register_approval_callback
 
+def _filter_callback_kwargs(callback, kwargs):
+    """Filter kwargs to what the callback accepts to maintain backward compatibility."""
+    import inspect
+    sig = inspect.signature(callback)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+# A verbose terminal run shows its own tool calls in its status line. It sets this
+# for the run's thread instead of swapping the process-global 'tool_call' entry,
+# which bled between concurrent agents and could drop the user's callback (G-23).
+_tool_call_override: "contextvars.ContextVar" = contextvars.ContextVar("praisonai_tool_call_override", default=None)
+
+
 def execute_sync_callback(display_type: str, **kwargs):
     """Execute synchronous callback for a given display type without displaying anything.
     
     This function is used to trigger callbacks even when verbose=False.
+    Callback errors are logged and suppressed so observers cannot abort the run.
     
     Args:
         display_type (str): Type of display event
         **kwargs: Arguments to pass to the callback function
     """
-    with _callbacks_lock:
-        callback = sync_display_callbacks.get(display_type)
+    callback = _tool_call_override.get() if display_type == 'tool_call' else None
+    if callback is None:
+        with _callbacks_lock:
+            callback = sync_display_callbacks.get(display_type)
     
     if callback:
-        import inspect
-        sig = inspect.signature(callback)
-        
-        # Filter kwargs to what the callback accepts to maintain backward compatibility
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            # Callback accepts **kwargs, so pass all arguments
-            supported_kwargs = kwargs
-        else:
-            # Only pass arguments that the callback signature supports
-            supported_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-        
-        callback(**supported_kwargs)
+        try:
+            callback(**_filter_callback_kwargs(callback, kwargs))
+        except Exception:
+            logger.exception("Display callback for %r failed; ignored", display_type)
 
 async def execute_callback(display_type: str, **kwargs):
     """Execute both sync and async callbacks for a given display type.
+    
+    Callback errors are logged and suppressed so observers cannot abort the run.
     
     Args:
         display_type (str): Type of display event
         **kwargs: Arguments to pass to the callback functions
     """
-    import inspect
-    
-    # Execute synchronous callback if registered
     with _callbacks_lock:
         sync_callback = sync_display_callbacks.get(display_type)
         async_callback = async_display_callbacks.get(display_type)
     
     if sync_callback:
-        sig = inspect.signature(sync_callback)
-        
-        # Filter kwargs to what the callback accepts to maintain backward compatibility
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            # Callback accepts **kwargs, so pass all arguments
-            supported_kwargs = kwargs
-        else:
-            # Only pass arguments that the callback signature supports
-            supported_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-        
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, lambda: sync_callback(**supported_kwargs))
+        try:
+            supported_kwargs = _filter_callback_kwargs(sync_callback, kwargs)
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, lambda: sync_callback(**supported_kwargs))
+        except Exception:
+            logger.exception("Display callback for %r failed; ignored", display_type)
     
-    # Execute asynchronous callback if registered
     if async_callback:
-        callback = async_callback
-        sig = inspect.signature(callback)
-        
-        # Filter kwargs to what the callback accepts to maintain backward compatibility
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            # Callback accepts **kwargs, so pass all arguments
-            supported_kwargs = kwargs
-        else:
-            # Only pass arguments that the callback signature supports
-            supported_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-        
-        await callback(**supported_kwargs)
+        try:
+            await async_callback(**_filter_callback_kwargs(async_callback, kwargs))
+        except Exception:
+            logger.exception("Async display callback for %r failed; ignored", display_type)
 
 def _clean_display_content(content: str, max_length: int = 20000) -> str:
     """Helper function to clean and truncate content for display."""
     if not content or not str(content).strip():
-        logging.debug(f"Empty content received in _clean_display_content: {repr(content)}")
+        logger.debug(f"Empty content received in _clean_display_content: {repr(content)}")
         return ""
         
     content = str(content)
@@ -243,6 +241,14 @@ def _clean_display_content(content: str, max_length: int = 20000) -> str:
         content = content[:max_length] + "..."
     
     return content.strip()
+
+def _shown_task(task_description, prompt):
+    """The task text for the screen: a team task's own words, not its built prompt.
+
+    The built prompt also carries the recalled memory and earlier tasks' results.
+    Those go to the model, the debug log and the callbacks, not to the screen.
+    """
+    return _clean_display_content(task_description) if task_description else prompt
 
 def _sanitize_renderable(renderable, stream):
     """Replace unencodable decorative glyphs in a Rich renderable/str.
@@ -381,6 +387,7 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
             metrics_line += f" · {model}"
         response_content = response + metrics_line
 
+    message = _shown_task(task_description, message)
     # Task is inline (less visual weight), Response keeps panel (it's the main content)
     # Format: 📝 Task message
     task_prefix = "[bold #FF9B9B]📝[/]"
@@ -429,7 +436,7 @@ def display_instruction(message: str, console=None, agent_name: str = None, agen
     if get_logger().getEffectiveLevel() == logging.DEBUG:
         _safe_console_print(console, Panel.fit(Text(message, style="bold blue"), title="Instruction", border_style="cyan"))
 
-def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True):
+def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True, notify: bool = True, agent_name: str = None):
     """Display tool call information in PraisonAI's unique timeline format.
     
     Uses ▸ prefix, inline timing [X.Xs], and status icons ✓/✗ for a clean,
@@ -443,16 +450,28 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
         tool_output: Output from the tool (if available)
         elapsed_time: Time taken for tool execution in seconds
         success: Whether the tool call succeeded
+        notify: False when the caller fires the ``tool_call`` callback itself
+        agent_name: The agent that ran the tool, for the callback
     """
-    logging.debug(f"display_tool_call called with message: {repr(message)}")
+    logger.debug(f"display_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
-        logging.debug("Empty message in display_tool_call, returning early")
+        logger.debug("Empty message in display_tool_call, returning early")
         return
     message = _clean_display_content(str(message))
-    logging.debug(f"Cleaned message in display_tool_call: {repr(message)}")
+    logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
     
     # Execute synchronous callbacks (always, even when console is None)
-    execute_sync_callback('tool_call', message=message, tool_name=tool_name, tool_input=tool_input, tool_output=tool_output)
+    if notify:
+        execute_sync_callback(
+            'tool_call',
+            message=message,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            tool_output=tool_output,
+            elapsed_time=elapsed_time,
+            success=success,
+            agent_name=agent_name,
+        )
     
     # Only print if console is provided (verbose mode)
     if console is not None:
@@ -493,10 +512,17 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
 def display_error(message: str, console=None):
     if not message or not message.strip():
         return
+    from .llm.error_classifier import is_shutdown_error
+    if is_shutdown_error(message):  # a call cut off by Ctrl-C/exit is not an error to show
+        logger.debug("not shown during shutdown: %s", message)
+        return
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    # Provider errors can echo the API key (e.g. a 401 body); never render it.
+    # Mask before cleaning, which can cut a long message inside the key.
+    message = _clean_display_content(redact_outbound(str(message)))
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)
@@ -512,7 +538,7 @@ def display_error(message: str, console=None):
 
 def display_generating(content: str = "", start_time: Optional[float] = None):
     if not content or not str(content).strip():
-        logging.debug("Empty content in display_generating, returning early")
+        logger.debug("Empty content in display_generating, returning early")
         return None
 
     elapsed_str = ""
@@ -623,6 +649,7 @@ async def adisplay_interaction(message, response, markdown=True, generation_time
         task_description=task_description,
         task_id=task_id
     )
+    message = _shown_task(task_description, message)
 
     # Rest of the display logic...
     if generation_time:
@@ -677,15 +704,15 @@ async def adisplay_instruction(message: str, console=None, agent_name: str = Non
 
 async def adisplay_tool_call(message: str, console=None):
     """Async version of display_tool_call."""
-    logging.debug(f"adisplay_tool_call called with message: {repr(message)}")
+    logger.debug(f"adisplay_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
-        logging.debug("Empty message in adisplay_tool_call, returning early")
+        logger.debug("Empty message in adisplay_tool_call, returning early")
         return
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
     message = _clean_display_content(str(message))
-    logging.debug(f"Cleaned message in adisplay_tool_call: {repr(message)}")
+    logger.debug(f"Cleaned message in adisplay_tool_call: {repr(message)}")
     
     # Execute callbacks
     await execute_callback('tool_call', message=message)
@@ -699,7 +726,8 @@ async def adisplay_error(message: str, console=None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
     
     # Execute callbacks
     await execute_callback('error', message=message)
@@ -711,7 +739,7 @@ async def adisplay_error(message: str, console=None):
 async def adisplay_generating(content: str = "", start_time: Optional[float] = None):
     """Async version of display_generating."""
     if not content or not str(content).strip():
-        logging.debug("Empty content in adisplay_generating, returning early")
+        logger.debug("Empty content in adisplay_generating, returning early")
         return None
 
     elapsed_str = ""
@@ -738,12 +766,20 @@ def clean_triple_backticks(text: str) -> str:
         cleaned = cleaned[:-3].strip()
     return cleaned
 
-class ReflectionOutput(BaseModel):
-    reflection: str
-    satisfactory: Literal["yes", "no"]
-
 # Re-export the single canonical TaskOutput so main.TaskOutput and
 # output.models.TaskOutput are the SAME class. Previously two near-identical
 # classes both named TaskOutput existed, which broke guardrail validation
 # (GuardrailResult expected one class while agents produced the other).
-from .output.models import TaskOutput
+# Resolved on first use: a plain text task needs none of these, and pydantic is
+# a large share of its first answer. Code in this module must import them itself.
+if TYPE_CHECKING:
+    from pydantic import BaseModel, ConfigDict
+    from .output._legacy_reflection import ReflectionOutput
+    from .output.models import TaskOutput
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
+    __getattr__ = create_lazy_getattr({
+        'TaskOutput': ('praisonaiagents.output.models', 'TaskOutput'),
+        'ReflectionOutput': ('praisonaiagents.output._legacy_reflection', 'ReflectionOutput'),
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)

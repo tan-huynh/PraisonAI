@@ -12,13 +12,14 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
     from .delivery import ChannelRef
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -53,6 +54,8 @@ def _is_missing_metadata_scope(err: BaseException) -> bool:
 
 from .media import split_media_from_output, is_audio_file
 from ._failure import failure_reply_text
+from ._group_policy import decide_group_admission, record_passive_group_message
+from praisonaiagents.bots.admission import MentionFacts
 from ._commands import (
     format_status, 
     format_help, 
@@ -77,9 +80,9 @@ from ._streaming import (
     DraftStreamer,
     build_streaming_config,
 )
-from ._debounce import InboundDebouncer
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._ack import AckReactor
-from ._unknown_user import UnknownUserHandler, BotContext
+from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
 from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
 from ._outbound_resilience import OutboundResilienceMixin
 from ..gateway.pairing import PairingStore
@@ -92,8 +95,90 @@ logger = logging.getLogger(__name__)
 _MAX_LIST_CHANNELS_PAGES = 50
 _LIST_CHANNELS_TIMEOUT = 30.0
 
+# OAuth scope -> what stops working without it, reported by ``probe()``.
+_SCOPE_EFFECTS = {
+    "chat:write": "sending replies",
+    "reactions:write": "acknowledgement reactions",
+    "files:read": "reading files that users send",
+    "files:write": "sending files and voice replies",
+}
 
-class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+
+def _scope_details(header: Optional[str]) -> Dict[str, List[str]]:
+    """Probe details for Slack's ``X-OAuth-Scopes`` header.
+
+    Empty when Slack reported no scopes: unknown is not the same as missing.
+    """
+    scopes = sorted({s.strip() for s in (header or "").split(",")} - {""})
+    if not scopes:
+        return {}
+    details = {"scopes": scopes}
+    warnings = [
+        f"Slack scope {scope} is missing: {effect} will not work."
+        for scope, effect in _SCOPE_EFFECTS.items()
+        if scope not in scopes
+    ]
+    if warnings:
+        details["warnings"] = warnings
+    return details
+
+
+def _slack_author_bot_id(event: Dict[str, Any]) -> str:
+    """The ``bot_id`` of a Slack event's author, including an edited bot message.
+
+    Slack delivers an edit to a bot's own message as ``message_changed`` with
+    the original message nested and no top-level ``bot_id``. Reading only the
+    top level would classify that edit as a human turn, which resets the
+    BotLoopGuard chain a cooldown is supposed to hold.
+    """
+    message = event.get("message")
+    if isinstance(message, dict):
+        nested = message.get("bot_id")
+        if nested:
+            return str(nested)
+    top = event.get("bot_id")
+    return str(top) if top else ""
+
+
+def _slack_message_key(event: Dict[str, Any]) -> Tuple[str, str]:
+    """Use the post timestamp shared across Slack event types and retries."""
+    return str(event.get("channel") or ""), str(event.get("ts") or event.get("event_ts") or "")
+
+
+def _slack_conversation_id(event: Dict[str, Any]) -> str:
+    channel = str(event.get("channel") or "")
+    thread = event.get("thread_ts")
+    return f"{channel}:{thread}" if channel and thread else channel
+
+
+# Without the variation selector (U+FE0F) that some of them are typed with.
+_SLACK_EMOJI_NAMES = {
+    "🤔": "thinking_face", "⏳": "hourglass", "⌛": "hourglass", "🔧": "wrench",
+    "✅": "white_check_mark", "✔": "heavy_check_mark", "☑": "ballot_box_with_check",
+    "❌": "x", "⚠": "warning", "🚫": "no_entry_sign", "🛑": "octagonal_sign",
+    "👀": "eyes", "👍": "+1", "👎": "-1", "👌": "ok_hand", "👋": "wave", "🙏": "pray",
+    "👏": "clap", "🙌": "raised_hands", "💪": "muscle", "🤝": "handshake", "🫡": "saluting_face",
+    "🤖": "robot_face", "🧠": "brain", "💭": "thought_balloon", "💬": "speech_balloon",
+    "🔍": "mag", "🔎": "mag_right", "⚙": "gear", "🛠": "hammer_and_wrench", "✍": "writing_hand",
+    "📝": "memo", "🔄": "arrows_counterclockwise", "⏱": "stopwatch", "🕐": "clock1",
+    "⚡": "zap", "🔥": "fire", "🚀": "rocket", "✨": "sparkles", "⭐": "star", "💡": "bulb",
+    "🎉": "tada", "🏁": "checkered_flag", "💯": "100", "❤": "heart", "😊": "blush",
+    "🟡": "large_yellow_circle", "🟢": "large_green_circle", "🔴": "red_circle",
+}
+
+
+@lru_cache(maxsize=256)  # so an emoji without a name is reported once, not per message
+def _slack_emoji_name(emoji: str) -> str:
+    """Slack's name for a common Unicode emoji, or *emoji* without its colons."""
+    name = _SLACK_EMOJI_NAMES.get(emoji.replace("\ufe0f", "")) or emoji.strip(":")
+    if re.search(r"[^\w:+-]", name):
+        logger.warning(
+            "Slack may refuse the reaction %r: write its Slack name instead, for example eyes for 👀", emoji
+        )
+    return name
+
+
+class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Slack bot runtime for PraisonAI agents.
     
     Connects an agent to Slack, handling messages, slash commands,
@@ -120,6 +205,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
     
     _outbound_platform = "slack"
+    _mention_template = "<@{}>"
     
     def __init__(
         self,
@@ -167,7 +253,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Per-command authorization, shared with Telegram/Discord so privileged
         # commands (e.g. /learn) can be restricted consistently across channels.
-        self._command_policy = build_command_access_policy(self.config)
+        self._command_policy = build_command_access_policy(self.config, "slack")
         
         # Use helper to build session manager
         from ._session import build_session_manager
@@ -218,6 +304,12 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """
         return bool(thread_id) or bool(getattr(self.config, "reply_in_thread", False))
 
+    def _response_thread(self, event: Dict[str, Any], response: str) -> Optional[str]:
+        """Apply the existing reply policy to text, media and voice together."""
+        if self.config.reply_in_thread or 0 < self.config.thread_threshold < len(response):
+            return event.get("thread_ts") or event.get("ts")
+        return None
+
     async def _maybe_stream_reply(
         self,
         channel_id: str,
@@ -226,6 +318,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         *,
         thread_id: str = "",
         message_id: str = "",
+        inbound_was_voice: bool = False,
     ) -> Optional[str]:
         """Progressively stream a reply via DraftStreamer when configured.
 
@@ -254,7 +347,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             config=self._streaming_config,
             platform="slack",
         )
-        placeholder_message_id = await streamer.start()
+        await streamer.start()
         try:
             response = await self._session.chat(
                 self._agent, user_id, text,
@@ -266,10 +359,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             )
             send_result = self.fire_message_sending(channel_id, str(response))
             if send_result["cancel"]:
-                try:
-                    await self.delete_message(channel_id, placeholder_message_id)
-                except Exception:
-                    pass
+                await streamer.abort()
                 return ""
 
             # Extract any MEDIA: directives before finalizing so an audio
@@ -280,6 +370,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             media_urls = parsed.get("media_urls", [])
 
             await streamer.finalize(text_content if text_content else send_result["content"])
+            await self._maybe_send_voice_reply(
+                channel_id, text_content, inbound_was_voice=inbound_was_voice
+            )
 
             for media_path in media_urls:
                 if not os.path.exists(media_path):
@@ -296,10 +389,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         logger.error(f"Failed to upload audio to Slack: {e}")
             return send_result["content"]
         except Exception:
-            try:
-                await self.delete_message(channel_id, placeholder_message_id)
-            except Exception:
-                pass
+            await streamer.abort()
             raise
 
     def enable_stt(self, enabled: bool = True) -> None:
@@ -350,6 +440,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             from ._media import (
                 cache_inbound_media,
                 is_safe_url,
+                read_body,
                 resolve_max_inbound_media_bytes,
             )
             from ._stt import resolve_stt_config, transcribe_media_path
@@ -374,7 +465,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     if resp.status != 200:
                         logger.warning("Slack audio download failed: HTTP %s", resp.status)
                         return None
-                    data = await resp.content.read(max_bytes + 1)
+                    data = await read_body(resp.content, max_bytes)
             if len(data) > max_bytes:
                 logger.warning("Inbound Slack audio exceeds %s bytes; skipping", max_bytes)
                 return None
@@ -406,16 +497,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return None
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "slack"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -498,25 +581,44 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._app.event("message")
         async def handle_message(event, say):
-            if event.get("bot_id"):
+            _subtype = event.get("subtype")
+            if _subtype == "message_deleted":
+                # A deletion is not a turn: it must neither count as a hop nor
+                # reset the chain (the deleted author lives in previous_message,
+                # which the top-level lookup cannot read).
+                return
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
                 # Bot-authored: drop unless the channel opts in (#5062). When it
-                # does, the BotLoopGuard breaks a runaway A<->B reply loop.
-                if not self._bot_sender_allowed(event):
+                # does, the BotLoopGuard breaks a runaway A<->B reply loop. An
+                # edit of a bot message is recognised as bot-authored so it
+                # cannot reset the chain, but it is not a new turn: counting it
+                # would let one streamed answer exhaust the hop budget.
+                if _subtype == "message_changed":
                     return
+                if not self._slack_bot_turn_allowed(event):
+                    return
+            elif _subtype == "message_changed" or not event.get("user"):
+                # An edit or a thread update names no sender and has no text of
+                # its own, so it is not a turn (as on Telegram and Discord).
+                return
             
             bot_message = self._convert_event_to_message(event)
 
             # Issue #2721: transcribe an inbound voice/audio note so the turn
             # reaches the agent by voice. On disable/failure, fall back to a
             # visible placeholder instead of dropping an audio-only message.
-            if not (bot_message.content or "").strip() and (event.get("files") or []):
-                transcript = await self._transcribe_audio(event)
+            inbound_was_voice = any(
+                self._is_audio_file(f) for f in (event.get("files") or [])
+            )
+            if inbound_was_voice and not (bot_message.content or "").strip():
+                # Only for senders the checks below admit.
+                transcript = is_sender_allowed(
+                    self, event.get("user") or bot_author, event.get("channel")
+                ) and await self._transcribe_audio(event)
                 if transcript:
                     bot_message.content = transcript
-                elif any(
-                    self._is_audio_file(f)
-                    for f in (event.get("files") or [])
-                ):
+                else:
                     from ._stt import DEFAULT_VOICE_PLACEHOLDER
                     bot_message.content = DEFAULT_VOICE_PLACEHOLDER
 
@@ -539,6 +641,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
                 if not user_allowed:
                     return
+
+            if not bot_author:
+                self._slack_note_human_once(event)
             
             # Use the (possibly redacted) content from the inbound gate rather
             # than the raw Slack event so a MESSAGE_RECEIVED hook that rewrites
@@ -577,14 +682,19 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return
             elif text == "/stop":
                 user_id = event.get("user", "unknown")
-                response = handle_stop_command(self._session, user_id)
+                response = handle_stop_command(
+                    self._session, user_id, str(event.get("channel", ""))
+                )
                 await say(text=response, thread_ts=event.get("ts"))
                 return
             elif text.split(maxsplit=1)[:1] == ["/model"]:
                 user_id = event.get("user", "unknown")
                 parts = text.split(maxsplit=1)
                 model_name = parts[1] if len(parts) > 1 else None
-                response = handle_model_command(self._session, user_id, model_name, self._agent)
+                response = handle_model_command(
+                    self._session, user_id, model_name, self._agent,
+                    trusted_operator=self._command_policy.is_admin(user_id),
+                )
                 await say(text=response, thread_ts=event.get("ts"))
                 return
             elif text == "/usage":
@@ -628,6 +738,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return
             elif text == "/retry":
                 user_id = event.get("user", "unknown")
+                await self.route_turn(bot_message)
                 last_user_msg = get_last_user_message(self._session, user_id)
                 if not last_user_msg:
                     await say(
@@ -671,21 +782,40 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 except Exception as e:
                     logger.error(f"Message handler error: {e}")
             
-            should_respond = False
             # Dispatch the (possibly redacted) content from the inbound gate so
             # a MESSAGE_RECEIVED hook rewrite reaches the agent, not the raw text.
             text = decision.get("content") or bot_message.content or ""
             channel_type = event.get("channel_type", "")
-            
-            if channel_type == "im":
-                should_respond = True
-            elif self._bot_user and f"<@{self._bot_user.user_id}>" in text:
-                should_respond = True
-                text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
-            elif not self.config.mention_required:
-                should_respond = True
-            
+            bot_tag = f"<@{self._bot_user.user_id}>" if self._bot_user else ""
+            explicit = bool(bot_tag) and bot_tag in text
+            if explicit:
+                text = text.replace(bot_tag, "").strip()
+
+            # Issue #5962: shared group_policy decision (same as Telegram). A
+            # thread reply under a bot-authored parent is a reply to the bot.
+            admission = decide_group_admission(
+                self.config,
+                chat_type="dm" if channel_type == "im" else "group",
+                mention=MentionFacts(
+                    explicit=explicit,
+                    reply_to_bot=bool(
+                        self._bot_user
+                        and event.get("thread_ts")
+                        and event.get("thread_ts") != event.get("ts")
+                        and event.get("parent_user_id") == self._bot_user.user_id
+                    ),
+                ),
+                # Slack message events are always converted as TEXT, so detect
+                # an (unhandled) slash command from the text itself.
+                is_command=text.lstrip().startswith("/"),
+            )
+            should_respond = admission.admit
+            if admission.observe:
+                record_passive_group_message(self, bot_message)
+
             if should_respond and self._agent:
+                if self.config.debounce_ms > 0 and not self._slack_claim_turn(event):
+                    return
                 channel_id = event.get("channel", "")
                 msg_ts = event.get("ts", "")
                 
@@ -714,7 +844,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     async def _slack_react(emoji, **kw):
                         try:
                             # Slack uses emoji names without colons
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_add(
                                 channel=channel_id,
                                 timestamp=msg_ts,
@@ -724,7 +854,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             pass  # Reactions may fail silently
                     async def _slack_unreact(emoji, **kw):
                         try:
-                            emoji_name = emoji.strip(":")
+                            emoji_name = _slack_emoji_name(emoji)
                             await self._client.reactions_remove(
                                 channel=channel_id,
                                 timestamp=msg_ts,
@@ -737,7 +867,28 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 try:
                     user_id = event.get("user", "unknown")
                     logger.info(f"Message received: {text[:100]}...")
-                    text = await self._debouncer.debounce(user_id, text)
+                    if channel_id and should_debounce_inbound(
+                        text, has_media=bool(event.get("files"))
+                    ):
+                        key = (user_id, channel_id, event.get("thread_ts"))
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, text,
+                            user_id=user_id, chat_id=str(channel_id),
+                            message_id=event.get("ts", ""),
+                            account=getattr(self.config, "account", "default"),
+                        )
+                        if batch is None:
+                            # Superseded by a later message in the same
+                            # burst: that caller's single turn already
+                            # carries this text. Clear this message's
+                            # processing indicator — it never gets its
+                            # own completion.
+                            if ack_ctx:
+                                await self._ack.clear(
+                                    ack_ctx, unreact_fn=_slack_unreact
+                                )
+                            return
+                        text = batch.final
 
                     # Streaming path: progressively edit a placeholder in place
                     # using the shared DraftStreamer, mirroring Telegram/Discord
@@ -747,6 +898,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         user_id, text,
                         thread_id=event.get("thread_ts", "") or "",
                         message_id=event.get("ts", ""),
+                        inbound_was_voice=inbound_was_voice,
                     )
                     if streamed is not None:
                         if streamed:
@@ -772,16 +924,11 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result["content"]
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
-                        channel_id, say, response, thread_ts=thread_ts
+                        channel_id, say, response, thread_ts=thread_ts,
+                        inbound_was_voice=inbound_was_voice,
                     )
                     self.fire_message_sent(channel_id, response)
                     
@@ -790,15 +937,16 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         await self._ack.done(ack_ctx, react_fn=_slack_react, unreact_fn=_slack_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
-            if event.get("bot_id"):
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
-                if not self._bot_sender_allowed(event):
+                if not self._slack_bot_turn_allowed(event):
                     return
-
             bot_message = self._convert_event_to_message(event)
             bot_message._channel_type = "slack"
 
@@ -819,6 +967,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if not user_allowed:
                     return
 
+            if event.get("user") and not bot_author:
+                self._slack_note_human_once(event)
+
             # Gateway routing (shell opt-in, per-route agents) runs via on_message
             # handlers — mirror the regular message path so @mentions are not stuck
             # on a stale default agent missing execute_command.
@@ -838,6 +989,25 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             text = (decision.get("content") or "").strip()
             if self._bot_user:
                 text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
+
+            # Issue #5962: an @mention still honours group_policy (e.g.
+            # ``command_only`` must not run the agent for a plain mention).
+            admission = decide_group_admission(
+                self.config,
+                chat_type="dm" if event.get("channel_type") == "im" else "group",
+                mention=MentionFacts(explicit=True),
+                is_command=text.startswith("/"),
+            )
+            if not admission.admit:
+                logger.debug(f"@mention not run: {admission.reason_code}")
+                return
+
+            if self._agent and self.config.debounce_ms > 0:
+                # The ``message`` event of this mention joins the burst. This one
+                # answers only when that event does not come.
+                await asyncio.sleep(self.config.debounce_ms / 1000)
+                if not self._slack_claim_turn(event):
+                    return
 
             if self._agent:
                 try:
@@ -873,25 +1043,25 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result.get("content", response)
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
                         event.get("channel"), say, response, thread_ts=thread_ts
                     )
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         for command, handler in self._command_handlers.items():
             @self._app.command(f"/{command}")
             async def handle_command(ack, command_data, respond, cmd=command, hdlr=handler):
                 await ack()
+                if not is_sender_allowed(
+                    self, command_data.get("user_id"), command_data.get("channel_id")
+                ):
+                    await respond("⛔ You are not permitted to use this bot")
+                    return
                 # Per-command authorization for registered slash commands, mirroring
                 # the message-event gate so privileged commands can't bypass policy.
                 if not self._command_policy.can_run(
@@ -929,6 +1099,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Extract callback data from button value
             callback_data = action.get("value", action.get("action_id", ""))
             if not callback_data:
+                return
+            channel_id = (body.get("channel") or {}).get("id", "")
+            if not is_sender_allowed(self, (body.get("user") or {}).get("id"), channel_id):
                 return
             
             # Create interactive context
@@ -999,14 +1172,6 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._is_running = False
         self._debouncer.cancel_all()
         logger.info("Slack bot stopped")
-    
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
     
     async def send_message(
         self,
@@ -1154,17 +1319,22 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         say,
         response: str,
         thread_ts: Optional[str] = None,
+        inbound_was_voice: bool = False,
     ) -> None:
         """Send response, extracting and uploading any MEDIA: files."""
         # Parse response for media
         parsed = split_media_from_output(response)
         text = parsed["text"]
         media_urls = parsed.get("media_urls", [])
-        
+
         # Send text first if present
         if text:
             await self._send_long_message(say, text, thread_ts=thread_ts)
-        
+        await self._maybe_send_voice_reply(
+            channel_id, text, thread_ts=thread_ts,
+            inbound_was_voice=inbound_was_voice,
+        )
+
         # Upload audio files to Slack
         for media_path in media_urls:
             if not os.path.exists(media_path):
@@ -1182,7 +1352,31 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     )
                 except Exception as e:
                     logger.error(f"Failed to upload audio to Slack: {e}")
-    
+
+    async def _maybe_send_voice_reply(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_ts: Optional[str] = None,
+        inbound_was_voice: bool = False,
+    ) -> None:
+        """Upload ``text`` as a spoken audio file per the ``voice`` policy."""
+        if not self._client:
+            return
+        from ._tts import deliver_voice_reply
+
+        async def _upload(path: str) -> None:
+            kwargs = {"thread_ts": thread_ts} if thread_ts else {}
+            await self._client.files_upload_v2(
+                channel=channel_id, file=path,
+                title=os.path.basename(path), **kwargs,
+            )
+
+        await deliver_voice_reply(
+            text, self.config, _upload, inbound_was_voice=inbound_was_voice
+        )
+
     async def edit_message(
         self,
         channel_id: str,
@@ -1227,18 +1421,6 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.error(f"Delete message error: {e}")
             return False
     
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
-    
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator (not supported in Slack API)."""
         pass
@@ -1249,26 +1431,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_add(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:
@@ -1281,26 +1447,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_remove(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:
@@ -1419,7 +1569,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return ProbeResult(
                             ok=True, platform="slack", elapsed_ms=elapsed,
                             bot_username=data.get("user"),
-                            details={"team": data.get("team"), "team_id": data.get("team_id"), "user_id": data.get("user_id")},
+                            details={
+                                "team": data.get("team"), "team_id": data.get("team_id"), "user_id": data.get("user_id"),
+                                **_scope_details(resp.headers.get("X-OAuth-Scopes")),
+                            },
                         )
                     else:
                         return ProbeResult(ok=False, platform="slack", elapsed_ms=elapsed, error=data.get("error", "Unknown error"))
@@ -1439,6 +1592,62 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         extra = {cmd: "Custom command" for cmd in self._command_handlers}
         return format_help(self._agent, self.platform, extra)
     
+    def _slack_note_human_once(self, event: Dict[str, Any]) -> None:
+        """Reset the chain once per human message, not once per listener.
+
+        Slack can deliver one human mention to both listeners; a second reset
+        could remove a bot chain that started between the two callbacks.
+        """
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_human_seen", {})
+        if ts and key in seen:
+            return
+        guard = getattr(self, "_bot_loop_guard", None)
+        note_human = getattr(guard, "note_human", None) if guard is not None else None
+        if note_human is not None:
+            note_human(_slack_conversation_id(event))
+        if ts:
+            seen[key] = None
+            if len(seen) > 1024:
+                del seen[next(iter(seen))]
+
+    def _slack_claim_turn(self, event: Dict[str, Any]) -> bool:
+        """Whether this is the first event for its message.
+
+        With debounce on, the session sees only the id of a burst's last
+        message, so it cannot tell that an earlier one was already answered.
+        """
+        key = _slack_message_key(event)
+        seen = self.__dict__.setdefault("_slack_turns_seen", {})
+        if key[1] and key in seen:
+            return False
+        seen[key] = None
+        if len(seen) > 1024:
+            del seen[next(iter(seen))]
+        return True
+
+    def _slack_bot_turn_allowed(self, event: Dict[str, Any]) -> bool:
+        """Admit a bot-authored event, counting each Slack message once.
+
+        Slack can deliver one bot post to both the ``message`` and
+        ``app_mention`` listeners. Recounting it would spend two chain hops on
+        one turn, so the same message identity is admitted once per adapter.
+        """
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_loop_seen", {})
+        if ts and key in seen:
+            # A redelivery of a message already admitted. Allow it again and a
+            # retry would bypass a cooldown the chain has since entered.
+            return False
+        allowed = self._bot_sender_allowed(event)
+        if allowed and ts:
+            seen[key] = None
+            if len(seen) > 1024:
+                del seen[next(iter(seen))]
+        return allowed
+
     def _bot_sender_allowed(self, event: Dict[str, Any]) -> bool:
         """Whether a bot-authored Slack event may be dispatched (#5062).
 
@@ -1449,14 +1658,18 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         ``False`` (drop) unless the channel opted into bot-authored messages and
         the pair is still within the ``BotLoopGuard`` budget.
         """
-        sender_bot_id = str(event.get("bot_id") or event.get("user") or "")
+        sender_bot_id = _slack_author_bot_id(event) or str(event.get("user") or "")
         self_id = str(getattr(self, "_self_bot_id", "") or "")
         # Never react to ourselves: Slack echoes our own posts back with our
         # authenticated ``bot_id`` (#5062).
         if self_id and sender_bot_id == self_id:
             return False
         sender = BotUser(user_id=sender_bot_id, is_bot=True)
-        return self.bot_loop_allows(sender, self_bot_id=self_id)
+        return self.bot_loop_allows(
+            sender,
+            self_bot_id=self_id,
+            conversation_id=_slack_conversation_id(event),
+        )
 
     def _convert_event_to_message(self, event: Dict[str, Any]) -> BotMessage:
         """Convert Slack event to BotMessage."""
@@ -1512,6 +1725,15 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             
             # Check if command exists in handlers
             if cmd_name in self._command_handlers:
+                if denial := self.command_denial(ctx.user_id, cmd_name):
+                    # Only to this user: the button stays for those who may use it.
+                    if self._client and ctx.chat_id:
+                        try:
+                            await self._client.chat_postEphemeral(
+                                channel=ctx.chat_id, user=ctx.user_id, text=denial)
+                        except Exception as e:  # noqa: BLE001 — the notice is best-effort
+                            logger.debug("Could not send the command notice: %s", e)
+                    return "Permission denied"
                 handler = self._command_handlers[cmd_name]
                 try:
                     # Create a minimal message object for the handler

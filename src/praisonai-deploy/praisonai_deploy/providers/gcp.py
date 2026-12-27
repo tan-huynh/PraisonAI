@@ -4,7 +4,10 @@ GCP provider for cloud deployment (Cloud Run).
 import subprocess
 import json
 from typing import Dict, Any
-from .base import BaseProvider
+
+import yaml
+
+from .base import BaseProvider, private_files
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_gcp_cli
 
@@ -116,17 +119,18 @@ class GCPProvider(BaseProvider):
                 '--allow-unauthenticated'
             ]
             
-            # Add environment variables
-            if self.config.env_vars:
-                env_str = ','.join([f"{k}={v}" for k, v in self.config.env_vars.items()])
-                cmd.extend(['--set-env-vars', env_str])
-            
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=180
-            )
+            # Environment variables: every value quoted, so all stay strings.
+            env_yaml = yaml.safe_dump(self.config.env_vars or {}, default_style='"')
+            with private_files(env_yaml) as (env_file,):
+                if self.config.env_vars:
+                    cmd.extend(['--env-vars-file', env_file])
+                
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=180
+                )
             
             if result.returncode == 0:
                 # Extract URL from output
